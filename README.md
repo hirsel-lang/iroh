@@ -8,7 +8,7 @@ The endpoint ID is the peer's 32-byte Ed25519 public key. Exchange it through a 
 
 The initial profile uses one UTF-8 application protocol per endpoint, QUIC v1 and mutual TLS 1.3 raw public keys. It requires X25519MLKEM768 with AES-256-GCM/SHA384. This limits interoperability to peers that support the hybrid exchange. Full handshakes avoid an early-data replay policy. There is no implicit public discovery service.
 
-See [the two-terminal example](examples/peer/README.md) for running the dialer and listener on explicit loopback ports.
+See [the endpoint and block protocol](iroh/README.md) for admission, bounded reads and cancellation. See [the two-terminal example](examples/peer/README.md) for running the dialer and listener on explicit loopback ports.
 
 For an echo, agree on `iroh-example/echo/0`. The client writes `Hello, world!` and finishes the stream's send side. The server echoes the request through EOF and finishes its send side. The client must receive the entire response and EOF before closing. Continue driving the endpoint so the close can leave the socket.
 
