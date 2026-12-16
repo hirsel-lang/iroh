@@ -114,6 +114,9 @@ pub type Restart {
 }
 
 type Counts {
+    /// Datagrams the drives reported to the endpoint as gone: each left on its transport or
+    /// was dropped and counted.
+    committed: u64,
     relay_down: u64,
     unrouted: u64,
     no_udp: u64,
@@ -134,6 +137,7 @@ type Counts {
 
 fn counts() -> Counts {
     Counts(
+        committed: 0,
         relay_down: 0,
         unrouted: 0,
         no_udp: 0,
@@ -316,6 +320,12 @@ pub fn drops(t: Transport, d: Drop) -> u64 {
 /// Relay messages and datagrams sent, and relayed datagrams received.
 pub fn carried(t: Transport) -> (u64, u64, u64) {
     (t.counts.messages_out, t.counts.datagrams_out, t.counts.datagrams_in)
+}
+
+/// Datagrams the drives have reported to the endpoint as gone, the sum of every prefix
+/// passed to `iroh.committed`.
+pkg fn committed(t: Transport) -> u64 {
+    t.counts.committed
 }
 
 /// Relay Pings answered.

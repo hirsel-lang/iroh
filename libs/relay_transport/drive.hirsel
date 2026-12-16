@@ -52,7 +52,7 @@ pub fn drive(
             }
         }
         k += close_message(mut t, clock, wire)
-        iroh.committed(mut e, host.mono_ns(clock), k)
+        commit(mut t, mut e, clock, k)
         if rounds == ROUNDS {
             busy = true
             break
@@ -137,7 +137,7 @@ pub fn drive_udp(
             }
         }
         list.clear(mut t.udp)
-        iroh.committed(mut e, host.mono_ns(clock), k)
+        commit(mut t, mut e, clock, k)
         if stopped || rounds == ROUNDS {
             busy = true
             break
@@ -173,8 +173,15 @@ pub fn drive_udp(
 fn abort(mut t: Transport, mut e: iroh.Endpoint, clock: Clock, k: u64, take err: Error) -> Result[(), Error] waits {
     t.pending = None
     list.clear(mut t.msg)
-    iroh.committed(mut e, host.mono_ns(clock), k)
+    commit(mut t, mut e, clock, k)
     Error(take err)
+}
+
+/// Report the first `k` staged datagrams as gone: sent on their transport, or dropped and
+/// counted. The endpoint stages the rest again.
+fn commit(mut t: Transport, mut e: iroh.Endpoint, clock: Clock, k: u64) waits {
+    t.counts.committed += k
+    iroh.committed(mut e, host.mono_ns(clock), k)
 }
 
 fn send_deadline(t: Transport, clock: Clock) -> u64 waits {

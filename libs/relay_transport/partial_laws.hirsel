@@ -1,0 +1,591 @@
+// An endpoint whose UDP socket takes only part of what it is handed, sending ordered streams
+// at once to a relayed peer and a direct one. The socket is a served Net over a real
+// loopback socket: each send takes all, about half, or none of its datagrams, in turn.
+
+/// Bytes each law sends on one stream.
+const BYTES: u64 = 262144
+
+/// What the shorting socket did with the sends it was handed.
+type Ledger: send {
+    sends: u64,
+    /// Datagrams that left on the real socket and were reported to the caller as sent.
+    accepted: u64,
+    /// Sends that took some but not all of their datagrams.
+    short: u64,
+    /// Sends that took none.
+    refused: u64,
+    /// Sends whose datagrams left but whose reply the caller withdrew.
+    withdrawn: u64
+}
+
+/// A datagram the real socket received: `len` bytes long, of which `data` were kept.
+type Held: send {
+    peer: Addr,
+    len: u64,
+    ecn: u8,
+    data: Bytes
+}
+
+type Shorting: send {
+    real: Net,
+    clock: Clock,
+    port: Served[NetOp]
+}
+
+/// The datagrams the `i`th non-empty send takes out of `offered`: all, half, then none.
+fn taken(i: u64, offered: u64) -> u64 {
+    let phase = i % 3
+    if phase == 0 {
+        offered
+    } else if phase == 1 {
+        offered / 2
+    } else {
+        0
+    }
+}
+
+fn answer(mut port: Served[NetOp], take call: Call[NetOp], reply: NetReply) -> bool {
+    match provide.reply(mut port, take call, provide.net_reply(reply)) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+
+/// The `i`th packet record of a served `UdpSend`, 36 bytes each.
+fn tx_at(raw: Bytes, i: u64) -> UdpTx {
+    let at = i * 36
+    let ip = if raw[at] == 0u8 {
+        let low: u64 = list.word_le(raw, at + 9)
+        net.from_v4_bits(int.truncate(low))
+    } else {
+        net.from_v6_bits(list.word_le(raw, at + 1), list.word_le(raw, at + 9))
+    }
+    let class = raw[at + 35]
+    UdpTx(
+        to: Addr(ip, port: list.word_le(raw, at + 17)),
+        at: list.word_le(raw, at + 19),
+        len: list.word_le(raw, at + 27),
+        ecn: class & 3u8,
+        dscp: class / 4u8,
+    )
+}
+
+/// Send the scripted prefix of one `UdpSend` on the real socket and report what left.
+fn send(
+    mut ledger: Ledger,
+    mut sock: UdpSocket,
+    clock: Clock,
+    count: u64,
+    data_len: u64,
+    mut port: Served[NetOp],
+    take call: Call[NetOp],
+) waits {
+    let c = take call
+    let mut data: Bytes = list.with_capacity(data_len)
+    let mut raw: Bytes = list.with_capacity(count * 36)
+    provide.payload(c, 1, mut data)
+    provide.payload(c, 2, mut raw)
+    if count == 0 {
+        let _ = answer(mut port, take c, Count(0))
+        return
+    }
+    let k = taken(ledger.sends, count)
+    ledger.sends += 1
+    let mut sent = 0u64
+    if k > 0 {
+        let mut txs: List[UdpTx] = list.with_capacity(k)
+        for i in 0 .. k {
+            list.push(mut txs, tx_at(raw, i))
+        }
+        sent = match host.udp_send(mut sock, data, txs, At(clock, host.mono_ns(clock) + SECOND)) {
+            Ok(n) => n,
+            Error(_) => 0,
+        }
+    }
+    if sent == 0 {
+        ledger.refused += 1
+        let _ = answer(mut port, take c, Failed(TimedOut))
+        return
+    }
+    if sent < count {
+        ledger.short += 1
+    }
+    if answer(mut port, take c, Count(sent)) {
+        ledger.accepted += sent
+    } else {
+        ledger.withdrawn += 1
+    }
+}
+
+/// Move what the real socket has queued into `held`, waiting up to 5 ms for it when
+/// `wait`. A truncated datagram keeps only the bytes the socket kept.
+fn refill(mut held: List[Held], mut sock: UdpSocket, clock: Clock, wait: bool) waits {
+    let mut buf: Bytes = list.with_capacity(131072)
+    let mut packets: List[UdpPacket] = list.with_capacity(32)
+    let read = if wait {
+        host.udp_recv(mut sock, mut buf, mut packets, At(clock, host.mono_ns(clock) + 5 * MS))
+    } else {
+        host.udp_try_recv(mut sock, mut buf, mut packets)
+    }
+    if let Error(_) = read {
+        return
+    }
+    for p in packets {
+        let UdpPacket(peer, at: start, len, truncated, ecn: ecn, ..) = p
+        let kept = if truncated {
+            list.len(buf) - start
+        } else {
+            len
+        }
+        list.push(mut held, Held(peer, len, ecn, data: clone(list.slice(buf, start, start + kept))))
+    }
+}
+
+/// Stage the head of `held` into a receive with `room` bytes and `entries` records, as a
+/// socket does: whole datagrams while they fit, the first truncated when it does not.
+fn stage(
+    held: List[Held],
+    room: u64,
+    entries: u64,
+    mut port: Served[NetOp],
+    mut call: Call[NetOp],
+) -> u64 {
+    let mut remaining = room
+    let mut records: List[UdpStaged] = list.new()
+    for p in held {
+        let kept = list.len(p.data)
+        let appended = order.min(kept, remaining)
+        if list.len(records) == entries || (list.len(records) != 0 && appended < kept) {
+            break
+        }
+        if provide.fill(mut port, mut call, list.slice(p.data, 0, appended)) != appended {
+            return 0
+        }
+        list.push(
+            mut records,
+            UdpStaged(peer: p.peer, len: p.len, appended, ecn: p.ecn, stamp: None),
+        )
+        remaining -= appended
+    }
+    provide.fill_packets(mut port, mut call, take records)
+}
+
+fn receive(
+    mut held: List[Held],
+    mut sock: UdpSocket,
+    clock: Clock,
+    room: u64,
+    entries: u64,
+    wait: bool,
+    mut port: Served[NetOp],
+    take call: Call[NetOp],
+) waits {
+    let mut c = take call
+    if list.len(held) == 0 {
+        refill(mut held, mut sock, clock, wait)
+    }
+    if wait && list.len(held) == 0 {
+        let _ = answer(mut port, take c, Failed(TimedOut))
+        return
+    }
+    let count = stage(held, room, entries, mut port, mut c)
+    if answer(mut port, take c, UdpPackets(count)) && count != 0 {
+        let total = list.len(held)
+        for at in count .. total {
+            list.swap(mut held, at - count, at)
+        }
+        list.truncate(mut held, total - count)
+    }
+}
+
+/// Serve one UDP socket until it is released. A waiting receive that finds nothing within
+/// 5 ms ends as a receive deadline does, with TimedOut.
+fn shorting(take p: Shorting) -> Ledger waits {
+    let Shorting(real, clock, port: take served) = take p
+    let mut port = take served
+    let mut ledger = Ledger(sends: 0, accepted: 0, short: 0, refused: 0, withdrawn: 0)
+    let mut sock: Option[UdpSocket] = None
+    let mut local = std.net.localhost(0)
+    let mut held: List[Held] = list.new()
+    loop {
+        let Some(take call) = provide.next(mut port) else {
+            break
+        }
+        match provide.net_op(call) {
+            UdpBind(slots: slots, slot_bytes: slot_bytes, ..) => {
+                if let Some(_) = sock {
+                    let _ = answer(mut port, take call, Failed(InUse))
+                    continue
+                }
+                let options = UdpOptions(
+                    slots,
+                    slot_bytes,
+                    recv_bytes: 0,
+                    send_bytes: 0,
+                    busy_poll_us: 0,
+                    stamps: None,
+                )
+                let (take s, addr) = match host.udp_bind(real, std.net.localhost(0), options) {
+                    Ok(take bound) => take bound,
+                    Error(_) => fail("the shorting socket could not bind loopback"),
+                }
+                if answer(mut port, take call, UdpSockets(first: 1, count: 1, addr: addr)) {
+                    sock = Some(take s)
+                    local = addr
+                }
+            },
+            UdpSend(socket: _, data: data_len, pkts: count) => {
+                if let Some(mut s) = sock {
+                    send(mut ledger, mut s, clock, count, data_len, mut port, take call)
+                } else {
+                    let _ = answer(mut port, take call, Failed(Reset))
+                }
+            },
+            UdpRecv(socket: _, room: room, entries: entries) => {
+                if let Some(mut s) = sock {
+                    receive(mut held, mut s, clock, room, entries, true, mut port, take call)
+                } else {
+                    let _ = answer(mut port, take call, Failed(Reset))
+                }
+            },
+            UdpTryRecv(socket: _, room: room, entries: entries) => {
+                if let Some(mut s) = sock {
+                    receive(mut held, mut s, clock, room, entries, false, mut port, take call)
+                } else {
+                    let _ = answer(mut port, take call, Failed(Reset))
+                }
+            },
+            UdpLocal(socket: _) => {
+                let _ = answer(mut port, take call, Address(local))
+            },
+            Released(..) => {
+                let _ = take call
+                break
+            },
+            _ => {
+                let _ = answer(mut port, take call, Failed(Denied))
+            },
+        }
+    }
+    ledger
+}
+
+/// One ordered stream from the sender; `released` bytes of `data` may be written so far,
+/// with FIN once all of it is.
+type Upload {
+    conn: quic.ConnectionHandle,
+    stream: Option[quic.StreamId],
+    data: Bytes,
+    sent: u64,
+    released: u64
+}
+
+/// `BYTES` bytes of little-endian word indexes salted per stream, so a byte lost, repeated
+/// or out of place changes the content.
+fn upload(conn: quic.ConnectionHandle, salt: u32, released: u64) -> Upload {
+    let mut data: Bytes = list.with_capacity(BYTES)
+    let mut i = 0u32
+    while list.len(data) < BYTES {
+        list.put_word_le(mut data, i ^ salt)
+        i += 1
+    }
+    Upload(conn: conn, stream: None, data: take data, sent: 0, released: released)
+}
+
+fn push(mut u: Upload, mut e: iroh.Endpoint) {
+    let Some(s) = u.stream else {
+        return
+    }
+    if u.sent >= u.released {
+        return
+    }
+    let fin = u.released == list.len(u.data)
+    match iroh.write(mut e, u.conn, s, list.slice(u.data, u.sent, u.released), fin) {
+        Ok(n) => {
+            u.sent += n
+        },
+        Error(_) => fail("the sender's stream refused a write"),
+    }
+}
+
+/// The one stream a receiver accepts and what it has read of it.
+type Download {
+    stream: Option[(quic.ConnectionHandle, quic.StreamId)],
+    got: Bytes,
+    fin: bool
+}
+
+fn download() -> Download {
+    Download(stream: None, got: list.with_capacity(BYTES + 4096), fin: false)
+}
+
+fn sender(mut a: Node, mut to_b: Upload, mut to_d: Upload) {
+    let mut up: List[quic.ConnectionHandle] = list.new()
+    for ev in a.events {
+        match ev {
+            Connected(c: h, ..) => list.push(mut up, h),
+            Closed(
+                ..,
+            ) => fail("the sender lost a connection: what it committed and what left disagree"),
+            _ => {},
+        }
+    }
+    list.clear(mut a.events)
+    for h in up {
+        if h == to_b.conn {
+            to_b.stream = Some(result.unwrap(iroh.open(mut a.e, h, false)))
+        }
+        if h == to_d.conn {
+            to_d.stream = Some(result.unwrap(iroh.open(mut a.e, h, false)))
+        }
+    }
+    push(mut to_b, mut a.e)
+    push(mut to_d, mut a.e)
+}
+
+fn receiver(mut x: Download, mut e: iroh.Endpoint, mut events: List[quic.Event]) {
+    for ev in events {
+        match ev {
+            Opened(c: h, s: id, ..) => {
+                if let Some(_) = x.stream {
+                    fail("a receiver saw a second stream")
+                }
+                x.stream = Some((h, id))
+            },
+            Closed(..) => fail("a receiver's connection closed before its stream ended"),
+            _ => {},
+        }
+    }
+    list.clear(mut events)
+    if x.fin {
+        return
+    }
+    if let Some((h, id)) = x.stream {
+        x.fin = result.unwrap(iroh.read(mut e, h, id, mut x.got))
+    }
+}
+
+/// One turn: the sender's combined drive, the relayed receiver's drive, the direct
+/// receiver's drive, then the streams. A drive of the sender must return near its `until`
+/// however the relay behaves.
+fn turn(
+    mut a: Node,
+    mut a_udp: UdpSocket,
+    mut b: Node,
+    mut d: iroh.Endpoint,
+    mut d_udp: UdpSocket,
+    mut d_events: List[quic.Event],
+    c: Clock,
+    mut to_b: Upload,
+    mut to_d: Upload,
+    mut at_b: Download,
+    mut at_d: Download,
+) -> Result[(), relay_transport.Error] waits {
+    let start = host.mono_ns(c)
+    let driven = relay_transport.drive_udp(
+        mut a.t,
+        mut a.e,
+        c,
+        mut a_udp,
+        mut a.events,
+        start + 5 * MS,
+    )
+    if host.mono_ns(c) > start + 500 * MS {
+        fail("a combined drive held its caller far past its deadline")
+    }
+    drive(mut b, c)
+    result.unwrap(iroh.drive(mut d, c, mut d_udp, mut d_events, host.mono_ns(c) + MS))
+    sender(mut a, mut to_b, mut to_d)
+    receiver(mut at_b, mut b.e, mut b.events)
+    receiver(mut at_d, mut d, mut d_events)
+    driven
+}
+
+fn joined(take proxy: Task[Ledger]) -> Ledger waits {
+    match task.join(take proxy) {
+        Ok(take l) => take l,
+        Error(_) => fail("the shorting socket failed"),
+    }
+}
+
+/// bug: A UDP send that stops short in the middle of a staged batch is committed as longer
+/// or shorter than what left, or a relay-bound datagram after the gap is sent anyway, so the
+/// endpoint's record of sent packets and the wire disagree; or the datagrams after the gap
+/// are lost instead of sent again.
+/// oracle: The socket's own count of what left and the relay's count of what A sent, which
+/// together must equal every datagram committed; RFC 9000 13.1: an ACK of a packet number the
+/// sender never sent closes the connection with PROTOCOL_VIOLATION; each receiver reads
+/// exactly the bytes written, through FIN.
+@test
+fn short_udp_sends_commit_exactly_what_left(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 2, 40000)
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    let (shorted, take served) = provide.net(bytes 4194304)
+    let proxy = task.spawn(
+        tasks,
+        bytes 8388608,
+        Shorting(real: n, clock: c, port: take served),
+        shorting,
+    )
+    let (
+        take a_sock,
+        _,
+    ) = result.unwrap(host.udp_bind(shorted, std.net.localhost(0), net.udp_defaults()))
+    let mut a_udp = take a_sock
+    let (
+        take d_sock,
+        d_addr,
+    ) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    let mut d_udp = take d_sock
+    let mut d = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+    let mut d_events: List[quic.Event] = list.new()
+    result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
+    result.unwrap(iroh.allow(mut d, iroh.id(a.e)))
+    let b_conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(b.e)) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let d_conn = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), d_addr, iroh.id(d)))
+    let mut to_b = upload(b_conn, 0x0b0b0b0b, BYTES)
+    let mut to_d = upload(d_conn, 0x0d0d0d0d, BYTES)
+    let mut at_b = download()
+    let mut at_d = download()
+    let deadline = host.mono_ns(c) + 30 * SECOND
+    while host.mono_ns(c) < deadline && !(at_b.fin && at_d.fin) {
+        let driven = turn(
+            mut a,
+            mut a_udp,
+            mut b,
+            mut d,
+            mut d_udp,
+            mut d_events,
+            c,
+            mut to_b,
+            mut to_d,
+            mut at_b,
+            mut at_d,
+        )
+        if let Error(_) = driven {
+            fail("a combined drive failed with the relay up and the socket open")
+        }
+    }
+    if !(at_b.fin && at_d.fin) {
+        fail("a stream did not reach FIN before the deadline")
+    }
+    if at_b.got != to_b.data || at_d.got != to_d.data {
+        fail("a receiver read other bytes than were written")
+    }
+    let committed = relay_transport.committed(a.t)
+    let (_, relayed, _) = relay_transport.carried(a.t)
+    assert(relay_transport.drops(a.t, RelayDown) == 0)
+    assert(relay_transport.drops(a.t, Unrouted) == 0)
+    assert(relay_transport.drops(a.t, NoUdp) == 0)
+    drop(take a_udp)
+    let ledger = joined(take proxy)
+    host.sleep_until(c, host.mono_ns(c) + 300 * MS)
+    let seen = stop_relay(take hub)
+    assert(ledger.short > 0 && ledger.refused > 0 && ledger.withdrawn == 0)
+    assert(seen[0].trouble == None && seen[0].unknown_dst == 0)
+    assert(seen[0].datagrams > 0 && seen[0].datagrams == relayed)
+    assert(committed == ledger.accepted + seen[0].datagrams)
+}
+
+/// bug: A relay that stops answering mid-stream stalls the endpoint's direct traffic, fails
+/// every later drive, or loses or miscounts the datagrams bound for it while UDP sends stop
+/// short.
+/// oracle: The direct receiver reads exactly the bytes written, through FIN, with the second
+/// half written only after the relay faulted; iroh-relay keepalive: an unanswered Ping ends
+/// the session once; every datagram committed left on the socket, was written to the relay,
+/// or was counted as dropped.
+@test
+fn stalled_relay_leaves_a_direct_stream_flowing(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 2, 40000)
+    let mut s = relay_transport.defaults()
+    s.ping_ms = 150
+    s.pong_ms = 150
+    let mut a = node(n, c, r, hub, take s)
+    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    let (shorted, take served) = provide.net(bytes 4194304)
+    let proxy = task.spawn(
+        tasks,
+        bytes 8388608,
+        Shorting(real: n, clock: c, port: take served),
+        shorting,
+    )
+    let (
+        take a_sock,
+        _,
+    ) = result.unwrap(host.udp_bind(shorted, std.net.localhost(0), net.udp_defaults()))
+    let mut a_udp = take a_sock
+    let (
+        take d_sock,
+        d_addr,
+    ) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    let mut d_udp = take d_sock
+    let mut d = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+    let mut d_events: List[quic.Event] = list.new()
+    result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
+    result.unwrap(iroh.allow(mut d, iroh.id(a.e)))
+    let b_conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(b.e)) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let d_conn = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), d_addr, iroh.id(d)))
+    let mut to_b = upload(b_conn, 0x0b0b0b0b, BYTES)
+    let mut to_d = upload(d_conn, 0x0d0d0d0d, BYTES / 2)
+    let mut at_b = download()
+    let mut at_d = download()
+    let mut muted = false
+    let mut faults = 0u64
+    let deadline = host.mono_ns(c) + 30 * SECOND
+    while host.mono_ns(c) < deadline {
+        let driven = turn(
+            mut a,
+            mut a_udp,
+            mut b,
+            mut d,
+            mut d_udp,
+            mut d_events,
+            c,
+            mut to_b,
+            mut to_d,
+            mut at_b,
+            mut at_d,
+        )
+        match driven {
+            Ok(()) => {},
+            Error(Relay(Unanswered)) => {
+                if !muted {
+                    fail("the relay faulted before it was muted")
+                }
+                faults += 1
+                to_d.released = BYTES
+            },
+            Error(_) => fail("a combined drive failed other than by the muted relay"),
+        }
+        if !muted && list.len(at_d.got) >= BYTES / 4 && list.len(at_b.got) > 0 {
+            command(hub, Mute(0))
+            muted = true
+        }
+        if at_d.fin && relay_transport.drops(a.t, RelayDown) > 0 {
+            break
+        }
+    }
+    assert(muted && faults == 1)
+    if !at_d.fin || at_d.got != to_d.data {
+        fail("the direct stream did not deliver its bytes through FIN beside the stalled relay")
+    }
+    let committed = relay_transport.committed(a.t)
+    let (_, relayed, _) = relay_transport.carried(a.t)
+    let down = relay_transport.drops(a.t, RelayDown)
+    assert(down > 0)
+    assert(relay_transport.drops(a.t, Unrouted) == 0)
+    assert(relay_transport.drops(a.t, NoUdp) == 0)
+    drop(take a_udp)
+    let ledger = joined(take proxy)
+    let seen = stop_relay(take hub)
+    assert(ledger.short > 0 && ledger.refused > 0 && ledger.withdrawn == 0)
+    assert(seen[0].trouble == None && seen[0].datagrams > 0 && seen[0].datagrams <= relayed)
+    assert(committed == ledger.accepted + relayed + down)
+}

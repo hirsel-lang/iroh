@@ -9,4 +9,4 @@ This package carries endpoint datagrams over an authenticated relay session, opt
 
 The combined driver alternates waits, with `slice_us` bounding each relay wait before checking UDP. Serving both transports does not guarantee that an existing stream can migrate between them.
 
-The [relay tests](relay_laws.hirsel) use a local TLS WebSocket fixture. They check payloads, ECN, peer identities, admission and direct traffic after relay failure. The [route tests](route_laws.hirsel) cover stale and unissued handles.
+The [relay tests](relay_laws.hirsel) use a local TLS WebSocket fixture. They check payloads, ECN, peer identities, admission and direct traffic after relay failure. The [partial-send tests](partial_laws.hirsel) give `drive_udp` a socket that takes all, half or none of each send while streams run to a relayed and a direct peer. They check that only the prefix that left is committed, that nothing after a gap is sent, that both streams arrive intact, and that a relay stalling mid-stream does not stop the direct stream. The [route tests](route_laws.hirsel) cover stale and unissued handles.
