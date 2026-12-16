@@ -1,5 +1,6 @@
 // Runs the n0/iroh-bench/0 workload over loopback UDP and prints each client's upload,
-// download and round-trip summaries.
+// download and round-trip summaries, and with --small-requests the second peer's latency
+// sorted against the bulk transfer.
 
 const MAX_CLIENTS: u64 = 32
 
@@ -7,6 +8,8 @@ const MAX_OPEN_STREAMS: u64 = 1024
 
 /// The longest --timeout, one day in seconds.
 const MAX_TIMEOUT_S: u64 = 86400
+
+const MAX_SMALL_REQUESTS: u64 = 100000
 
 fn usage_error(err: Stderr, text: String) -> Result[(), Exit] waits {
     let _ = stderr.write(err, "\(text)\n")
@@ -31,6 +34,7 @@ pub fn main(
     let v6 = std.config.bool_or(mut settings, "USE_IPV6", false)
     let max_mtu = std.config.u64_or(mut settings, "MAX_MTU", 1452)
     let timeout_s = std.config.u64_or(mut settings, "TIMEOUT", bench.DEFAULT_LIMIT_NS / 1000000000)
+    let small_requests = std.config.u64_or(mut settings, "SMALL_REQUESTS", 0)
     if let Error(errors) = std.config.finish(take settings) {
         let mut text = string.new()
         std.config.push_errors(mut text, errors)
@@ -57,8 +61,17 @@ pub fn main(
     if timeout_s == 0 || timeout_s > MAX_TIMEOUT_S {
         return usage_error(err, "--timeout: 1 to \(MAX_TIMEOUT_S) seconds")
     }
+    if small_requests > MAX_SMALL_REQUESTS {
+        return usage_error(err, "--small-requests: 0 to \(MAX_SMALL_REQUESTS)")
+    }
+    if small_requests > 0 && clients != 1 {
+        return usage_error(err, "--small-requests: needs --clients 1")
+    }
     let mut plan = bench.plan(clients, streams, max_streams, upload, download, v6, int.narrow(max_mtu))
     plan.limit_ns = timeout_s * 1000000000
+    if small_requests > 0 {
+        bench.contend(mut plan, small_requests)
+    }
     let outcome = match bench.run(tasks, n, clock, r, take plan) {
         Ok(take o) => take o,
         Error(f) => {
@@ -85,5 +98,10 @@ pub fn main(
     let streams_served = outcome.served.streams
     let connections = outcome.served.connections
     let _ = stdout.write(out, "Server answered \(streams_served) streams on \(connections) connections\n")
+    if let Some(s) = outcome.small {
+        let mut text = string.from("\n")
+        bench.report_small(mut text, s)
+        let _ = stdout.write(out, text)
+    }
     Ok(())
 }

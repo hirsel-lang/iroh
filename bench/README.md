@@ -17,10 +17,54 @@ they receive.
 | `--use-ipv6` | false | | Bind `::1` instead of `127.0.0.1` |
 | `--max-mtu` | 1452 | 1200 to 65527 | Largest UDP payload |
 | `--timeout` | 600 | 1 to 86400 seconds | The deadline for the whole run |
+| `--small-requests` | 0 | 0 to 100000, nonzero needs `--clients 1` | Small exchanges a second peer runs during the bulk transfer |
 
 The run prints each client's connect time, then its upload, download and round-trip summaries,
 and finally the streams and connections the server answered. A failure prints
 `bench failed: <reason>` and exits with status 1. A bad flag exits with status 2.
+
+## Small requests under bulk
+
+With `--small-requests N`, a second endpoint is admitted to the same server endpoint. It dials
+once, waits until the bulk client has moved its first stream bytes, then runs N exchanges one
+at a time. Each exchange opens a fresh stream, sends 1024 bytes of fill with its FIN and reads a
+1024-byte reply to its FIN. The server checks each request and the second peer checks each
+reply, as on the bulk streams. Both peers must finish exactly their planned work, and the server
+must answer exactly that many bulk streams and small exchanges, or the run fails with
+`bench failed: <reason>`.
+
+The bulk client's busy window runs from the moment it first sees its stream bytes move to
+the last time it sees a stream unfinished. Bytes move when the client queues an upload byte on a
+stream, even before it leaves the socket, or receives a download byte. A finished stream counts
+only for the bytes it carried. Streams with no upload and no download move nothing, so they open
+no window: the report prints `Bulk busy: never seen moving bytes`, every exchange counts as
+apart, and the second peer starts once the bulk client ends. When the bulk client first sees
+bytes move in the same drive that finishes all its streams, the window is empty rather than
+ending before it starts.
+
+The window covers the time the bulk client had unfinished work. It does not guarantee that bulk
+bytes were crossing the socket at every moment inside it, for example while the client waits for
+an acknowledgement or for the server's reply. Every task reads the same monotonic clock, so an
+exchange runs under bulk only when it opened at or after that start and its reply ended at
+or before that end. The classification uses no speed thresholds. An exchange that crosses
+an edge counts as partly under. One that lies wholly outside the window counts as apart.
+
+Latency is reported only for the under and apart groups. Partly under exchanges are counted but
+never feed a latency. A run where no exchange lay wholly inside the window prints `No overlap:`
+instead of a latency under bulk. It still succeeds, because the bytes and counts were right, but
+it gives no contention evidence.
+
+The report prints the bulk window, the three counts, and the mean and nearest-rank P50, P90,
+P95, P99 and P100 of the under and apart groups with their sample counts. P100 is the largest
+sample. A lower quantile resolves only when a sample lies above it. Otherwise it would just be
+the largest sample, so it prints as `unresolved, needs <n> samples`. P50 needs 2 samples, P90
+10, P95 20 and P99 100.
+
+```sh
+hirsel run bench -- --small-requests 300 --download-size 256M
+```
+
+These numbers describe one loopback run. They are not a qualified comparison.
 
 ## Deadline
 
@@ -66,6 +110,22 @@ Use the timeout tests below to check failure behavior independently of transfer 
 - `client_never_reporting_its_key_times_out` covers client 0 of 2 never reporting and waiting
   until it is cancelled. With a 1 s limit, the run fails with `TimedOut(Start)`. It cancels and
   joins that client and returns between 1 s and 6 s.
+- `only_spans_inside_the_bulk_window_count_as_under_bulk` and
+  `a_percentile_needs_a_sample_above_it` check the classification and quantile resolution on
+  fixed values, independently of how fast anything runs.
+- `small_exchanges_under_a_held_bulk_transfer_all_count` is the positive control on real UDP.
+  The bulk client stops reading once its 8 MiB download starts, until the second peer ends, so
+  all 40 exchanges must count as under bulk.
+- `small_exchanges_after_the_bulk_transfer_show_no_overlap` is the serial control. The second
+  peer starts only after the bulk client's task has ended, so all 20 exchanges must count as
+  apart and the report must say `No overlap:`.
+- `empty_bulk_streams_open_no_busy_window` is the empty-stream control. Six bulk streams carry
+  0 bytes each way, so the bulk client must record no first moved bytes and no busy time. All 8
+  checked exchanges must count as apart, none under or partly under, and the report must say
+  `No overlap:`.
+- `wrong_small_reply_content_is_refused` and `small_requests_need_one_bulk_client` refuse a bad
+  reply and a plan with two bulk clients.
 
 `Run.first_client` selects the misbehaving client for the regressions. `bench.plan` always sets
-it to `Reports`, so the program never sets it.
+it to `Reports`, so the program never sets it. Likewise `Small.begin` and `Small.bulk_holds` are
+controls: `bench.contend` leaves them at `WithBulk` and `false`.

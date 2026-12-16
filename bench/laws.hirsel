@@ -155,3 +155,188 @@ fn client_never_reporting_its_key_times_out(tasks: Tasks, n: Net, clock: Clock, 
         },
     }
 }
+
+fn failed(f: bench.Failure) -> Result[(), ()] {
+    let mut text = string.new()
+    bench.push_failure(mut text, f)
+    fail(take text)
+}
+
+/// bug: an exchange that started before the bulk bytes moved, or ended after the bulk client
+/// last saw a stream unfinished, is counted as under bulk, so a serial run reads as contention.
+/// oracle: window [100, 200]; only spans inside it, ends included, are under, with latencies
+/// 100 and 10; four spans touch it partly; two lie wholly outside, with latencies 49 and 99.
+/// With no moved bytes every span is apart.
+@test
+fn only_spans_inside_the_bulk_window_count_as_under_bulk() -> Result[(), ()] {
+    let spans: List[bench.Span] = [
+        bench.Span(opened_at: 100, done_at: 200),
+        bench.Span(opened_at: 150, done_at: 160),
+        bench.Span(opened_at: 99, done_at: 150),
+        bench.Span(opened_at: 150, done_at: 201),
+        bench.Span(opened_at: 50, done_at: 300),
+        bench.Span(opened_at: 99, done_at: 100),
+        bench.Span(opened_at: 50, done_at: 99),
+        bench.Span(opened_at: 201, done_at: 300),
+    ]
+    let c = bench.classify(Some(100), 200, spans)
+    if c.under != [100u64, 10u64] || c.partial != 4 || c.apart != [49u64, 99u64] {
+        fail("under \(list.len(c.under)), partial \(c.partial), apart \(list.len(c.apart))")
+    }
+    let none = bench.classify(None, 200, spans)
+    if list.len(none.under) != 0 || none.partial != 0 || list.len(none.apart) != 8 {
+        fail("a bulk client never seen moving still had spans under it")
+    }
+    Ok(())
+}
+
+/// bug: a tail percentile from too few samples is printed as if measured, when nearest rank
+/// gives just the largest sample.
+/// oracle: nearest rank ceil(p × n / 1000) lies below n from n = 2 for P50, 10 for P90, 20
+/// for P95 and 100 for P99; the largest needs one sample.
+@test
+fn a_percentile_needs_a_sample_above_it() -> Result[(), ()] {
+    let cases: List[(u64, u64, bool)] = [
+        (1, 500, false),
+        (2, 500, true),
+        (9, 900, false),
+        (10, 900, true),
+        (19, 950, false),
+        (20, 950, true),
+        (99, 990, false),
+        (100, 990, true),
+        (0, 1000, false),
+        (1, 1000, true),
+    ]
+    for (n, p, want) in cases {
+        if bench.resolves(n, p) != want {
+            fail("permille \(p) of \(n) samples")
+        }
+    }
+    Ok(())
+}
+
+/// bug: the second peer's exchanges are not run against the same server while the bulk
+/// stream is open, are miscounted, or the server answers them with the bulk sizes.
+/// oracle: the bulk client stops reading once its 8 MiB download starts, so it cannot finish
+/// until the second peer's 40 exchanges end; every one lies inside the bulk window, and each
+/// side moved exactly its planned bytes.
+@test
+fn small_exchanges_under_a_held_bulk_transfer_all_count(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let mut plan = bench.plan(1, 1, 1, 0, 8388608, false, 1452)
+    bench.contend(mut plan, 40)
+    plan.small.bulk_holds = true
+    let o = match bench.run(tasks, n, clock, r, take plan) {
+        Ok(take o) => take o,
+        Error(f) => return failed(f),
+    }
+    if o.served.connections != 2 || o.served.streams != 1 || list.len(o.served.faults) != 0 {
+        fail("the server saw \(o.served.connections) connections and \(o.served.streams) bulk streams")
+    }
+    if o.clients[0].download.total_size != 8388608 || o.clients[0].download.streams != 1 {
+        fail("the bulk client moved \(o.clients[0].download.total_size) bytes")
+    }
+    let Some(s) = clone(o.small) else {
+        fail("no small outcome")
+    }
+    if s.exchanges != 40 || o.served.small != 40 || s.request != 1024 || s.reply != 1024 {
+        fail("the small peer finished \(s.exchanges) exchanges, the server \(o.served.small)")
+    }
+    if list.len(s.contention.under) != 40 || s.contention.partial != 0 || list.len(s.contention.apart) != 0 {
+        fail("\(list.len(s.contention.under)) of 40 exchanges ran under the held bulk transfer")
+    }
+    Ok(())
+}
+
+/// bug: exchanges that run only after the bulk transfer ended are reported as latency under
+/// bulk.
+/// oracle: the second peer starts once the bulk client's task has ended, so all 20 exchanges
+/// are apart, none under, and the report says there was no overlap.
+@test
+fn small_exchanges_after_the_bulk_transfer_show_no_overlap(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let mut plan = bench.plan(1, 1, 1, 0, 1048576, false, 1452)
+    bench.contend(mut plan, 20)
+    plan.small.begin = AfterBulk
+    let o = match bench.run(tasks, n, clock, r, take plan) {
+        Ok(take o) => take o,
+        Error(f) => return failed(f),
+    }
+    let Some(s) = clone(o.small) else {
+        fail("no small outcome")
+    }
+    if s.exchanges != 20 || list.len(s.contention.under) != 0 || s.contention.partial != 0 || list.len(s.contention.apart) != 20 {
+        fail("\(list.len(s.contention.under)) under and \(s.contention.partial) partly under after the bulk transfer ended")
+    }
+    let mut text = string.new()
+    bench.report_small(mut text, s)
+    if !string.contains(text, "No overlap:") {
+        fail(take text)
+    }
+    Ok(())
+}
+
+/// bug: a bulk client whose streams carry no bytes either way is taken to have moved bytes once
+/// a stream finishes, so a busy window opens and exchanges can count as under bulk.
+/// oracle: 6 bulk streams of 0 bytes up and 0 down, two open at once, move nothing, so no busy
+/// window exists: no first moved bytes, no busy time, all 8 checked exchanges apart, none under
+/// or partly under, and the report says there was no overlap. Independent of speed.
+@test
+fn empty_bulk_streams_open_no_busy_window(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let mut plan = bench.plan(1, 6, 2, 0, 0, false, 1452)
+    bench.contend(mut plan, 8)
+    let o = match bench.run(tasks, n, clock, r, take plan) {
+        Ok(take o) => take o,
+        Error(f) => return failed(f),
+    }
+    if o.served.streams != 6 || o.clients[0].upload.total_size != 0 || o.clients[0].download.total_size != 0 {
+        fail("the server answered \(o.served.streams) bulk streams")
+    }
+    if o.clients[0].moved_at != None {
+        fail("the bulk client saw bytes move on streams that carry none")
+    }
+    let Some(s) = clone(o.small) else {
+        fail("no small outcome")
+    }
+    if s.exchanges != 8 || o.served.small != 8 || s.request != 1024 || s.reply != 1024 {
+        fail("the small peer finished \(s.exchanges) exchanges, the server \(o.served.small)")
+    }
+    if s.busy_ns != None {
+        fail("a busy window opened for a bulk client that moved no bytes")
+    }
+    if list.len(s.contention.under) != 0 || s.contention.partial != 0 || list.len(s.contention.apart) != 8 {
+        fail("\(list.len(s.contention.under)) under and \(s.contention.partial) partly under empty bulk streams")
+    }
+    let mut text = string.new()
+    bench.report_small(mut text, s)
+    if !string.contains(text, "Bulk busy: never seen moving bytes") || !string.contains(text, "No overlap:") {
+        fail(take text)
+    }
+    Ok(())
+}
+
+/// bug: the second peer counts a reply without checking its bytes.
+/// oracle: a server writing 0xac in small replies is refused at the reply's first byte.
+@test
+fn wrong_small_reply_content_is_refused(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let mut plan = bench.plan(1, 1, 1, 0, 1048576, false, 1452)
+    bench.contend(mut plan, 5)
+    plan.small.server.fill = 0xac
+    match bench.run(tasks, n, clock, r, take plan) {
+        Error(Fault(WrongContent(offset: 0, found: 0xac))) => Ok(()),
+        Ok(_) => fail("the run completed"),
+        Error(f) => failed(f),
+    }
+}
+
+/// bug: a plan whose second peer would be measured against more than one bulk client runs.
+/// oracle: two bulk clients with small requests are refused before any endpoint starts.
+@test
+fn small_requests_need_one_bulk_client(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let mut plan = bench.plan(2, 1, 1, 0, 1024, false, 1452)
+    bench.contend(mut plan, 5)
+    match bench.run(tasks, n, clock, r, take plan) {
+        Error(Plan(_)) => Ok(()),
+        Ok(_) => fail("the run completed"),
+        Error(f) => failed(f),
+    }
+}
