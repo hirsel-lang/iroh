@@ -71,13 +71,15 @@ pub type Settings {
     max_mtu: u16,
     /// Relay messages one drive receives at most.
     receive: u64,
-    /// Deadline for writing one relay message.
+    /// Deadline for writing one relay message. A drive can wait on several writes before
+    /// serving UDP again.
     write_ms: u32,
     /// Silence after which the client pings the relay.
     ping_ms: u32,
     /// Time a Ping has to be answered before the session is faulted.
     pong_ms: u32,
-    /// In a drive with a UDP socket, the longest wait on the relay before UDP is read again.
+    /// In a drive with a UDP socket, the longest wait to read from the relay before UDP is
+    /// read again. Relay writes are bounded by `write_ms` instead.
     slice_us: u32,
     /// Endpoint IDs remembered as checked on the curve.
     id_cache: u64

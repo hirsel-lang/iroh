@@ -1,0 +1,161 @@
+// An endpoint whose relay stops reading its connection while still sending it relay Pings.
+// The Pongs and datagrams the endpoint writes fill the TCP path until a relay write blocks,
+// while a direct stream runs over a socket that takes only part of each send.
+
+/// The relay write deadline these laws set.
+const WRITE_MS: u64 = 250
+
+/// Plaintext bytes of one Pong as the client frames it: a 2-byte WebSocket head, the 4-byte
+/// mask and the 9-byte relay frame.
+const PONG_FRAME: u64 = 15
+
+/// bug: A relay write that cannot leave holds the combined drive without end, is mistaken for
+/// a lost keepalive or fails more than one drive; the datagrams of the message that did not
+/// leave are lost from the count or written again; or the direct stream stops behind the
+/// blocked relay.
+/// oracle: The kernel's TCP buffers: a relay that reads nothing makes a write block once the
+/// Pongs the client wrote fill them. The TLS layer takes the message that fills the path at
+/// its deadline and the next write fails at its own, so drives wait out one or two
+/// `write_ms`, only after the stall, and the drive that faults waits at least one. The
+/// relay's count of Pings it sent bounds the Pongs. The socket's count of what left, plus
+/// what was written to the relay, plus what was dropped, equals every datagram committed. The
+/// direct receiver reads exactly the bytes written, through FIN, with the second half written
+/// only after the fault.
+@test
+fn blocked_relay_write_faults_once_beside_a_direct_stream(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    let hub = start_relay(n, c, tasks, 2, 40000)
+    let mut s = relay_transport.defaults()
+    s.write_ms = int.truncate(WRITE_MS)
+    s.receive = 1024
+    let mut a = node(n, c, r, hub, take s)
+    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    let (shorted, take served) = provide.net(bytes 4194304)
+    let proxy = task.spawn(
+        tasks,
+        bytes 8388608,
+        Shorting(real: n, clock: c, port: take served),
+        shorting,
+    )
+    let (
+        take a_sock,
+        _,
+    ) = result
+        .unwrap(host.udp_bind(
+        shorted,
+        std.net.localhost(0),
+        iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu),
+    ))
+    let mut a_udp = take a_sock
+    let (
+        take d_sock,
+        d_addr,
+    ) = result
+        .unwrap(host.udp_bind(
+        n,
+        std.net.localhost(0),
+        iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu),
+    ))
+    let mut d_udp = take d_sock
+    let mut d = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+    let mut d_events: List[quic.Event] = list.new()
+    result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
+    result.unwrap(iroh.allow(mut d, iroh.id(a.e)))
+    let b_conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(b.e)) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let d_conn = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), d_addr, iroh.id(d)))
+    let mut to_b = upload(b_conn, 0x0b0b0b0b, BYTES)
+    let mut to_d = upload(d_conn, 0x0d0d0d0d, BYTES / 2)
+    let mut at_b = download()
+    let mut at_d = download()
+    let mut stalled = false
+    let mut faults = 0u64
+    let mut blocked = 0u64
+    let mut waited = 0u64
+    let mut answered = 0u64
+    let deadline = host.mono_ns(c) + 30 * SECOND
+    while host.mono_ns(c) < deadline {
+        let start = host.mono_ns(c)
+        let driven = relay_transport.drive_udp(
+            mut a.t,
+            mut a.e,
+            c,
+            mut a_udp,
+            mut a.events,
+            start + 5 * MS,
+        )
+        let took = host.mono_ns(c) - start
+        if took >= WRITE_MS * MS {
+            if !stalled {
+                fail("a drive waited out a write deadline while the relay was reading")
+            }
+            waited += took
+        }
+        match driven {
+            Ok(()) => {},
+            Error(Relay(Socket(Network(TimedOut)))) => {
+                if !stalled {
+                    fail("a relay write timed out while the relay was reading")
+                }
+                faults += 1
+                blocked = took
+                answered = relay_transport.pongs(a.t)
+                to_d.released = BYTES
+            },
+            Error(
+                Relay(Unanswered),
+            ) => fail("the session ended for a missing Pong, not a blocked write"),
+            Error(_) => fail("a combined drive failed other than by a relay write timeout"),
+        }
+        drive(mut b, c)
+        result.unwrap(iroh.drive(mut d, c, mut d_udp, mut d_events, host.mono_ns(c) + MS))
+        sender(mut a, mut to_b, mut to_d)
+        receiver(mut at_b, mut b.e, mut b.events)
+        receiver(mut at_d, mut d, mut d_events)
+        if !stalled && list.len(at_d.got) >= BYTES / 4 && list.len(at_b.got) > 0 {
+            command(hub, Stall(0))
+            command(hub, Flood(0))
+            stalled = true
+        }
+        if at_d.fin && faults > 0 && relay_transport.drops(a.t, RelayDown) > 0 {
+            break
+        }
+    }
+    assert(stalled && faults == 1)
+    if !at_d.fin || at_d.got != to_d.data {
+        fail("the direct stream did not deliver its bytes through FIN beside the blocked relay")
+    }
+    if blocked < WRITE_MS * MS {
+        fail("the faulting drive did not wait out the relay write deadline")
+    }
+    if waited >= 3 * WRITE_MS * MS {
+        fail("drives waited on the blocked relay longer than two write deadlines")
+    }
+    match relay_transport.fault(a.t) {
+        Some(Socket(Network(TimedOut))) => {},
+        _ => fail("the transport recorded another fault than the write timeout"),
+    }
+    let committed = relay_transport.committed(a.t)
+    let (_, relayed, _) = relay_transport.carried(a.t)
+    let down = relay_transport.drops(a.t, RelayDown)
+    assert(down > 0)
+    assert(relay_transport.drops(a.t, Unrouted) == 0)
+    assert(relay_transport.drops(a.t, NoUdp) == 0)
+    assert(relay_transport.pongs(a.t) == answered)
+    drop(take a_udp)
+    let ledger = joined(take proxy)
+    let seen = stop_relay(take hub)
+    assert(ledger.short > 0 && ledger.refused > 0 && ledger.withdrawn == 0)
+    assert(seen[0].trouble == None && seen[0].datagrams > 0 && seen[0].datagrams <= relayed)
+    assert(list.len(seen[0].pongs) == 0 && answered <= seen[0].flooded)
+    if answered * PONG_FRAME < 65536 {
+        fail("a relay write blocked before the unread Pongs could fill a TCP buffer")
+    }
+    assert(committed == ledger.accepted + relayed + down)
+}

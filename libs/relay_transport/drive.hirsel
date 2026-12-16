@@ -67,9 +67,10 @@ pub fn drive(
 
 /// One round for an endpoint with a UDP socket beside the relay: due timers, sends split
 /// between the socket and the relay, the keepalive, then datagrams from both until the
-/// endpoint's next deadline or `until`. While a relay session is attached the wait on it
-/// lasts at most `slice_us` before the socket is read again; without one the drive waits
-/// on the socket alone. Appends admitted events only. A relay fault fails the drive it
+/// endpoint's next deadline or `until`. While a relay session is attached the wait to read
+/// from it lasts at most `slice_us` before the socket is read again; without one the drive
+/// waits on the socket alone. Each relay write may wait up to `write_ms`, during which the
+/// socket is not served. Appends admitted events only. A relay fault fails the drive it
 /// happens in once; later drives carry on over UDP and count each relay-bound datagram.
 pub fn drive_udp(
     mut t: Transport,

@@ -19,6 +19,11 @@ type Command: send =
     | Bleach
     /// Stop reading from client `i` and stop forwarding to it.
     | Mute(u64)
+    /// Stop reading from client `i`, still sending it what is addressed to it.
+    | Stall(u64)
+    /// Send client `i` relay Pings carrying 0, 1, 2 and so on, as fast as it takes them,
+    /// until its connection ends.
+    | Flood(u64)
     /// Drop client `i`'s TCP connection without a Close.
     | Cut(u64)
     | Stop
@@ -35,6 +40,8 @@ type Seen: send {
     unknown_dst: u64,
     pings: u64,
     pongs: List[u64],
+    /// Relay Pings a Flood wrote to the client.
+    flooded: u64,
     trouble: Option[String]
 }
 
@@ -166,8 +173,30 @@ fn seen(take id: Bytes) -> Seen {
         unknown_dst: 0,
         pings: 0,
         pongs: list.new(),
+        flooded: 0,
         trouble: None,
     )
+}
+
+/// Relay Pings one flood write carries.
+const FLOOD: u64 = 512
+
+/// Write the next FLOOD relay Pings to `c` as one write, numbered from `s.flooded`. False
+/// when the write failed.
+fn flood(mut c: Client, mut s: Seen, clock: Clock) -> bool waits {
+    let mut wire: Bytes = list.with_capacity(FLOOD * 16)
+    let mut body: Bytes = list.with_capacity(16)
+    for k in 0 .. FLOOD {
+        list.clear(mut body)
+        result.unwrap(relay_wire.put_ping(mut body, s.flooded + k))
+        list.append(mut wire, frame(mut c.encoder, body))
+    }
+    let until = host.mono_ns(clock) + SECOND
+    if let Error(_) = std.http.write_wire(mut c.output, wire, b"", clock, until) {
+        return false
+    }
+    s.flooded += FLOOD
+    true
 }
 
 fn frame(mut e: std.websocket.ServerEncoder, payload: Bytes) -> Bytes {
@@ -317,12 +346,16 @@ fn serve(take job: Job) -> List[Seen] waits {
     let mut seen_by: List[Seen] = list.new()
     let mut labels: List[Bytes] = list.new()
     let mut muted: List[bool] = list.new()
+    let mut stalled: List[bool] = list.new()
+    let mut flooding: List[bool] = list.new()
     for _ in 0 .. count {
         match login(mut listening, clock, deadline, chain, key, canonical) {
             Ok((take client, take id)) => {
                 list.push(mut clients, Some(take client))
                 list.push(mut labels, clone(id))
                 list.push(mut muted, false)
+                list.push(mut stalled, false)
+                list.push(mut flooding, false)
                 list.push(mut seen_by, seen(take id))
             },
             Error(take why) => {
@@ -349,6 +382,12 @@ fn serve(take job: Job) -> List[Seen] waits {
                 Ok(Mute(i)) => {
                     muted[i] = true
                 },
+                Ok(Stall(i)) => {
+                    stalled[i] = true
+                },
+                Ok(Flood(i)) => {
+                    flooding[i] = true
+                },
                 Ok(Cut(i)) => {
                     let _ = replace(mut clients[i], None)
                 },
@@ -357,7 +396,7 @@ fn serve(take job: Job) -> List[Seen] waits {
             }
         }
         for i in 0 .. list.len(clients) {
-            if muted[i] {
+            if muted[i] || stalled[i] {
                 continue
             }
             let mut ended = false
@@ -385,6 +424,19 @@ fn serve(take job: Job) -> List[Seen] waits {
             }
         }
         list.clear(mut outbox)
+        for i in 0 .. list.len(clients) {
+            if !flooding[i] {
+                continue
+            }
+            let mut ended = true
+            if let Some(mut c) = clients[i] {
+                ended = !flood(mut c, mut seen_by[i], clock)
+            }
+            if ended {
+                flooding[i] = false
+                let _ = replace(mut clients[i], None)
+            }
+        }
     }
     take seen_by
 }
