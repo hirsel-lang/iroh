@@ -1,0 +1,199 @@
+fn conforming(n: u64) -> Bytes {
+    list.filled(n, exchange.FILL)
+}
+
+/// bug: a sender splits a direction into the wrong pieces, sends FIN early or never, or
+/// sends no FIN at all for an empty direction.
+/// oracle: hand-derived split of 3 × 1 MiB + 5 bytes into 1 MiB writes, FIN on the last.
+@test
+fn sender_pieces_and_fin() -> Result[(), ()] {
+    let mut o = exchange.outgoing(3 * exchange.CHUNK + 5)
+    let mut lengths: List[u64] = list.new()
+    let mut fins = 0u64
+    while !o.closed {
+        let (n, fin) = exchange.piece(o)
+        list.push(mut lengths, n)
+        if fin {
+            fins += 1
+        }
+        exchange.wrote(mut o, n)
+    }
+    assert(lengths == [1048576u64, 1048576u64, 1048576u64, 5u64])
+    assert(fins == 1)
+    assert(exchange.piece(o) == (0u64, false))
+    let mut empty = exchange.outgoing(0)
+    assert(exchange.piece(empty) == (0u64, true))
+    exchange.wrote(mut empty, 0)
+    assert(empty.closed)
+    assert(exchange.piece(empty) == (0u64, false))
+    Ok(())
+}
+
+/// bug: a partly taken final piece marks the direction closed, so its FIN is never sent.
+/// oracle: a stream that takes 3 of 10 bytes has 7 left, and only the final whole write
+/// carries FIN.
+@test
+fn partial_write_keeps_fin_pending() -> Result[(), ()] {
+    let mut o = exchange.outgoing(10)
+    assert(exchange.piece(o) == (10u64, true))
+    exchange.wrote(mut o, 3)
+    assert(!o.closed)
+    assert(exchange.piece(o) == (7u64, true))
+    exchange.wrote(mut o, 0)
+    assert(!o.closed)
+    exchange.wrote(mut o, 7)
+    assert(o.closed)
+    Ok(())
+}
+
+/// bug: verification depends on how the transport splits reads, counts empty reads as
+/// chunks, or loses the time of the first byte.
+/// oracle: 3000 conforming bytes in reads of 1, 0, 7, 992 and 2000 bytes.
+@test
+fn conforming_bytes_in_any_split() -> Result[(), ()] {
+    let mut i = exchange.incoming(3000)
+    let data = conforming(3000)
+    assert(exchange.accept(mut i, 40, list.slice(data, 0, 0)) == Ok(()))
+    assert(i.first_at == None)
+    let cuts: List[u64] = [0, 1, 1, 8, 1000, 3000]
+    for k in 1u64 .. list.len(cuts) {
+        if let Error(_) = exchange.accept(mut i, 50 + k, list.slice(data, cuts[k - 1], cuts[k])) {
+            fail("conforming bytes were refused")
+        }
+    }
+    assert(i.first_at == Some(51u64))
+    assert(i.chunks == 4)
+    assert(exchange.end(mut i) == Ok(3000u64))
+    let mut none = exchange.incoming(0)
+    assert(exchange.end(mut none) == Ok(0u64))
+    Ok(())
+}
+
+/// bug: a receiver counts bytes without checking them, so a peer sending the wrong
+/// content passes as a full transfer.
+/// oracle: one zero byte at offset 1234 of 4096, in the second of two reads.
+@test
+fn wrong_content_refused() -> Result[(), ()] {
+    let mut data = conforming(4096)
+    data[1234] = 0
+    let mut i = exchange.incoming(4096)
+    assert(exchange.accept(mut i, 1, list.slice(data, 0, 1000)) == Ok(()))
+    let Error(WrongContent(offset: offset, found: found)) = exchange.accept(
+        mut i,
+        2,
+        list.slice(data, 1000, 4096),
+    ) else {
+        fail("a zero byte passed verification")
+    }
+    assert(offset == 1234)
+    assert(found == 0)
+    assert(i.received == 1000)
+    let more = conforming(10)
+    let Error(WrongContent(offset: again, ..)) = exchange.accept(mut i, 3, more) else {
+        fail("a refused direction accepted more bytes")
+    }
+    assert(again == 1234)
+    let Error(WrongContent(..)) = exchange.end(mut i) else {
+        fail("a refused direction ended cleanly")
+    }
+    Ok(())
+}
+
+/// bug: a FIN before the expected length is reported as a complete transfer.
+/// oracle: 99 of 100 bytes, then FIN; 0 of 1 byte, then FIN.
+@test
+fn short_transfer_refused() -> Result[(), ()] {
+    let mut i = exchange.incoming(100)
+    assert(exchange.accept(mut i, 1, conforming(99)) == Ok(()))
+    let Error(Short(expected: expected, received: received)) = exchange.end(mut i) else {
+        fail("a short transfer ended cleanly")
+    }
+    assert(expected == 100 && received == 99)
+    let mut nothing = exchange.incoming(1)
+    let Error(Short(expected: 1, received: 0)) = exchange.end(mut nothing) else {
+        fail("an empty transfer passed for one byte")
+    }
+    Ok(())
+}
+
+/// bug: bytes past the expected length are counted as throughput.
+/// oracle: 6 then 5 bytes against 10 expected overrun at 11, keeping the 6 counted.
+@test
+fn overrun_refused() -> Result[(), ()] {
+    let mut i = exchange.incoming(10)
+    assert(exchange.accept(mut i, 1, conforming(6)) == Ok(()))
+    let Error(Overrun(expected: 10, received: 11)) = exchange.accept(mut i, 2, conforming(5)) else {
+        fail("bytes past the expected length were accepted")
+    }
+    assert(i.received == 6)
+    Ok(())
+}
+
+/// bug: a size suffix is misread, an unknown suffix or sign is accepted, or a large
+/// suffix wraps past u64.
+/// oracle: binary prefixes, 2^64 = 16777216 TiB.
+@test
+fn size_suffixes() -> Result[(), ()] {
+    assert(exchange.parse_size("1G") == Some(1073741824u64))
+    assert(exchange.parse_size("10k") == Some(10240u64))
+    assert(exchange.parse_size("1M") == Some(1048576u64))
+    assert(exchange.parse_size("2T") == Some(2199023255552u64))
+    assert(exchange.parse_size(" 5 ") == Some(5u64))
+    assert(exchange.parse_size("0") == Some(0u64))
+    assert(exchange.parse_size("16777215T") == Some(18446742974197923840u64))
+    for bad in ["", "G", "1K", "1g", "-1", "+1", "1.5M", "16777216T", "1 G"] {
+        if exchange.parse_size(bad) != None {
+            fail("an invalid size was accepted")
+        }
+    }
+    Ok(())
+}
+
+/// bug: bytes × 10^9 overflows u64 for transfers past 16 GiB, or a mean of large samples
+/// wraps.
+/// oracle: 1 TiB in one second is 2^40 B/s; 1 GiB in 1.5 s is floor(2^30 / 1.5).
+@test
+fn rates_without_overflow() -> Result[(), ()] {
+    assert(exchange.rate(1099511627776, 1000000000) == 1099511627776)
+    assert(exchange.rate(1073741824, 1500000000) == 715827882)
+    assert(exchange.rate(5, 0) == 5000000000)
+    assert(exchange.mul_div(9223372036854775808, 4, 1) == 0xffffffffffffffff)
+    assert(exchange.mean([0xffffffffffffffffu64, 0xffffffffffffffffu64]) == 0xffffffffffffffff)
+    assert(exchange.mean([1u64, 2u64]) == 1)
+    Ok(())
+}
+
+/// bug: quantiles read the wrong rank, depend on sample order, or fail on no samples.
+/// oracle: nearest rank ceil(p × n): P50 of five samples is the third smallest, P99 of
+/// 1..100 is 99.
+@test
+fn nearest_rank_quantiles() -> Result[(), ()] {
+    let five: List[u64] = [5, 1, 4, 2, 3]
+    assert(exchange.quantile(five, 0) == 1)
+    assert(exchange.quantile(five, 100) == 1)
+    assert(exchange.quantile(five, 500) == 3)
+    assert(exchange.quantile(five, 900) == 5)
+    assert(exchange.quantile(five, 1000) == 5)
+    let mut hundred: List[u64] = list.new()
+    for v in 0u64 .. 100 {
+        list.push(mut hundred, 100 - v)
+    }
+    assert(exchange.quantile(hundred, 500) == 50)
+    assert(exchange.quantile(hundred, 950) == 95)
+    assert(exchange.quantile(hundred, 990) == 99)
+    assert(exchange.quantile(list.new(), 500) == 0)
+    Ok(())
+}
+
+/// bug: fractional digits lose their leading zero, printing 1.05 as 1.5.
+/// oracle: 1.05 MiB/s is 1101005 B/s; 1.005 ms is 1005000 ns.
+@test
+fn decimal_units_keep_leading_zeros() -> Result[(), ()] {
+    let mut rate_text = string.new()
+    exchange.push_mib(mut rate_text, 1101005)
+    assert(rate_text == "1.05 MiB/s")
+    let mut ms = string.new()
+    exchange.push_ms(mut ms, 1005000)
+    assert(ms == "1.005ms")
+    Ok(())
+}

@@ -1,0 +1,205 @@
+// Per-stream transfer results and their summary. Durations are monotonic nanoseconds;
+// quantiles are nearest-rank over every recorded stream, with no histogram rounding.
+
+/// One direction of one stream.
+pub type Transfer: send {
+    duration_ns: u64,
+    size: u64,
+    ttfb_ns: u64,
+    chunks: u64
+}
+
+/// Every stream of one direction on one connection, and the wall time they shared.
+pub type Stats: send {
+    total_size: u64,
+    total_ns: u64,
+    streams: u64,
+    chunks: u64,
+    durations: List[u64],
+    rates: List[u64],
+    ttfbs: List[u64],
+    chunk_ns: List[u64],
+    chunk_sizes: List[u64]
+}
+
+const SECOND_NS: u64 = 1000000000
+
+const MIB: u64 = 1048576
+
+/// The permille quantiles a report prints, after the mean.
+const ROWS: Inline[u64, 7] = [0, 100, 500, 900, 950, 990, 1000]
+
+pub fn stats() -> Stats {
+    Stats(
+        total_size: 0,
+        total_ns: 0,
+        streams: 0,
+        chunks: 0,
+        durations: list.new(),
+        rates: list.new(),
+        ttfbs: list.new(),
+        chunk_ns: list.new(),
+        chunk_sizes: list.new(),
+    )
+}
+
+/// Adds one finished stream.
+/// Alloc: GROWTH of each sample list by one.
+pub fn record(mut s: Stats, t: Transfer) {
+    let chunks = order.max(t.chunks, 1)
+    s.total_size += t.size
+    s.streams += 1
+    s.chunks += t.chunks
+    list.push(mut s.durations, t.duration_ns)
+    list.push(mut s.rates, rate(t.size, t.duration_ns))
+    list.push(mut s.ttfbs, t.ttfb_ns)
+    list.push(mut s.chunk_ns, t.duration_ns / chunks)
+    list.push(mut s.chunk_sizes, t.size / chunks)
+}
+
+/// floor(a × b / d) without intermediate overflow, saturating at u64's maximum, which
+/// d = 0 also gives.
+pub fn mul_div(a: u64, b: u64, d: u64) -> u64 noalloc {
+    if d == 0 {
+        return 0xffffffffffffffff
+    }
+    let (hi, lo) = int.mul_wide(a, b)
+    match int.div_wide(hi, lo, d) {
+        Some((q, _)) => q,
+        None => 0xffffffffffffffff,
+    }
+}
+
+/// Bytes per second over a duration, a zero duration counted as one nanosecond.
+pub fn rate(size: u64, ns: u64) -> u64 noalloc {
+    mul_div(size, SECOND_NS, order.max(ns, 1))
+}
+
+/// The nearest-rank quantile at permille p (0 is the least sample, 1000 the greatest),
+/// or 0 for no samples.
+/// Alloc: a sorted copy of values.
+pub fn quantile(values: List[u64], p: u64) -> u64 {
+    let n = list.len(values)
+    if n == 0 {
+        return 0
+    }
+    let mut sorted: List[u64] = clone(values)
+    list.sort(
+        mut sorted,
+        fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
+        },
+    )
+    // rank = ceil(q × n / 1000); q × n cannot overflow for a list's length.
+    let q = order.min(p, 1000)
+    let floor = q * n / 1000
+    let rank = if floor * 1000 < q * n {
+        floor + 1
+    } else {
+        floor
+    }
+    sorted[order.clamp(rank, 1, n) - 1]
+}
+
+/// The floor of the samples' mean, or 0 for none.
+pub fn mean(values: List[u64]) -> u64 noalloc {
+    let n = list.len(values)
+    if n == 0 {
+        return 0
+    }
+    // A sum of n samples below 2^64 each stays below n × 2^64: keep it in two words.
+    let mut hi = 0u64
+    let mut lo = 0u64
+    for v in values {
+        let (sum, carry) = int.add_carry(lo, v, false)
+        lo = sum
+        if carry {
+            hi += 1
+        }
+    }
+    match int.div_wide(hi, lo, n) {
+        Some((q, _)) => q,
+        None => 0xffffffffffffffff,
+    }
+}
+
+/// A rate as MiB/s with two decimals, truncated: "829.82 MiB/s".
+pub fn push_mib(mut out: String, bytes_per_second: u64) {
+    let hundredths = mul_div(bytes_per_second, 100, MIB)
+    string.push(mut out, "\(hundredths / 100).")
+    string.push_uint(mut out, hundredths % 100, 10, 2, '0')
+    string.push(mut out, " MiB/s")
+}
+
+/// A duration as milliseconds with microsecond digits, truncated: "12.345ms".
+pub fn push_ms(mut out: String, ns: u64) {
+    string.push(mut out, "\(ns / 1000000).")
+    string.push_uint(mut out, ns % 1000000 / 1000, 10, 3, '0')
+    string.push(mut out, "ms")
+}
+
+fn push_padded(mut out: String, text: String, width: u64) {
+    let n = string.byte_len(text)
+    if n < width {
+        string.push_repeat(mut out, " ", width - n)
+    }
+    string.push(mut out, text)
+}
+
+fn row_label(p: u64) -> String {
+    if p == 1000 {
+        "P100"
+    } else if p == 0 {
+        "P0  "
+    } else if p == 100 {
+        "P10 "
+    } else if p == 500 {
+        "P50 "
+    } else if p == 900 {
+        "P90 "
+    } else if p == 950 {
+        "P95 "
+    } else {
+        "P99 "
+    }
+}
+
+fn push_row(mut out: String, label: String, rate_value: u64, duration: u64) {
+    string.push(mut out, " ")
+    string.push(mut out, label)
+    string.push(mut out, " │ ")
+    let mut r = string.new()
+    push_mib(mut r, rate_value)
+    push_padded(mut out, r, 13)
+    string.push(mut out, " │ ")
+    let mut d = string.new()
+    push_ms(mut d, duration)
+    push_padded(mut out, d, 12)
+    string.push(mut out, "\n")
+}
+
+/// The summary of one direction, named `name` ("upload", "download").
+/// Alloc: GROWTH of out, and a sorted copy of each sample list.
+pub fn report(mut out: String, s: Stats, name: String) {
+    string.push(mut out, "Overall \(name) stats:\n\n")
+    string.push(mut out, "Transferred \(s.total_size) bytes on \(s.streams) streams in ")
+    push_ms(mut out, s.total_ns)
+    string.push(mut out, " (")
+    push_mib(mut out, rate(s.total_size, s.total_ns))
+    string.push(mut out, ")\n\n")
+    string.push(mut out, "Time to first byte (TTFB): ")
+    push_ms(mut out, mean(s.ttfbs))
+    string.push(mut out, "\n\nTotal chunks: \(s.chunks)\n\nAverage chunk time: ")
+    push_ms(mut out, mean(s.chunk_ns))
+    string.push(mut out, "\n\nAverage chunk size: ")
+    let size = mean(s.chunk_sizes)
+    string.push(mut out, "\(size / 1024).")
+    string.push_uint(mut out, size % 1024 * 100 / 1024, 10, 2, '0')
+    string.push(mut out, "KiB\n\nStream \(name) metrics:\n\n")
+    string.push(mut out, "      │  Throughput   │ Duration\n")
+    string.push(mut out, "──────┼───────────────┼─────────────\n")
+    push_row(mut out, "AVG ", mean(s.rates), mean(s.durations))
+    for p in ROWS {
+        push_row(mut out, row_label(p), quantile(s.rates, p), quantile(s.durations, p))
+    }
+}

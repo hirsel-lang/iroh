@@ -1,0 +1,693 @@
+// The n0/iroh-bench/0 workload between one server endpoint and its client endpoints, each in
+// its own task on its own loopback UDP socket. Every client dials the server by its key, runs
+// its streams with a bounded number open at once, and checks every byte it downloads; the
+// server checks every byte it uploads.
+
+const SLICE_NS: u64 = 20000000
+
+/// Read room per stream read.
+const READ_BYTES: u64 = 65536
+
+/// Task reservations: endpoint state, a 1 MiB write block, read room and the per-stream
+/// samples a client keeps.
+const CLIENT_TASK_BYTES: u64 = 33554432
+
+const SERVER_TASK_BYTES: u64 = 33554432
+
+/// Server reservation per client connection: its receive window and stream state.
+const SERVER_BYTES_PER_CLIENT: u64 = 16777216
+
+/// Client reservation per stream for its samples.
+const BYTES_PER_STREAM: u64 = 512
+
+/// What one side sends and expects on every stream. A conforming side writes FILL.
+pub type Side: send {
+    upload: u64,
+    download: u64,
+    fill: u8
+}
+
+pub type Run: send {
+    clients: u64,
+    /// Streams each client runs.
+    streams: u64,
+    /// Streams a client keeps open at once.
+    max_streams: u64,
+    v6: bool,
+    max_mtu: u16,
+    client: Side,
+    server: Side
+}
+
+/// A run where both sides agree on the sizes and write FILL.
+pub fn plan(
+    clients: u64,
+    streams: u64,
+    max_streams: u64,
+    upload: u64,
+    download: u64,
+    v6: bool,
+    max_mtu: u16,
+) -> Run noalloc {
+    let side = Side(upload, download, fill: exchange.FILL)
+    Run(clients, streams, max_streams, v6, max_mtu, client: side, server: side)
+}
+
+pub type Failure: send =
+    /// An endpoint or socket operation failed.
+    Endpoint(String)
+    /// Received stream bytes broke the exchange.
+    | Fault(exchange.Fault)
+    /// The peer closed the connection with this application code.
+    | PeerClosed(u64)
+    /// The connection or the run ended before the work did.
+    | Ended(String)
+    /// The peer was not the endpoint the run expected.
+    | Peer(String)
+
+/// One client's streams: upload, download and whole round trips, opened to done.
+pub type ClientResult: send {
+    connect_ns: u64,
+    upload: exchange.Stats,
+    download: exchange.Stats,
+    rounds: exchange.Stats
+}
+
+/// What the server saw: connections admitted, streams answered and faults it refused.
+pub type Served: send {
+    connections: u64,
+    streams: u64,
+    faults: List[exchange.Fault]
+}
+
+pub type Outcome: send {
+    clients: List[ClientResult],
+    served: Served
+}
+
+/// Runs the workload to its end. A client failure is returned after every task has ended.
+pub fn run(tasks: Tasks, n: Net, clock: Clock, r: Random, take plan: Run) -> Result[Outcome, Failure] waits {
+    let (take server_sock, server_at) = bind(n, plan.v6)?
+    let (ids_tx, ids_rx): (Sender[Option[List[Bytes]]], Receiver[Option[List[Bytes]]]) = channel.new(1)
+    let (ready_tx, ready_rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
+    let (stop_tx, stop_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let server_task = task.spawn(
+        tasks,
+        bytes SERVER_TASK_BYTES + plan.clients * SERVER_BYTES_PER_CLIENT,
+        ServerPlan(clock, r, sock: take server_sock, run: clone(plan), ids: take ids_rx, ready: take ready_tx, stop: take stop_rx),
+        server,
+    )
+    let (key_tx, key_rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(plan.clients)
+    let mut gos: List[Sender[Option[Bytes]]] = list.with_capacity(plan.clients)
+    let mut clients: List[Task[Result[ClientResult, Failure]]] = list.with_capacity(plan.clients)
+    let mut failure: Option[Failure] = None
+    for _ in 0u64 .. plan.clients {
+        let (take sock, _) = match bind(n, plan.v6) {
+            Ok(take bound) => take bound,
+            Error(f) => {
+                failure = Some(f)
+                break
+            },
+        }
+        let (go_tx, go_rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
+        list.push(mut gos, take go_tx)
+        list.push(
+            mut clients,
+            task.spawn(
+                tasks,
+                bytes CLIENT_TASK_BYTES + plan.streams * BYTES_PER_STREAM,
+                ClientPlan(clock, r, sock: take sock, server_at, run: clone(plan), key: channel.sender(key_tx), go: take go_rx),
+                client,
+            ),
+        )
+    }
+    // Every endpoint reports its key or its failure to start before any dial.
+    let server_key: Option[Bytes] = match channel.receive(ready_rx) {
+        Ok(take k) => take k,
+        Error(_) => None,
+    }
+    let mut keys: List[Bytes] = list.with_capacity(plan.clients)
+    let mut started = true
+    for _ in 0u64 .. list.len(clients) {
+        match channel.receive(key_rx) {
+            Ok(Some(take k)) => list.push(mut keys, take k),
+            _ => {
+                started = false
+            },
+        }
+    }
+    let go = match server_key {
+        Some(sk) if started && unset(failure) => Some(clone(sk)),
+        _ => None,
+    }
+    match go {
+        Some(sk) => {
+            let _ = channel.send(ids_tx, Some(take keys))
+            for g in gos {
+                let _ = channel.send(g, Some(clone(sk)))
+            }
+        },
+        None => {
+            let _ = channel.send(ids_tx, None)
+            for g in gos {
+                let _ = channel.send(g, None)
+            }
+            if unset(failure) {
+                failure = Some(Ended("an endpoint failed to start"))
+            }
+        },
+    }
+    let mut results: List[ClientResult] = list.with_capacity(list.len(clients))
+    while let Some(take h) = list.pop(mut clients) {
+        match task.join(take h) {
+            Ok(Ok(take c)) => list.push(mut results, take c),
+            Ok(Error(take f)) => if unset(failure) {
+                failure = Some(take f)
+            },
+            Error(_) => if unset(failure) {
+                failure = Some(Ended("a client task failed"))
+            },
+        }
+    }
+    let _ = channel.try_send(stop_tx, ())
+    let served = match task.join(take server_task) {
+        Ok(Ok(take s)) => take s,
+        Ok(Error(take f)) => return Error(take f),
+        Error(_) => return Error(Ended("the server task failed")),
+    }
+    if let Some(take f) = take failure {
+        return Error(take f)
+    }
+    Ok(Outcome(clients: take results, served: take served))
+}
+
+/// One line naming a failure.
+pub fn push_failure(mut out: String, f: Failure) {
+    match f {
+        Endpoint(text) => string.push(mut out, text),
+        Fault(fault) => exchange.push_fault(mut out, fault),
+        PeerClosed(code) => string.push(mut out, "the peer closed the connection with code \(code)"),
+        Ended(text) => string.push(mut out, text),
+        Peer(text) => string.push(mut out, text),
+    }
+}
+
+fn unset(f: Option[Failure]) -> bool noalloc {
+    match f {
+        None => true,
+        Some(_) => false,
+    }
+}
+
+fn bind(n: Net, v6: bool) -> Result[(UdpSocket, Addr), Failure] waits {
+    let at = if v6 {
+        std.net.localhost_v6(0)
+    } else {
+        std.net.localhost(0)
+    }
+    match host.udp_bind(n, at, net.udp_defaults()) {
+        Ok(take bound) => Ok(take bound),
+        Error(_) => Error(Endpoint("cannot bind a loopback UDP socket")),
+    }
+}
+
+fn settings(run: Run, connections: u64) -> iroh.Settings {
+    let mut s = iroh.defaults()
+    s.connections = int.narrow(order.max(connections, 1))
+    s.unvalidated = order.min(s.unvalidated, s.connections)
+    s.max_streams_bidi = order.max(run.max_streams, 1)
+    s.max_mtu = run.max_mtu
+    take s
+}
+
+fn label(e: iroh.Error) -> String {
+    match e {
+        Quic(q) => match q {
+            Limit => "quic: limit reached",
+            UnknownConnection => "quic: unknown connection",
+            UnknownStream => "quic: unknown stream",
+            StreamState => "quic: stream state",
+            StreamReset(_) => "quic: stream reset",
+            Capacity(_) => "quic: capacity",
+            Handshake(_) => "quic: handshake",
+            _ => "quic: configuration",
+        },
+        Net(_) => "socket error",
+        Key(_) => "key error",
+        Secret(_) => "secret error",
+        InvalidId => "invalid endpoint id",
+        KeyMismatch => "key mismatch",
+        Role => "key lacks the role",
+        NotAdmitted => "connection not admitted",
+    }
+}
+
+fn closed(reason: quic.CloseReason) -> Failure {
+    match reason {
+        Application(code: code) => PeerClosed(code),
+        Transport(code: code, ..) => Ended("transport close \(code)"),
+        Idle => Ended("idle timeout"),
+        Reset => Ended("stateless reset"),
+        Refused(_) => Ended("refused"),
+    }
+}
+
+/// Queues as much of `o` as the stream takes from `block`.
+fn pump(
+    mut e: iroh.Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    mut o: exchange.Outgoing,
+    block: Bytes,
+    fill: u8,
+) -> Result[(), Failure] {
+    loop {
+        let (n, fin) = exchange.piece(o)
+        if o.closed {
+            return Ok(())
+        }
+        let written = if n == list.len(block) {
+            iroh.write(mut e, c, s, block, fin)
+        } else {
+            iroh.write(mut e, c, s, exchange.block(n, fill), fin)
+        }
+        let k = match written {
+            Ok(k) => k,
+            Error(err) => return Error(Endpoint(label(err))),
+        }
+        if k == 0 && n != 0 {
+            return Ok(())
+        }
+        exchange.wrote(mut o, k)
+        if k < n {
+            return Ok(())
+        }
+    }
+}
+
+/// Reads what has arrived on `s` into `i`. True once the FIN was read and the direction
+/// ended with exactly its expected bytes.
+fn drain(
+    mut e: iroh.Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    mut i: exchange.Incoming,
+    mut buf: Bytes,
+    at: u64,
+) -> Result[bool, Failure] {
+    loop {
+        list.clear(mut buf)
+        let fin = match iroh.read(mut e, c, s, mut buf) {
+            Ok(f) => f,
+            Error(err) => return Error(Endpoint(label(err))),
+        }
+        if let Error(f) = exchange.accept(mut i, at, buf) {
+            return Error(Fault(f))
+        }
+        if fin {
+            if let Error(f) = exchange.end(mut i) {
+                return Error(Fault(f))
+            }
+            return Ok(true)
+        }
+        if list.len(buf) == 0 {
+            return Ok(false)
+        }
+    }
+}
+
+fn since(t: u64, from: u64) -> u64 noalloc {
+    if t > from {
+        t - from
+    } else {
+        0
+    }
+}
+
+type ClientPlan: send {
+    clock: Clock,
+    r: Random,
+    sock: UdpSocket,
+    server_at: Addr,
+    run: Run,
+    key: Sender[Option[Bytes]],
+    go: Receiver[Option[Bytes]]
+}
+
+/// One stream a client has open.
+type Call {
+    s: quic.StreamId,
+    opened_at: u64,
+    out: exchange.Outgoing,
+    inc: exchange.Incoming,
+    uploaded_at: Option[u64],
+    downloaded_at: Option[u64]
+}
+
+fn client(take p: ClientPlan) -> Result[ClientResult, Failure] waits {
+    let ClientPlan(clock, r, sock: take given, server_at, run: take run, key: take key, go: take go) = take p
+    let mut sock = take given
+    let made = iroh.create_with(r, exchange.ALPN, settings(run, 1))
+    let mut e = match take made {
+        Ok(take made) => take made,
+        Error(err) => {
+            let _ = channel.send(key, None)
+            return Error(Endpoint(label(err)))
+        },
+    }
+    let _ = channel.send(key, Some(iroh.id(e)))
+    let target = match channel.receive(go) {
+        Ok(Some(take t)) => take t,
+        _ => return Error(Ended("the run stopped before dialing")),
+    }
+    let dialed_at = host.mono_ns(clock)
+    let c = match iroh.dial(mut e, dialed_at, server_at, target) {
+        Ok(c) => c,
+        Error(err) => return Error(Endpoint(label(err))),
+    }
+    let mut result = ClientResult(
+        connect_ns: 0,
+        upload: exchange.stats(),
+        download: exchange.stats(),
+        rounds: exchange.stats(),
+    )
+    let block = exchange.block(run.client.upload, run.client.fill)
+    let mut buf: Bytes = list.with_capacity(READ_BYTES)
+    let mut events: List[quic.Event] = list.new()
+    let mut calls: List[Call] = list.new()
+    let mut connected_at: Option[u64] = None
+    let mut opened = 0u64
+    let mut done = 0u64
+    while done < run.streams {
+        let mut failed: Option[Failure] = None
+        let now = host.mono_ns(clock)
+        if let Error(err) = iroh.drive(mut e, clock, mut sock, mut events, now + SLICE_NS) {
+            return Error(Endpoint(label(err)))
+        }
+        let at = host.mono_ns(clock)
+        for ev in events {
+            if let Some(_) = failed {
+                break
+            }
+            match ev {
+                Connected(c: h, alpn: alpn) if h == c => {
+                    if alpn != exchange.ALPN {
+                        failed = Some(Peer("the connection agreed another ALPN"))
+                    } else if iroh.peer(e, c) != Some(clone(target)) {
+                        failed = Some(Peer("the connection proved another key"))
+                    } else {
+                        connected_at = Some(at)
+                        result.connect_ns = at - dialed_at
+                    }
+                },
+                Readable(c: h, s: s, ..) if h == c => {
+                    for k in 0u64 .. list.len(calls) {
+                        if calls[k].s == s && calls[k].downloaded_at == None {
+                            match drain(mut e, c, s, mut calls[k].inc, mut buf, at) {
+                                Ok(true) => {
+                                    calls[k].downloaded_at = Some(at)
+                                },
+                                Ok(false) => (),
+                                Error(take f) => {
+                                    failed = Some(take f)
+                                },
+                            }
+                        }
+                    }
+                },
+                Acked(h, s) if h == c => {
+                    for k in 0u64 .. list.len(calls) {
+                        if calls[k].s == s {
+                            calls[k].uploaded_at = Some(at)
+                        }
+                    }
+                },
+                Reset(c: h, code: code, ..) if h == c => {
+                    failed = Some(Ended("the server reset a stream with code \(code)"))
+                },
+                Stopped(c: h, code: code, ..) if h == c => {
+                    failed = Some(Ended("the server stopped a stream with code \(code)"))
+                },
+                Closed(h, reason) if h == c => {
+                    failed = Some(closed(reason))
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut events)
+        if let Some(take f) = take failed {
+            if let Fault(_) = f {
+                iroh.close(mut e, c, exchange.PROTOCOL_ERROR)
+                flush(mut e, clock, mut sock)
+            }
+            return Error(take f)
+        }
+        let Some(_) = connected_at else {
+            continue
+        }
+        // Finished streams leave in any order; their samples keep stream completion order.
+        let mut k = 0u64
+        while k < list.len(calls) {
+            if let (Some(up), Some(down)) = (calls[k].uploaded_at, calls[k].downloaded_at) {
+                let call = list.swap_remove(mut calls, k)
+                record(mut result, call, up, down, run.client.upload)
+                done += 1
+            } else {
+                k += 1
+            }
+        }
+        while opened < run.streams && list.len(calls) < run.max_streams {
+            let s = match iroh.open(mut e, c, true) {
+                Ok(s) => s,
+                Error(Quic(Limit)) => break,
+                Error(err) => return Error(Endpoint(label(err))),
+            }
+            opened += 1
+            list.push(
+                mut calls,
+                Call(
+                    s,
+                    opened_at: host.mono_ns(clock),
+                    out: exchange.outgoing(run.client.upload),
+                    inc: exchange.incoming(run.client.download),
+                    uploaded_at: None,
+                    downloaded_at: None,
+                ),
+            )
+        }
+        for k in 0u64 .. list.len(calls) {
+            pump(mut e, c, calls[k].s, mut calls[k].out, block, run.client.fill)?
+        }
+    }
+    let end = host.mono_ns(clock)
+    let start = option.unwrap(connected_at)
+    result.upload.total_ns = end - start
+    result.download.total_ns = end - start
+    result.rounds.total_ns = end - start
+    iroh.close(mut e, c, 0)
+    flush(mut e, clock, mut sock)
+    Ok(take result)
+}
+
+/// Upload runs from open to the server's acknowledgement of its FIN; download from there to
+/// our read of the server's FIN, as upstream starts reading only after its upload ends.
+fn record(mut result: ClientResult, call: Call, up: u64, down: u64, upload: u64) {
+    exchange.record(
+        mut result.upload,
+        exchange.Transfer(duration_ns: since(up, call.opened_at), size: upload, ttfb_ns: 0, chunks: 0),
+    )
+    let first = match call.inc.first_at {
+        Some(t) => since(t, up),
+        None => 0,
+    }
+    exchange.record(
+        mut result.download,
+        exchange.Transfer(
+            duration_ns: since(down, up),
+            size: call.inc.received,
+            ttfb_ns: first,
+            chunks: call.inc.chunks,
+        ),
+    )
+    exchange.record(
+        mut result.rounds,
+        exchange.Transfer(
+            duration_ns: since(order.max(up, down), call.opened_at),
+            size: upload + call.inc.received,
+            ttfb_ns: match call.inc.first_at {
+                Some(t) => since(t, call.opened_at),
+                None => 0,
+            },
+            chunks: call.inc.chunks,
+        ),
+    )
+}
+
+/// One more round so a queued close leaves.
+fn flush(mut e: iroh.Endpoint, clock: Clock, mut sock: UdpSocket) waits {
+    let mut events: List[quic.Event] = list.new()
+    let now = host.mono_ns(clock)
+    let _ = iroh.drive(mut e, clock, mut sock, mut events, now)
+}
+
+type ServerPlan: send {
+    clock: Clock,
+    r: Random,
+    sock: UdpSocket,
+    run: Run,
+    ids: Receiver[Option[List[Bytes]]],
+    ready: Sender[Option[Bytes]],
+    stop: Receiver[()]
+}
+
+/// One stream the server is answering.
+type Answer {
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    inc: exchange.Incoming,
+    out: exchange.Outgoing,
+    replying: bool
+}
+
+fn server(take p: ServerPlan) -> Result[Served, Failure] waits {
+    let ServerPlan(clock, r, sock: take given, run: take run, ids: take ids, ready: take ready, stop: take stop) = take p
+    let mut sock = take given
+    let made = iroh.create_with(r, exchange.ALPN, settings(run, run.clients))
+    let mut e = match take made {
+        Ok(take made) => take made,
+        Error(err) => {
+            let _ = channel.send(ready, None)
+            return Error(Endpoint(label(err)))
+        },
+    }
+    let _ = channel.send(ready, Some(iroh.id(e)))
+    let peers = match channel.receive(ids) {
+        Ok(Some(take keys)) => take keys,
+        _ => return Ok(Served(connections: 0, streams: 0, faults: list.new())),
+    }
+    for k in peers {
+        if let Error(err) = iroh.allow(mut e, k) {
+            return Error(Endpoint(label(err)))
+        }
+    }
+    let block = exchange.block(run.server.download, run.server.fill)
+    let mut buf: Bytes = list.with_capacity(READ_BYTES)
+    let mut events: List[quic.Event] = list.new()
+    let mut answers: List[Answer] = list.new()
+    let mut served = Served(connections: 0, streams: 0, faults: list.new())
+    let mut live = 0u64
+    loop {
+        if let Ok(()) = channel.try_receive(stop) {
+            break
+        }
+        let now = host.mono_ns(clock)
+        if let Error(err) = iroh.drive(mut e, clock, mut sock, mut events, now + SLICE_NS) {
+            return Error(Endpoint(label(err)))
+        }
+        let at = host.mono_ns(clock)
+        for ev in events {
+            match ev {
+                Connected(c: c, alpn: alpn) => {
+                    if alpn != exchange.ALPN {
+                        iroh.close(mut e, c, exchange.PROTOCOL_ERROR)
+                    } else {
+                        served.connections += 1
+                        live += 1
+                    }
+                },
+                Opened(c: c, s: s, ..) => {
+                    answer(mut answers, c, s, run.server)
+                },
+                Readable(c: c, s: s, ..) => {
+                    // Opened always precedes; a stream already answered is gone.
+                    let Some(k) = find(answers, c, s) else {
+                        continue
+                    }
+                    if !answers[k].replying {
+                        match drain(mut e, c, s, mut answers[k].inc, mut buf, at) {
+                            Ok(true) => {
+                                answers[k].replying = true
+                            },
+                            Ok(false) => (),
+                            Error(Fault(f)) => {
+                                list.push(mut served.faults, f)
+                                iroh.close(mut e, c, exchange.PROTOCOL_ERROR)
+                                forget(mut answers, c)
+                                live = order.max(live, 1) - 1
+                            },
+                            Error(_) => {
+                                iroh.close(mut e, c, exchange.PROTOCOL_ERROR)
+                                forget(mut answers, c)
+                                live = order.max(live, 1) - 1
+                            },
+                        }
+                    }
+                },
+                Reset(c: c, s: s, ..) | Stopped(c: c, s: s, ..) => {
+                    if let Some(k) = find(answers, c, s) {
+                        let _ = list.swap_remove(mut answers, k)
+                    }
+                },
+                Closed(c, _) => {
+                    forget(mut answers, c)
+                    live = order.max(live, 1) - 1
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut events)
+        // A stream is answered once its whole reply and FIN are queued.
+        let mut k = 0u64
+        while k < list.len(answers) {
+            if answers[k].replying {
+                pump(mut e, answers[k].c, answers[k].s, mut answers[k].out, block, run.server.fill)?
+            }
+            if answers[k].out.closed {
+                let _ = list.swap_remove(mut answers, k)
+                served.streams += 1
+            } else {
+                k += 1
+            }
+        }
+        if served.connections >= run.clients && live == 0 {
+            break
+        }
+    }
+    flush(mut e, clock, mut sock)
+    Ok(take served)
+}
+
+fn find(answers: List[Answer], c: quic.ConnectionHandle, s: quic.StreamId) -> Option[u64] {
+    for k in 0u64 .. list.len(answers) {
+        if answers[k].c == c && answers[k].s == s {
+            return Some(k)
+        }
+    }
+    None
+}
+
+fn answer(mut answers: List[Answer], c: quic.ConnectionHandle, s: quic.StreamId, side: Side) {
+    if let None = find(answers, c, s) {
+        list.push(
+            mut answers,
+            Answer(
+                c,
+                s,
+                inc: exchange.incoming(side.upload),
+                out: exchange.outgoing(side.download),
+                replying: false,
+            ),
+        )
+    }
+}
+
+fn forget(mut answers: List[Answer], c: quic.ConnectionHandle) {
+    let mut k = 0u64
+    while k < list.len(answers) {
+        if answers[k].c == c {
+            let _ = list.swap_remove(mut answers, k)
+        } else {
+            k += 1
+        }
+    }
+}

@@ -1,0 +1,106 @@
+// The workload between real endpoints over loopback UDP: conforming runs move and verify
+// exactly the configured bytes, and a peer that breaks the exchange is refused.
+
+/// The run's counts against the configured ones, failing with the first that differs.
+fn served_all(o: bench.Outcome, clients: u64, streams: u64, upload: u64, download: u64) -> Result[(), ()] {
+    if list.len(o.clients) != clients || o.served.connections != clients {
+        fail("clients or server connections differ from the plan")
+    }
+    if o.served.streams != clients * streams || list.len(o.served.faults) != 0 {
+        fail("the server answered \(o.served.streams) streams or refused one")
+    }
+    for c in o.clients {
+        if c.upload.streams != streams || c.download.streams != streams || c.rounds.streams != streams {
+            fail("a client finished another number of streams")
+        }
+        if c.upload.total_size != streams * upload || c.download.total_size != streams * download {
+            fail("a client moved \(c.upload.total_size) bytes up and \(c.download.total_size) down")
+        }
+    }
+    Ok(())
+}
+
+/// bug: a stream whose upload or download is cut, padded or never finished still counts.
+/// oracle: the configured sizes; one stream carries exactly 100,000 bytes up and 300,000 down.
+@test
+fn one_stream_moves_exact_bytes_both_ways(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let plan = bench.plan(1, 1, 1, 100000, 300000, false, 1452)
+    let o = match bench.run(tasks, n, clock, r, take plan) {
+        Ok(take o) => take o,
+        Error(f) => {
+            let mut text = string.new()
+            bench.push_failure(mut text, f)
+            fail(take text)
+        },
+    }
+    served_all(o, 1, 1, 100000, 300000)
+}
+
+/// bug: concurrent streams on one connection, or connections on one server, swap, drop or
+/// double-count a stream's bytes.
+/// oracle: 2 clients × 32 streams, eight open at once, each 20,000 up and 50,000 down.
+@test
+fn thirty_two_streams_per_client_on_two_clients(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let plan = bench.plan(2, 32, 8, 20000, 50000, false, 1452)
+    let o = match bench.run(tasks, n, clock, r, take plan) {
+        Ok(take o) => take o,
+        Error(f) => {
+            let mut text = string.new()
+            bench.push_failure(mut text, f)
+            fail(take text)
+        },
+    }
+    served_all(o, 2, 32, 20000, 50000)
+}
+
+/// bug: the client counts downloaded bytes without checking them.
+/// oracle: a server writing 0xac where 0xab is due is refused at the first byte.
+@test
+fn wrong_download_content_is_refused(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let mut plan = bench.plan(1, 1, 1, 0, 4096, false, 1452)
+    plan.server.fill = 0xac
+    match bench.run(tasks, n, clock, r, take plan) {
+        Error(Fault(WrongContent(offset: 0, found: 0xac))) => Ok(()),
+        Ok(_) => fail("the run completed"),
+        Error(f) => {
+            let mut text = string.new()
+            bench.push_failure(mut text, f)
+            fail(take text)
+        },
+    }
+}
+
+/// bug: a download that ends early is reported as complete.
+/// oracle: a server finishing after 4,095 of 4,096 bytes is Short(4096, 4095).
+@test
+fn short_download_is_refused(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let mut plan = bench.plan(1, 1, 1, 0, 4096, false, 1452)
+    plan.server.download = 4095
+    match bench.run(tasks, n, clock, r, take plan) {
+        Error(Fault(Short(expected: 4096, received: 4095))) => Ok(()),
+        Ok(_) => fail("the run completed"),
+        Error(f) => {
+            let mut text = string.new()
+            bench.push_failure(mut text, f)
+            fail(take text)
+        },
+    }
+}
+
+/// bug: the server answers an upload without checking it.
+/// oracle: the server closes a connection whose upload breaks the exchange with
+/// PROTOCOL_ERROR, which the client sees as the peer's close code.
+@test
+fn wrong_upload_content_closes_the_connection(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let mut plan = bench.plan(1, 1, 1, 4096, 4096, false, 1452)
+    plan.client.fill = 0xac
+    match bench.run(tasks, n, clock, r, take plan) {
+        Error(PeerClosed(code)) if code == exchange.PROTOCOL_ERROR => Ok(()),
+        Ok(_) => fail("the run completed"),
+        Error(f) => {
+            let mut text = string.new()
+            bench.push_failure(mut text, f)
+            fail(take text)
+        },
+    }
+}

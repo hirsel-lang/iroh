@@ -1,0 +1,68 @@
+pkg_v1.Package(
+    name: "local/iroh_bench",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("The n0/iroh-bench/0 stream workload between iroh endpoints over loopback UDP."),
+    charge: ChargeV1,
+    sources: [
+        ("peers.hirsel", "bench"),
+        ("main.hirsel", "main"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        (
+            "exchange",
+            Path(
+                package: "hirsel.ai/exchange",
+                major: 1,
+                path: "../libs/exchange",
+                authority: [],
+            ),
+        ),
+        (
+            "iroh",
+            Path(
+                package: "hirsel.ai/iroh",
+                major: 1,
+                path: "../iroh",
+                authority: [Net, Clock, Random, Secret],
+            ),
+        ),
+        (
+            "quic",
+            Path(
+                package: "hirsel.ai/quic",
+                major: 1,
+                path: "../libs/quic",
+                authority: [Net, Clock, Random, Secret],
+            ),
+        ),
+    ],
+    build: Some(Build(root_limit: Some(8589934592))),
+    program: Some(Program(
+        module: Some("main"),
+        grants: Some([
+            Clock,
+            Random,
+            Tasks,
+            Stdout,
+            Stderr,
+            Net(UdpBind(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+            Net(UdpSend(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+            Net(UdpBind(cidr: "::1/128", first_port: 0, last_port: 65535)),
+            Net(UdpSend(cidr: "::1/128", first_port: 0, last_port: 65535)),
+        ]),
+    )),
+    tests: Some(Tests(
+        sources: [("laws.hirsel", "laws")],
+        root_limit: Some(2147483648),
+        grants: [
+            Clock,
+            Random,
+            Tasks,
+            Net(UdpBind(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+            Net(UdpSend(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+        ],
+        runs: [],
+    )),
+)

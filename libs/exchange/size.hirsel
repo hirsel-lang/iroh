@@ -1,0 +1,41 @@
+/// A byte count with an optional binary suffix: k (KiB), M (MiB), G (GiB) or T (TiB).
+/// "1G" is 1073741824 and "0" is 0. None for an empty or non-decimal count, any other
+/// suffix, or a value past u64.
+pub fn parse_size(text: String) -> Option[u64] noalloc {
+    let s = string.trim(text)
+    let n = string.byte_len(s)
+    if n == 0 {
+        return None
+    }
+    let last = string.as_bytes(s)[n - 1]
+    let shift: u32 = if last == b'k' {
+        10
+    } else if last == b'M' {
+        20
+    } else if last == b'G' {
+        30
+    } else if last == b'T' {
+        40
+    } else {
+        0
+    }
+    let digits = if shift == 0 {
+        s
+    } else {
+        string.slice(s, 0, n - 1)
+    }
+    let m = string.byte_len(digits)
+    if m == 0 {
+        return None
+    }
+    for b in string.as_bytes(digits) {
+        if b < b'0' || b > b'9' {
+            return None
+        }
+    }
+    let parsed: Result[u64, ParseError] = int.parse(digits)
+    let Ok(base) = parsed else {
+        return None
+    }
+    int.checked_mul(base, 1u64 << int.widen(shift))
+}

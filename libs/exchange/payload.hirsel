@@ -1,0 +1,140 @@
+// The n0/iroh-bench/0 stream exchange. A client opens a bidirectional stream, writes its
+// upload and finishes its send side. The server reads that upload to its end, then writes
+// its download and finishes. Every payload byte on either side is FILL. Neither side
+// announces a size: each end is configured with what it sends and what it expects.
+
+/// The application protocol both benchmark endpoints offer.
+pub const ALPN: String = "n0/iroh-bench/0"
+
+/// Every payload byte a conforming sender writes.
+pub const FILL: u8 = 0xab
+
+/// The largest piece a sender hands its stream in one write.
+pub const CHUNK: u64 = 1048576
+
+/// The application close code for a connection whose stream bytes broke the exchange.
+pub const PROTOCOL_ERROR: u64 = 1
+
+/// Why a received direction is refused.
+pub type Fault: key + send =
+    WrongContent(offset: u64, found: u8)
+    | Overrun(expected: u64, received: u64)
+    | Short(expected: u64, received: u64)
+
+/// One sent direction of one stream.
+pub type Outgoing: send {
+    total: u64,
+    sent: u64,
+    closed: bool
+}
+
+/// One received direction of one stream, checked as it arrives.
+pub type Incoming: send {
+    expected: u64,
+    received: u64,
+    chunks: u64,
+    first_at: Option[u64],
+    fault: Option[Fault],
+    ended: bool
+}
+
+/// The block a sender writes from: min(CHUNK, largest) bytes of fill. A conforming sender
+/// passes FILL.
+/// Alloc: the block's length.
+pub fn block(largest: u64, fill: u8) -> Bytes {
+    list.filled(order.min(largest, CHUNK), fill)
+}
+
+pub fn outgoing(total: u64) -> Outgoing noalloc {
+    Outgoing(total, sent: 0, closed: false)
+}
+
+/// The next piece to write as (length, fin). A finished direction gives (0, false);
+/// an empty one gives (0, true) once, so its FIN is still sent.
+pub fn piece(o: Outgoing) -> (u64, bool) noalloc {
+    if o.closed {
+        return (0, false)
+    }
+    let left = o.total - o.sent
+    let n = order.min(left, CHUNK)
+    (n, n == left)
+}
+
+/// Records that the stream took n bytes of the piece last returned by `piece`. The
+/// direction closes when the final piece was taken whole, which is when its FIN went in.
+pub fn wrote(mut o: Outgoing, n: u64) noalloc {
+    assert(!o.closed)
+    assert(n <= o.total - o.sent)
+    o.sent += n
+    if o.sent == o.total {
+        o.closed = true
+    }
+}
+
+pub fn incoming(expected: u64) -> Incoming noalloc {
+    Incoming(expected, received: 0, chunks: 0, first_at: None, fault: None, ended: false)
+}
+
+/// Checks one read of data arriving at `at`, in stream order. An empty read is not a
+/// chunk. The first fault is kept: every later call returns it and counts nothing.
+pub fn accept(mut i: Incoming, at: u64, data: Bytes) -> Result[(), Fault] noalloc {
+    if let Some(f) = i.fault {
+        return Error(f)
+    }
+    assert(!i.ended)
+    let n = list.len(data)
+    if n == 0 {
+        return Ok(())
+    }
+    if i.first_at == None {
+        i.first_at = Some(at)
+    }
+    i.chunks += 1
+    // received never passes expected: a read that would is refused here.
+    if n > i.expected - i.received {
+        let f = Overrun(expected: i.expected, received: i.received + n)
+        i.fault = Some(f)
+        return Error(f)
+    }
+    if list.count_byte(data, 0, n, FILL) != n {
+        let mut k = 0u64
+        while data[k] == FILL {
+            k += 1
+        }
+        let f = WrongContent(offset: i.received + k, found: data[k])
+        i.fault = Some(f)
+        return Error(f)
+    }
+    i.received += n
+    Ok(())
+}
+
+/// Closes the direction at its FIN: Ok with the byte count when exactly the expected
+/// bytes arrived.
+pub fn end(mut i: Incoming) -> Result[u64, Fault] noalloc {
+    if let Some(f) = i.fault {
+        return Error(f)
+    }
+    i.ended = true
+    if i.received < i.expected {
+        let f = Short(expected: i.expected, received: i.received)
+        i.fault = Some(f)
+        return Error(f)
+    }
+    Ok(i.received)
+}
+
+/// One line naming a fault.
+pub fn push_fault(mut out: String, f: Fault) {
+    match f {
+        WrongContent(offset: offset, found: found) => {
+            string.push(mut out, "wrong content at byte \(offset): 0x\(found:02x)")
+        },
+        Overrun(expected: expected, received: received) => {
+            string.push(mut out, "overrun: \(received) bytes where \(expected) were expected")
+        },
+        Short(expected: expected, received: received) => {
+            string.push(mut out, "short transfer: \(received) of \(expected) bytes")
+        },
+    }
+}
