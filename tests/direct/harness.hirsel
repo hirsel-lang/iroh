@@ -1,0 +1,150 @@
+pub const TEST_ALPN: String = "iroh-direct/test/0"
+
+pub const SECOND: u64 = 1000000000
+
+pub const DRIVE_SLICE: u64 = 10000000
+
+pub const TEST_DEADLINE: u64 = 15000000000
+
+/// How long a refused dial is watched for traffic it must not cause.
+pub const QUIET_WAIT: u64 = 300000000
+
+pub const READ_BUF: u64 = 65536
+
+pub const WRITE_CHUNK: u64 = 65536
+
+pub const TLS_NO_APPLICATION_PROTOCOL: u64 = 0x0178
+
+pub type PeerInfo: send {
+    addr: Addr,
+    id: Bytes
+}
+
+pub fn bind_local(network: Net) -> (UdpSocket, Addr) waits {
+    result
+        .unwrap(host.udp_bind(
+        network,
+        std.net.localhost(0),
+        UdpOptions(
+            slots: 64,
+            slot_bytes: 2048,
+            recv_bytes: 0,
+            send_bytes: 0,
+            busy_poll_us: 0,
+            stamps: None,
+        ),
+    ))
+}
+
+pub fn drive_step(
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut sock: UdpSocket,
+    mut events: List[quic.Event],
+    deadline: u64,
+) waits {
+    let now = host.mono_ns(clock)
+    if now >= deadline {
+        fail("direct endpoint deadline exceeded")
+    }
+    let until = order.min(deadline, now + DRIVE_SLICE)
+    result.unwrap(iroh.drive(mut e, clock, mut sock, mut events, until))
+}
+
+pub fn drain_read(
+    mut e: iroh.Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    mut scratch: Bytes,
+    mut into: Bytes,
+) -> bool {
+    while true {
+        list.clear(mut scratch)
+        let fin = result.unwrap(iroh.read(mut e, c, s, mut scratch))
+        let n = list.len(scratch)
+        if n > 0 {
+            list.append(mut into, scratch)
+        }
+        if fin {
+            return true
+        }
+        if n == 0 {
+            return false
+        }
+    }
+    false
+}
+
+pub fn write_some(
+    mut e: iroh.Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    payload: Bytes,
+    sent: u64,
+    fin: bool,
+) -> (u64, bool) {
+    let total = list.len(payload)
+    let mut pos = sent
+    if total == 0 {
+        if fin {
+            let _ = result.unwrap(iroh.write(mut e, c, s, b"", true))
+            return (0, true)
+        }
+        return (0, false)
+    }
+    while pos < total {
+        let end = order.min(total, pos + WRITE_CHUNK)
+        let want = end - pos
+        let last = fin && end == total
+        let n = result.unwrap(iroh.write(mut e, c, s, list.slice(payload, pos, end), last))
+        pos += n
+        if n == want && end == total {
+            return (pos, true)
+        }
+        if n < want {
+            return (pos, false)
+        }
+    }
+    (pos, true)
+}
+
+pub fn pattern_byte(seed: u64, offset: u64) -> u8 {
+    int.narrow(((offset * 31 + seed * 17 + 7) & 0xff))
+}
+
+pub fn fill_pattern(mut buf: Bytes, seed: u64, start: u64, count: u64) {
+    list.clear(mut buf)
+    for i in 0u64 .. count {
+        list.push(mut buf, pattern_byte(seed, start + i))
+    }
+}
+
+pub fn verify_pattern(buf: Bytes, seed: u64, start: u64) {
+    let n = list.len(buf)
+    for i in 0u64 .. n {
+        assert(buf[i] == pattern_byte(seed, start + i))
+    }
+}
+
+pub fn encode_u64(v: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(8)
+    list.put_word_be(mut b, v)
+    take b
+}
+
+pub fn decode_u64(b: Bytes) -> u64 {
+    assert(list.len(b) == 8)
+    let mut out: u64 = 0
+    for i in 0u64 .. 8 {
+        out = (out << 8) | int.widen(b[i])
+    }
+    out
+}
+
+pub fn is_alpn_refusal(reason: quic.CloseReason) -> bool {
+    match reason {
+        Refused(Alpn) => true,
+        Transport(code: code, ..) => code == TLS_NO_APPLICATION_PROTOCOL,
+        _ => false,
+    }
+}

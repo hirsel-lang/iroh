@@ -1,0 +1,1058 @@
+const TASK_BUDGET: u64 = 33554432
+
+const FLOW_BYTES: u64 = 2097152
+
+const MULTI_STREAMS: u64 = 8
+
+const MULTI_STREAM_BYTES: u64 = 32768
+
+type DualPeerJob: send {
+    network: Net,
+    clock: Clock,
+    random: Random,
+    my_info_tx: Sender[direct.PeerInfo],
+    peer_info_rx: Receiver[direct.PeerInfo],
+    my_ready_tx: Sender[()],
+    peer_ready_rx: Receiver[()],
+    my_closed_tx: Sender[()],
+    peer_closed_rx: Receiver[()]
+}
+
+type DualPeerOutcome: send {
+    local_id: Bytes,
+    peer_id: Bytes,
+    out_alpn: String,
+    in_alpn: String,
+    out_reply: Bytes,
+    in_request: Bytes,
+    in_close_code: u64
+}
+
+fn dual_peer(take job: DualPeerJob) -> DualPeerOutcome waits {
+    let (take opened, local_addr) = direct.bind_local(job.network)
+    let mut sock = take opened
+    let mut ep = result.unwrap(iroh.create(job.random, direct.TEST_ALPN))
+    let my_id = iroh.id(ep)
+    assert(list.len(my_id) == 32)
+    result.unwrap(channel.send(job.my_info_tx, direct.PeerInfo(addr: local_addr, id: clone(my_id))))
+    let peer = result.unwrap(channel.receive(job.peer_info_rx))
+    assert(list.len(peer.id) == 32)
+    assert(peer.id != my_id)
+    assert(peer.addr != local_addr)
+    result.unwrap(iroh.allow(mut ep, peer.id))
+    result.unwrap(channel.send(job.my_ready_tx, ()))
+    result.unwrap(channel.receive(job.peer_ready_rx))
+
+    let deadline = host.mono_ns(job.clock) + direct.TEST_DEADLINE
+    let out_c = result.unwrap(iroh.dial(mut ep, host.mono_ns(job.clock), peer.addr, peer.id))
+
+    let mut out_connected = false
+    let mut out_alpn = string.new()
+    let mut out_stream: Option[quic.StreamId] = None
+    let mut out_sent: u64 = 0
+    let mut out_write_done = false
+    let mut out_recv: Bytes = list.new()
+    let mut out_recv_fin = false
+    let mut out_closed_local = false
+
+    let mut in_conn: Option[quic.ConnectionHandle] = None
+    let mut in_alpn = string.new()
+    let mut in_stream: Option[quic.StreamId] = None
+    let mut in_recv: Bytes = list.new()
+    let mut in_recv_fin = false
+    let mut in_sent: u64 = 0
+    let mut in_write_done = false
+    let mut in_close_code: Option[u64] = None
+
+    let mut peer_saw_our_close = false
+    let mut events: List[quic.Event] = list.new()
+    let mut scratch: Bytes = list.with_capacity(direct.READ_BUF)
+
+    while true {
+        if !peer_saw_our_close {
+            if let Ok(()) = channel.try_receive(job.peer_closed_rx) {
+                peer_saw_our_close = true
+            }
+        }
+        if out_closed_local && in_close_code == Some(1) && peer_saw_our_close {
+            break
+        }
+        direct.drive_step(mut ep, job.clock, mut sock, mut events, deadline)
+        for ev in events {
+            match ev {
+                Connected(c: c, alpn: alpn) => {
+                    assert(alpn == direct.TEST_ALPN)
+                    assert(iroh.peer(ep, c) == Some(clone(peer.id)))
+                    if c == out_c {
+                        assert(!out_connected)
+                        out_connected = true
+                        out_alpn = string.from(alpn)
+                        let s = result.unwrap(iroh.open(mut ep, out_c, true))
+                        out_stream = Some(s)
+                        let (
+                            next_sent,
+                            done,
+                        ) = direct.write_some(mut ep, out_c, s, b"hello", out_sent, true)
+                        out_sent = next_sent
+                        out_write_done = done
+                    } else {
+                        assert(in_conn == None)
+                        in_conn = Some(c)
+                        in_alpn = string.from(alpn)
+                    }
+                },
+                Opened(c: c, s: s, ..) => {
+                    if in_conn == Some(c) {
+                        assert(in_stream == None)
+                        in_stream = Some(s)
+                    }
+                },
+                Closed(c, reason) => {
+                    if in_conn == Some(c) {
+                        match reason {
+                            Application(code: code) => {
+                                assert(code == 1)
+                                assert(in_recv_fin && in_write_done)
+                                in_close_code = Some(code)
+                                result.unwrap(channel.send(job.my_closed_tx, ()))
+                            },
+                            _ => fail("expected Application(1) close on inbound"),
+                        }
+                    } else if c == out_c && !out_closed_local {
+                        fail("outbound connection closed before reply arrived")
+                    }
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut events)
+
+        if out_connected && !out_closed_local {
+            if let Some(s) = out_stream {
+                if !out_write_done {
+                    let (
+                        next_sent,
+                        done,
+                    ) = direct.write_some(mut ep, out_c, s, b"hello", out_sent, true)
+                    out_sent = next_sent
+                    out_write_done = done
+                }
+                if !out_recv_fin {
+                    if direct.drain_read(mut ep, out_c, s, mut scratch, mut out_recv) {
+                        out_recv_fin = true
+                        assert(out_recv == b"world")
+                        assert(out_write_done)
+                        iroh.close(mut ep, out_c, 1)
+                        out_closed_local = true
+                    }
+                }
+            }
+        }
+
+        if let (Some(ic), Some(is)) = (in_conn, in_stream) {
+            if in_close_code == None {
+                if !in_recv_fin {
+                    if direct.drain_read(mut ep, ic, is, mut scratch, mut in_recv) {
+                        in_recv_fin = true
+                        assert(in_recv == b"hello")
+                    }
+                }
+                if in_recv_fin && !in_write_done {
+                    let (
+                        next_sent,
+                        done,
+                    ) = direct.write_some(mut ep, ic, is, b"world", in_sent, true)
+                    in_sent = next_sent
+                    in_write_done = done
+                }
+            }
+        }
+    }
+
+    DualPeerOutcome(
+        local_id: take my_id,
+        peer_id: clone(peer.id),
+        out_alpn: take out_alpn,
+        in_alpn: take in_alpn,
+        out_reply: take out_recv,
+        in_request: take in_recv,
+        in_close_code: option.unwrap(in_close_code),
+    )
+}
+
+@test
+fn endpoint_bidi_send_recv(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (
+        p1_info_tx,
+        p1_info_rx,
+    ): (Sender[direct.PeerInfo], Receiver[direct.PeerInfo]) = channel.new(1)
+    let (
+        p2_info_tx,
+        p2_info_rx,
+    ): (Sender[direct.PeerInfo], Receiver[direct.PeerInfo]) = channel.new(1)
+    let (p1_ready_tx, p1_ready_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (p2_ready_tx, p2_ready_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (p1_closed_tx, p1_closed_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (p2_closed_tx, p2_closed_rx): (Sender[()], Receiver[()]) = channel.new(1)
+
+    let job1 = DualPeerJob(
+        network: network,
+        clock: clock,
+        random: random,
+        my_info_tx: take p1_info_tx,
+        peer_info_rx: take p2_info_rx,
+        my_ready_tx: take p1_ready_tx,
+        peer_ready_rx: take p2_ready_rx,
+        my_closed_tx: take p1_closed_tx,
+        peer_closed_rx: take p2_closed_rx,
+    )
+    let job2 = DualPeerJob(
+        network: network,
+        clock: clock,
+        random: random,
+        my_info_tx: take p2_info_tx,
+        peer_info_rx: take p1_info_rx,
+        my_ready_tx: take p2_ready_tx,
+        peer_ready_rx: take p1_ready_rx,
+        my_closed_tx: take p2_closed_tx,
+        peer_closed_rx: take p1_closed_rx,
+    )
+
+    let t1 = task.spawn(tasks, bytes TASK_BUDGET, take job1, dual_peer)
+    let t2 = task.spawn(tasks, bytes TASK_BUDGET, take job2, dual_peer)
+    let r1 = result.unwrap(task.join(take t1))
+    let r2 = result.unwrap(task.join(take t2))
+
+    assert(r1.local_id == r2.peer_id)
+    assert(r2.local_id == r1.peer_id)
+    assert(r1.local_id != r2.local_id)
+    assert(r1.out_alpn == direct.TEST_ALPN)
+    assert(r1.in_alpn == direct.TEST_ALPN)
+    assert(r2.out_alpn == direct.TEST_ALPN)
+    assert(r2.in_alpn == direct.TEST_ALPN)
+    assert(r1.out_reply == b"world")
+    assert(r1.in_request == b"hello")
+    assert(r1.in_close_code == 1)
+    assert(r2.out_reply == b"world")
+    assert(r2.in_request == b"hello")
+    assert(r2.in_close_code == 1)
+    Ok(())
+}
+
+/// Dialing this endpoint's own id is refused by `dial` itself, at any address: no handle,
+/// no admitted connection, and nothing reaches the wire afterwards. The sink socket stands
+/// at the dialed address, so a packet sent anyway would arrive there.
+@test
+fn self_dial_refused_before_any_packet(network: Net, clock: Clock, random: Random) -> Result[(), ()] waits {
+    let (take opened, own_addr) = direct.bind_local(network)
+    let mut sock = take opened
+    let (take sink_opened, sink_addr) = direct.bind_local(network)
+    let mut sink = take sink_opened
+    let mut ep = result.unwrap(iroh.create(random, direct.TEST_ALPN))
+    let me = iroh.id(ep)
+    let now = host.mono_ns(clock)
+    if let Ok(_) = iroh.dial(mut ep, now, sink_addr, me) {
+        fail("dialing the endpoint's own id at another address was not refused")
+    }
+    if let Ok(_) = iroh.dial(mut ep, now, own_addr, me) {
+        fail("dialing the endpoint's own id at its own address was not refused")
+    }
+    let mut events: List[quic.Event] = list.new()
+    let quiet = host.mono_ns(clock) + direct.QUIET_WAIT
+    while host.mono_ns(clock) < quiet {
+        list.clear(mut events)
+        result.unwrap(iroh.drive(mut ep, clock, mut sock, mut events, quiet))
+        assert(list.len(events) == 0)
+    }
+    assert(iroh.connections(ep) == 0)
+    let mut buf: Bytes = list.with_capacity(65536)
+    let mut got: List[UdpPacket] = list.new()
+    let n = result.unwrap(host.udp_recv(mut sink, mut buf, mut got, At(clock, host.mono_ns(clock) + direct.DRIVE_SLICE)))
+    assert(n == 0)
+    Ok(())
+}
+
+type RefusalServerJob: send {
+    network: Net,
+    clock: Clock,
+    random: Random,
+    alpn: String,
+    allow_peer: bool,
+    server_info_tx: Sender[direct.PeerInfo],
+    client_id_rx: Receiver[Bytes],
+    ready_tx: Sender[()],
+    stop_rx: Receiver[()]
+}
+
+/// Serves until told to stop. Returns how many connections reached the application and how
+/// many the admission gate refused.
+fn refusal_server(take job: RefusalServerJob) -> (u64, u64) waits {
+    let (take opened, addr) = direct.bind_local(job.network)
+    let mut sock = take opened
+    let mut ep = result.unwrap(iroh.create(job.random, job.alpn))
+    result.unwrap(channel.send(job.server_info_tx, direct.PeerInfo(addr: addr, id: iroh.id(ep))))
+    let client_id = result.unwrap(channel.receive(job.client_id_rx))
+    if job.allow_peer {
+        result.unwrap(iroh.allow(mut ep, client_id))
+    }
+    result.unwrap(channel.send(job.ready_tx, ()))
+
+    let deadline = host.mono_ns(job.clock) + direct.TEST_DEADLINE
+    let mut events: List[quic.Event] = list.new()
+    let mut connected_count: u64 = 0
+    while true {
+        if let Ok(()) = channel.try_receive(job.stop_rx) {
+            break
+        }
+        direct.drive_step(mut ep, job.clock, mut sock, mut events, deadline)
+        for ev in events {
+            match ev {
+                Connected(..) => {
+                    connected_count += 1
+                },
+                Opened(..) => fail("refused peer must not open streams"),
+                _ => (),
+            }
+        }
+        list.clear(mut events)
+    }
+    (connected_count, iroh.refused(ep))
+}
+
+/// An endpoint without an ALPN cannot exist, so it can never offer an empty protocol list.
+@test
+fn empty_alpn_refused(random: Random) -> Result[(), ()] {
+    if let Ok(_) = iroh.create(random, "") {
+        fail("an endpoint was created without an ALPN")
+    }
+    Ok(())
+}
+
+@test
+fn alpn_mismatch_refused(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (
+        s_info_tx,
+        s_info_rx,
+    ): (Sender[direct.PeerInfo], Receiver[direct.PeerInfo]) = channel.new(1)
+    let (c_id_tx, c_id_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let (ready_tx, ready_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (stop_tx, stop_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let srv = task.spawn(
+        tasks,
+        bytes TASK_BUDGET,
+        RefusalServerJob(
+            network: network,
+            clock: clock,
+            random: random,
+            alpn: "iroh-direct/alpn-server/0",
+            allow_peer: true,
+            server_info_tx: take s_info_tx,
+            client_id_rx: take c_id_rx,
+            ready_tx: take ready_tx,
+            stop_rx: take stop_rx,
+        ),
+        refusal_server,
+    )
+
+    let (take opened, _) = direct.bind_local(network)
+    let mut sock = take opened
+    let mut client = result.unwrap(iroh.create(random, "iroh-direct/alpn-client/0"))
+    let server = result.unwrap(channel.receive(s_info_rx))
+    result.unwrap(channel.send(c_id_tx, iroh.id(client)))
+    result.unwrap(channel.receive(ready_rx))
+
+    let deadline = host.mono_ns(clock) + direct.TEST_DEADLINE
+    let c = result.unwrap(iroh.dial(mut client, host.mono_ns(clock), server.addr, server.id))
+    let mut events: List[quic.Event] = list.new()
+    let mut closed = false
+    while !closed {
+        direct.drive_step(mut client, clock, mut sock, mut events, deadline)
+        for ev in events {
+            match ev {
+                Connected(..) => fail("mismatched ALPN must not connect"),
+                Closed(h, reason) => {
+                    if h == c {
+                        assert(direct.is_alpn_refusal(reason))
+                        closed = true
+                    }
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut events)
+    }
+
+    result.unwrap(channel.send(stop_tx, ()))
+    assert(result.unwrap(task.join(take srv)) == (0, 0))
+    Ok(())
+}
+
+/// A peer that proves a key holding no grant is closed with REFUSED by the server's gate,
+/// and the server application never sees it.
+@test
+fn unauthorized_peer_refused(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (
+        s_info_tx,
+        s_info_rx,
+    ): (Sender[direct.PeerInfo], Receiver[direct.PeerInfo]) = channel.new(1)
+    let (c_id_tx, c_id_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let (ready_tx, ready_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (stop_tx, stop_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let srv = task.spawn(
+        tasks,
+        bytes TASK_BUDGET,
+        RefusalServerJob(
+            network: network,
+            clock: clock,
+            random: random,
+            alpn: direct.TEST_ALPN,
+            allow_peer: false,
+            server_info_tx: take s_info_tx,
+            client_id_rx: take c_id_rx,
+            ready_tx: take ready_tx,
+            stop_rx: take stop_rx,
+        ),
+        refusal_server,
+    )
+
+    let (take opened, _) = direct.bind_local(network)
+    let mut sock = take opened
+    let mut client = result.unwrap(iroh.create(random, direct.TEST_ALPN))
+    let server = result.unwrap(channel.receive(s_info_rx))
+    result.unwrap(channel.send(c_id_tx, iroh.id(client)))
+    result.unwrap(channel.receive(ready_rx))
+
+    let deadline = host.mono_ns(clock) + direct.TEST_DEADLINE
+    let c = result.unwrap(iroh.dial(mut client, host.mono_ns(clock), server.addr, server.id))
+    let mut events: List[quic.Event] = list.new()
+    let mut closed = false
+    while !closed {
+        direct.drive_step(mut client, clock, mut sock, mut events, deadline)
+        for ev in events {
+            match ev {
+                Opened(..) => fail("a refused connection must carry no stream"),
+                Closed(h, reason) => {
+                    if h == c {
+                        match reason {
+                            Application(code: code) => {
+                                assert(code == iroh.REFUSED)
+                                closed = true
+                            },
+                            _ => fail("an unauthorized peer must be closed with REFUSED"),
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut events)
+    }
+    assert(iroh.connections(client) == 0)
+
+    result.unwrap(channel.send(stop_tx, ()))
+    assert(result.unwrap(task.join(take srv)) == (0, 1))
+    Ok(())
+}
+
+type ReconnectServerJob: send {
+    network: Net,
+    clock: Clock,
+    random: Random,
+    server_info_tx: Sender[direct.PeerInfo],
+    client_id_rx: Receiver[Bytes],
+    ready_tx: Sender[()],
+    round_done_tx: Sender[u64]
+}
+
+fn reconnect_server(take job: ReconnectServerJob) -> u64 waits {
+    let (take opened, addr) = direct.bind_local(job.network)
+    let mut sock = take opened
+    let mut ep = result.unwrap(iroh.create(job.random, direct.TEST_ALPN))
+    result.unwrap(channel.send(job.server_info_tx, direct.PeerInfo(addr: addr, id: iroh.id(ep))))
+    let client_id = result.unwrap(channel.receive(job.client_id_rx))
+    result.unwrap(iroh.allow(mut ep, client_id))
+    result.unwrap(channel.send(job.ready_tx, ()))
+
+    let deadline = host.mono_ns(job.clock) + direct.TEST_DEADLINE
+    let mut events: List[quic.Event] = list.new()
+    let mut scratch: Bytes = list.with_capacity(direct.READ_BUF)
+    let mut completed: u64 = 0
+
+    for round in 0u64 .. 2 {
+        let want_req: Bytes = if round == 0 {
+            b"reconnect-ping-1"
+        } else {
+            b"reconnect-ping-2"
+        }
+        let reply: Bytes = if round == 0 {
+            b"reconnect-pong-1"
+        } else {
+            b"reconnect-pong-2"
+        }
+        let want_code: u64 = if round == 0 {
+            7
+        } else {
+            9
+        }
+        let mut conn: Option[quic.ConnectionHandle] = None
+        let mut stream: Option[quic.StreamId] = None
+        let mut recv: Bytes = list.new()
+        let mut recv_fin = false
+        let mut sent: u64 = 0
+        let mut write_done = false
+        let mut closed_code: Option[u64] = None
+
+        while closed_code == None {
+            direct.drive_step(mut ep, job.clock, mut sock, mut events, deadline)
+            for ev in events {
+                match ev {
+                    Connected(c: c, alpn: alpn) => {
+                        assert(alpn == direct.TEST_ALPN)
+                        assert(iroh.peer(ep, c) == Some(clone(client_id)))
+                        assert(conn == None)
+                        conn = Some(c)
+                    },
+                    Opened(c: c, s: s, ..) => {
+                        if conn == Some(c) {
+                            assert(stream == None)
+                            stream = Some(s)
+                        }
+                    },
+                    Closed(c, reason) => {
+                        if conn == Some(c) {
+                            match reason {
+                                Application(code: code) => {
+                                    assert(code == want_code)
+                                    assert(recv_fin && write_done)
+                                    closed_code = Some(code)
+                                },
+                                _ => fail("expected application close during reconnect"),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            list.clear(mut events)
+
+            if let (Some(c), Some(s)) = (conn, stream) {
+                if closed_code == None {
+                    if !recv_fin {
+                        if direct.drain_read(mut ep, c, s, mut scratch, mut recv) {
+                            recv_fin = true
+                            assert(recv == want_req)
+                        }
+                    }
+                    if recv_fin && !write_done {
+                        let (next_sent, done) = direct.write_some(mut ep, c, s, reply, sent, true)
+                        sent = next_sent
+                        write_done = done
+                    }
+                }
+            }
+        }
+        completed += 1
+        result.unwrap(channel.send(job.round_done_tx, round))
+    }
+
+    completed
+}
+
+@test
+fn endpoint_reconnect(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (
+        s_info_tx,
+        s_info_rx,
+    ): (Sender[direct.PeerInfo], Receiver[direct.PeerInfo]) = channel.new(1)
+    let (c_id_tx, c_id_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let (ready_tx, ready_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (round_done_tx, round_done_rx): (Sender[u64], Receiver[u64]) = channel.new(2)
+
+    let srv = task.spawn(
+        tasks,
+        bytes TASK_BUDGET,
+        ReconnectServerJob(
+            network: network,
+            clock: clock,
+            random: random,
+            server_info_tx: take s_info_tx,
+            client_id_rx: take c_id_rx,
+            ready_tx: take ready_tx,
+            round_done_tx: take round_done_tx,
+        ),
+        reconnect_server,
+    )
+
+    let (take opened, _) = direct.bind_local(network)
+    let mut sock = take opened
+    let mut client = result.unwrap(iroh.create(random, direct.TEST_ALPN))
+    let server = result.unwrap(channel.receive(s_info_rx))
+    result.unwrap(channel.send(c_id_tx, iroh.id(client)))
+    result.unwrap(channel.receive(ready_rx))
+
+    let deadline = host.mono_ns(clock) + direct.TEST_DEADLINE
+    let mut events: List[quic.Event] = list.new()
+    let mut scratch: Bytes = list.with_capacity(direct.READ_BUF)
+    let mut first_handle: Option[quic.ConnectionHandle] = None
+
+    for round in 0u64 .. 2 {
+        let req: Bytes = if round == 0 {
+            b"reconnect-ping-1"
+        } else {
+            b"reconnect-ping-2"
+        }
+        let want_reply: Bytes = if round == 0 {
+            b"reconnect-pong-1"
+        } else {
+            b"reconnect-pong-2"
+        }
+        let close_code: u64 = if round == 0 {
+            7
+        } else {
+            9
+        }
+        let c = result.unwrap(iroh.dial(mut client, host.mono_ns(clock), server.addr, server.id))
+        if let Some(prev) = first_handle {
+            assert(c != prev)
+        } else {
+            first_handle = Some(c)
+        }
+
+        let mut connected = false
+        let mut stream: Option[quic.StreamId] = None
+        let mut sent: u64 = 0
+        let mut write_done = false
+        let mut recv: Bytes = list.new()
+        let mut recv_fin = false
+        let mut closed_local = false
+        let mut server_saw_close = false
+
+        while !(closed_local && server_saw_close) {
+            if !server_saw_close {
+                if let Ok(done_round) = channel.try_receive(round_done_rx) {
+                    assert(done_round == round)
+                    server_saw_close = true
+                }
+            }
+            if closed_local && server_saw_close {
+                break
+            }
+            direct.drive_step(mut client, clock, mut sock, mut events, deadline)
+            for ev in events {
+                match ev {
+                    Connected(c: h, alpn: alpn) => {
+                        assert(h == c)
+                        assert(alpn == direct.TEST_ALPN)
+                        assert(iroh.peer(client, h) == Some(clone(server.id)))
+                        connected = true
+                        let s = result.unwrap(iroh.open(mut client, c, true))
+                        stream = Some(s)
+                        let (next_sent, done) = direct.write_some(mut client, c, s, req, sent, true)
+                        sent = next_sent
+                        write_done = done
+                    },
+                    Closed(h, _) => {
+                        if h == c && !closed_local {
+                            fail("client connection closed before reply")
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            list.clear(mut events)
+
+            if connected && !closed_local {
+                if let Some(s) = stream {
+                    if !write_done {
+                        let (next_sent, done) = direct.write_some(mut client, c, s, req, sent, true)
+                        sent = next_sent
+                        write_done = done
+                    }
+                    if !recv_fin {
+                        if direct.drain_read(mut client, c, s, mut scratch, mut recv) {
+                            recv_fin = true
+                            assert(recv == want_reply)
+                            assert(write_done)
+                            iroh.close(mut client, c, close_code)
+                            closed_local = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert(result.unwrap(task.join(take srv)) == 2)
+    Ok(())
+}
+
+type EchoStream {
+    id: quic.StreamId,
+    data: Bytes,
+    recv_fin: bool,
+    sent: u64,
+    write_done: bool
+}
+
+type FlowServerJob: send {
+    network: Net,
+    clock: Clock,
+    random: Random,
+    server_info_tx: Sender[direct.PeerInfo],
+    client_id_rx: Receiver[Bytes],
+    ready_tx: Sender[()],
+    closed_tx: Sender[u64]
+}
+
+type FlowServerOutcome: send {
+    bulk_bytes: u64,
+    echo_streams: u64,
+    close_code: u64
+}
+
+fn flow_server(take job: FlowServerJob) -> FlowServerOutcome waits {
+    let (take opened, addr) = direct.bind_local(job.network)
+    let mut sock = take opened
+    let mut ep = result.unwrap(iroh.create(job.random, direct.TEST_ALPN))
+    result.unwrap(channel.send(job.server_info_tx, direct.PeerInfo(addr: addr, id: iroh.id(ep))))
+    let client_id = result.unwrap(channel.receive(job.client_id_rx))
+    result.unwrap(iroh.allow(mut ep, client_id))
+    result.unwrap(channel.send(job.ready_tx, ()))
+
+    let deadline = host.mono_ns(job.clock) + direct.TEST_DEADLINE
+    let mut events: List[quic.Event] = list.new()
+    let mut scratch: Bytes = list.with_capacity(direct.READ_BUF)
+
+    let mut conn: Option[quic.ConnectionHandle] = None
+    let mut bulk_stream: Option[quic.StreamId] = None
+    let mut bulk_received: u64 = 0
+    let mut bulk_fin = false
+    let mut bulk_reply: Bytes = list.new()
+    let mut bulk_reply_sent: u64 = 0
+    let mut bulk_reply_done = false
+
+    let mut echoes: List[EchoStream] = list.new()
+    let mut closed_code: Option[u64] = None
+
+    while closed_code == None {
+        direct.drive_step(mut ep, job.clock, mut sock, mut events, deadline)
+        for ev in events {
+            match ev {
+                Connected(c: c, alpn: alpn) => {
+                    assert(alpn == direct.TEST_ALPN)
+                    assert(iroh.peer(ep, c) == Some(clone(client_id)))
+                    assert(conn == None)
+                    conn = Some(c)
+                },
+                Opened(c: c, s: s, ..) => {
+                    if conn == Some(c) {
+                        if bulk_stream == None {
+                            bulk_stream = Some(s)
+                        } else {
+                            list.push(
+                                mut echoes,
+                                EchoStream(
+                                    id: s,
+                                    data: list.with_capacity(MULTI_STREAM_BYTES),
+                                    recv_fin: false,
+                                    sent: 0,
+                                    write_done: false,
+                                ),
+                            )
+                        }
+                    }
+                },
+                Closed(c, reason) => {
+                    if conn == Some(c) {
+                        match reason {
+                            Application(code: code) => {
+                                assert(code == 42)
+                                closed_code = Some(code)
+                            },
+                            _ => fail("expected Application(42) close on flow control server"),
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut events)
+
+        if let Some(c) = conn {
+            if closed_code == None {
+                if let Some(bs) = bulk_stream {
+                    if !bulk_fin {
+                        while true {
+                            list.clear(mut scratch)
+                            let fin = result.unwrap(iroh.read(mut ep, c, bs, mut scratch))
+                            let n = list.len(scratch)
+                            if n > 0 {
+                                direct.verify_pattern(scratch, 0, bulk_received)
+                                bulk_received += n
+                            }
+                            if fin {
+                                bulk_fin = true
+                                assert(bulk_received == FLOW_BYTES)
+                                bulk_reply = direct.encode_u64(bulk_received)
+                                break
+                            }
+                            if n == 0 {
+                                break
+                            }
+                        }
+                    }
+                    if bulk_fin && !bulk_reply_done {
+                        let (
+                            next_sent,
+                            done,
+                        ) = direct.write_some(mut ep, c, bs, bulk_reply, bulk_reply_sent, true)
+                        bulk_reply_sent = next_sent
+                        bulk_reply_done = done
+                    }
+                }
+
+                for i in 0u64 .. list.len(echoes) {
+                    if !echoes[i].recv_fin {
+                        let sid = echoes[i].id
+                        let mut data = replace(mut echoes[i].data, b"")
+                        let fin = direct.drain_read(mut ep, c, sid, mut scratch, mut data)
+                        echoes[i].data = take data
+                        if fin {
+                            echoes[i].recv_fin = true
+                        }
+                    }
+                    if echoes[i].recv_fin && !echoes[i].write_done {
+                        let sid = echoes[i].id
+                        let (
+                            next_sent,
+                            done,
+                        ) = direct.write_some(mut ep, c, sid, echoes[i].data, echoes[i].sent, true)
+                        echoes[i].sent = next_sent
+                        echoes[i].write_done = done
+                    }
+                }
+            }
+        }
+    }
+
+    let mut finished_echoes: u64 = 0
+    for i in 0u64 .. list.len(echoes) {
+        assert(echoes[i].recv_fin && echoes[i].write_done)
+        assert(list.len(echoes[i].data) == MULTI_STREAM_BYTES)
+        finished_echoes += 1
+    }
+    let code = option.unwrap(closed_code)
+    result.unwrap(channel.send(job.closed_tx, code))
+    FlowServerOutcome(bulk_bytes: bulk_received, echo_streams: finished_echoes, close_code: code)
+}
+
+type ClientEcho {
+    id: quic.StreamId,
+    seed: u64,
+    payload: Bytes,
+    sent: u64,
+    write_done: bool,
+    recv: Bytes,
+    recv_fin: bool
+}
+
+@test
+fn endpoint_flow_control(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (
+        s_info_tx,
+        s_info_rx,
+    ): (Sender[direct.PeerInfo], Receiver[direct.PeerInfo]) = channel.new(1)
+    let (c_id_tx, c_id_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let (ready_tx, ready_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (closed_tx, closed_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+
+    let srv = task.spawn(
+        tasks,
+        bytes TASK_BUDGET,
+        FlowServerJob(
+            network: network,
+            clock: clock,
+            random: random,
+            server_info_tx: take s_info_tx,
+            client_id_rx: take c_id_rx,
+            ready_tx: take ready_tx,
+            closed_tx: take closed_tx,
+        ),
+        flow_server,
+    )
+
+    let (take opened, _) = direct.bind_local(network)
+    let mut sock = take opened
+    let mut client = result.unwrap(iroh.create(random, direct.TEST_ALPN))
+    let server = result.unwrap(channel.receive(s_info_rx))
+    result.unwrap(channel.send(c_id_tx, iroh.id(client)))
+    result.unwrap(channel.receive(ready_rx))
+
+    let deadline = host.mono_ns(clock) + direct.TEST_DEADLINE
+    let c = result.unwrap(iroh.dial(mut client, host.mono_ns(clock), server.addr, server.id))
+
+    let mut events: List[quic.Event] = list.new()
+    let mut scratch: Bytes = list.with_capacity(direct.READ_BUF)
+    let mut chunk: Bytes = list.with_capacity(direct.WRITE_CHUNK)
+
+    let mut connected = false
+    let mut bulk_stream: Option[quic.StreamId] = None
+    let mut bulk_sent: u64 = 0
+    let mut bulk_write_done = false
+    let mut bulk_short_writes: u64 = 0
+    let mut bulk_ack: Bytes = list.new()
+    let mut bulk_ack_fin = false
+
+    let mut echoes: List[ClientEcho] = list.new()
+    let mut echoes_opened = false
+    let mut closed_local = false
+    let mut server_saw_close = false
+
+    while !(closed_local && server_saw_close) {
+        if !server_saw_close {
+            if let Ok(code) = channel.try_receive(closed_rx) {
+                assert(code == 42)
+                server_saw_close = true
+            }
+        }
+        if closed_local && server_saw_close {
+            break
+        }
+        direct.drive_step(mut client, clock, mut sock, mut events, deadline)
+        for ev in events {
+            match ev {
+                Connected(c: h, alpn: alpn) => {
+                    assert(h == c)
+                    assert(alpn == direct.TEST_ALPN)
+                    assert(iroh.peer(client, h) == Some(clone(server.id)))
+                    connected = true
+                    bulk_stream = Some(result.unwrap(iroh.open(mut client, c, true)))
+                },
+                Closed(h, _) => {
+                    if h == c && !closed_local {
+                        fail("flow control connection closed unexpectedly")
+                    }
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut events)
+
+        if connected && !closed_local {
+            if let Some(bs) = bulk_stream {
+                while !bulk_write_done {
+                    let want = order.min(direct.WRITE_CHUNK, FLOW_BYTES - bulk_sent)
+                    direct.fill_pattern(mut chunk, 0, bulk_sent, want)
+                    let last = bulk_sent + want == FLOW_BYTES
+                    let n = result.unwrap(iroh.write(mut client, c, bs, chunk, last))
+                    bulk_sent += n
+                    if n == want && last {
+                        bulk_write_done = true
+                    } else if n < want {
+                        bulk_short_writes += 1
+                        break
+                    }
+                }
+                if !bulk_ack_fin {
+                    if direct.drain_read(mut client, c, bs, mut scratch, mut bulk_ack) {
+                        bulk_ack_fin = true
+                        assert(bulk_write_done)
+                        assert(bulk_short_writes > 0)
+                        assert(direct.decode_u64(bulk_ack) == FLOW_BYTES)
+                    }
+                }
+            }
+
+            if bulk_ack_fin && !echoes_opened {
+                echoes_opened = true
+                for i in 0u64 .. MULTI_STREAMS {
+                    let sid = result.unwrap(iroh.open(mut client, c, true))
+                    let seed = i + 1
+                    let mut payload: Bytes = list.with_capacity(MULTI_STREAM_BYTES)
+                    direct.fill_pattern(mut payload, seed, 0, MULTI_STREAM_BYTES)
+                    list.push(
+                        mut echoes,
+                        ClientEcho(
+                            id: sid,
+                            seed: seed,
+                            payload: take payload,
+                            sent: 0,
+                            write_done: false,
+                            recv: list.with_capacity(MULTI_STREAM_BYTES),
+                            recv_fin: false,
+                        ),
+                    )
+                }
+            }
+
+            if echoes_opened {
+                let mut all_done = true
+                for i in 0u64 .. list.len(echoes) {
+                    let sid = echoes[i].id
+                    if !echoes[i].write_done {
+                        let (
+                            next_sent,
+                            done,
+                        ) = direct.write_some(
+                            mut client,
+                            c,
+                            sid,
+                            echoes[i].payload,
+                            echoes[i].sent,
+                            true,
+                        )
+                        echoes[i].sent = next_sent
+                        echoes[i].write_done = done
+                    }
+                    if !echoes[i].recv_fin {
+                        let mut recv = replace(mut echoes[i].recv, b"")
+                        let fin = direct.drain_read(mut client, c, sid, mut scratch, mut recv)
+                        echoes[i].recv = take recv
+                        if fin {
+                            assert(echoes[i].recv == echoes[i].payload)
+                            echoes[i].recv_fin = true
+                        }
+                    }
+                    if !echoes[i].write_done || !echoes[i].recv_fin {
+                        all_done = false
+                    }
+                }
+                if all_done {
+                    iroh.close(mut client, c, 42)
+                    closed_local = true
+                }
+            }
+        }
+    }
+
+    let out = result.unwrap(task.join(take srv))
+    assert(out.bulk_bytes == FLOW_BYTES)
+    assert(out.echo_streams == MULTI_STREAMS)
+    assert(out.close_code == 42)
+    Ok(())
+}

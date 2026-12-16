@@ -15,7 +15,7 @@ pub type Error =
     | Net(NetError)
     | Key(KeyError)
     | Secret(SecretError)
-    /// An endpoint ID that is not 32 bytes.
+    /// An endpoint ID that is not 32 bytes, or, to `dial`, this endpoint's own ID.
     | InvalidId
     /// The public bytes given with a key are not that key's public half.
     | KeyMismatch
@@ -264,14 +264,15 @@ pub fn allowed(e: Endpoint, peer: Bytes) -> bool {
 
 /// Dial `peer` at `to`. The handshake proves `peer`'s key and this endpoint's; the handle
 /// reaches the application as Connected only then. Until it does, the handle serves only
-/// `close`, and a failed dial ends with Closed.
+/// `close`, and a failed dial ends with Closed. Dialing this endpoint's own ID is refused
+/// with InvalidId at any address, before any packet or key use.
 pub fn dial(
     mut e: Endpoint,
     now: u64,
     to: Addr,
     peer: Bytes,
 ) -> Result[quic.ConnectionHandle, Error] {
-    if list.len(peer) != ID_BYTES {
+    if list.len(peer) != ID_BYTES || peer == e.id {
         return Error(InvalidId)
     }
     let key = match e.dial_key {
