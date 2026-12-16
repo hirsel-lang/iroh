@@ -1,0 +1,1154 @@
+type ProbeState: key = Active(remaining: u8) | Succeeded
+
+type ClientRemoteEntry {
+    seq_no: u64,
+    addr: Addr,
+    probe: ProbeState,
+}
+
+type ServerLocalEntry {
+    addr: Addr,
+    seq_no: u64,
+}
+
+type ServerRemoteEntry {
+    addr: Addr,
+    probe: ProbeState,
+}
+
+type SentChallenge {
+    challenge: u64,
+    remote: Addr,
+    sent_at_ns: u64,
+}
+
+type PendingPathOpen {
+    path: FourTuple,
+    validated_at_ns: u64,
+}
+
+type ExpiryCounts {
+    challenges_expired: u64,
+    pending_opens_expired: u64,
+    round_expired: bool,
+}
+
+pub opaque type State {
+    negotiated: multipath.NegotiatedExtensions,
+    config: Config,
+    admission: AdmissionState,
+    closed: bool,
+    last_now_ns: Option[u64],
+    max_remote_addresses: u64,
+    max_local_addresses: u64,
+    round: u64,
+    round_started_at_ns: Option[u64],
+    round_active: bool,
+    attempt: u8,
+    next_retry_at_ns: Option[u64],
+    client_remotes: List[ClientRemoteEntry],
+    client_locals: List[Addr],
+    paths_to_be_opened: List[PendingPathOpen],
+    server_locals: List[ServerLocalEntry],
+    next_local_addr_id: u64,
+    server_remotes: List[ServerRemoteEntry],
+    sent_challenges: List[SentChallenge],
+    pending_probes: List[Addr],
+}
+
+fn empty_state(
+    negotiated: multipath.NegotiatedExtensions,
+    config: Config,
+    max_remote: u64,
+    max_local: u64,
+) -> State {
+    State(
+        negotiated: negotiated,
+        config: config,
+        admission: Pending,
+        closed: false,
+        last_now_ns: None,
+        max_remote_addresses: max_remote,
+        max_local_addresses: max_local,
+        round: 0,
+        round_started_at_ns: None,
+        round_active: false,
+        attempt: 0,
+        next_retry_at_ns: None,
+        client_remotes: list.new(),
+        client_locals: list.new(),
+        paths_to_be_opened: list.new(),
+        server_locals: list.new(),
+        next_local_addr_id: 0,
+        server_remotes: list.new(),
+        sent_challenges: list.new(),
+        pending_probes: list.new(),
+    )
+}
+
+/// Constructs NAT traversal state from negotiated multipath/NAT extension limits.
+/// Starts in Pending admission; explicit Allow is required before disclosure or probing.
+pub fn from_negotiated(
+    negotiated: multipath.NegotiatedExtensions,
+    config: Config,
+) -> Result[State, NatError] {
+    validate_config(config)?
+    match negotiated.nat_traversal {
+        None => Ok(empty_state(negotiated, config, 0, 0)),
+        Some(nt) => {
+            if negotiated.multipath == None
+                || nt.max_remote_addresses == 0
+                || nt.max_local_addresses == 0 {
+                return Error(InvalidNegotiatedLimits)
+            }
+            Ok(empty_state(
+                negotiated,
+                config,
+                int.widen(nt.max_remote_addresses),
+                int.widen(nt.max_local_addresses),
+            ))
+        },
+    }
+}
+
+/// Constructs an unnegotiated NAT traversal state for the given role.
+pub fn not_negotiated(r: multipath.Role) -> State {
+    let neg = multipath.NegotiatedExtensions(role: r, multipath: None, nat_traversal: None)
+    empty_state(neg, default_config(), 0, 0)
+}
+
+pub fn is_negotiated(s: State) -> bool noalloc {
+    s.negotiated.nat_traversal != None
+}
+
+pub fn role(s: State) -> multipath.Role noalloc {
+    s.negotiated.role
+}
+
+pub fn admission(s: State) -> AdmissionState noalloc {
+    s.admission
+}
+
+pub fn is_closed(s: State) -> bool noalloc {
+    s.closed
+}
+
+pub fn limits(s: State) -> Option[multipath.NatTraversalNegotiated] noalloc {
+    s.negotiated.nat_traversal
+}
+
+pub fn current_round(s: State) -> u64 noalloc {
+    s.round
+}
+
+pub fn current_attempt(s: State) -> u8 noalloc {
+    s.attempt
+}
+
+pub fn pending_probe_count(s: State) -> u64 noalloc {
+    list.len(s.pending_probes)
+}
+
+pub fn sent_challenge_count(s: State) -> u64 noalloc {
+    list.len(s.sent_challenges)
+}
+
+pub fn pending_path_open_count(s: State) -> u64 noalloc {
+    list.len(s.paths_to_be_opened)
+}
+
+fn clear_transient(mut s: State) {
+    s.round_active = false
+    s.next_retry_at_ns = None
+    list.clear(mut s.pending_probes)
+    list.clear(mut s.sent_challenges)
+    list.clear(mut s.paths_to_be_opened)
+}
+
+/// Records the explicit peer admission decision once (Pending -> Granted or Denied).
+pub fn decide_admission(mut s: State, decision: AdmissionDecision) -> Result[(), NatError] {
+    if s.closed {
+        return Error(Closed)
+    }
+    if s.admission != Pending {
+        return Error(AdmissionAlreadyDecided)
+    }
+    match decision {
+        Allow => {
+            s.admission = Granted
+        },
+        Deny => {
+            s.admission = Denied
+            clear_transient(mut s)
+        },
+    }
+    Ok(())
+}
+
+/// Closes NAT traversal state and discards pending probes, challenges, and path opens.
+pub fn close(mut s: State) {
+    s.closed = true
+    clear_transient(mut s)
+}
+
+fn require_active_negotiated(s: State) -> Result[(), NatError] noalloc {
+    if s.closed {
+        return Error(Closed)
+    }
+    if !is_negotiated(s) {
+        return Error(ExtensionNotNegotiated)
+    }
+    Ok(())
+}
+
+fn require_admitted(s: State) -> Result[(), NatError] noalloc {
+    match s.admission {
+        Granted => Ok(()),
+        Pending => Error(AdmissionPending),
+        Denied => Error(AdmissionDenied),
+    }
+}
+
+fn require_role(s: State, expected: multipath.Role) -> Result[(), NatError] noalloc {
+    if s.negotiated.role != expected {
+        return Error(WrongConnectionSide)
+    }
+    Ok(())
+}
+
+fn check_monotonic_time(s: State, now_ns: u64) -> Result[(), NatError] noalloc {
+    if let Some(prev) = s.last_now_ns {
+        if now_ns < prev {
+            return Error(TimeWentBackwards(prev_ns: prev, now_ns: now_ns))
+        }
+    }
+    Ok(())
+}
+
+fn probe_remaining(p: ProbeState) -> u8 noalloc {
+    match p {
+        Active(remaining: r) => r,
+        Succeeded => 0,
+    }
+}
+
+fn has_remaining_probes(s: State) -> bool noalloc {
+    match s.negotiated.role {
+        Client => {
+            for e in s.client_remotes {
+                if probe_remaining(e.probe) > 0 {
+                    return true
+                }
+            }
+            false
+        },
+        Server => {
+            for e in s.server_remotes {
+                if probe_remaining(e.probe) > 0 {
+                    return true
+                }
+            }
+            false
+        },
+    }
+}
+
+fn enqueue_pending_probe(mut pending: List[Addr], remote: Addr) -> bool {
+    for existing in pending {
+        if existing == remote {
+            return false
+        }
+    }
+    list.push(mut pending, remote)
+    true
+}
+
+fn remove_pending_probe(mut pending: List[Addr], remote: Addr) {
+    let mut i = 0u64
+    while i < list.len(pending) {
+        if pending[i] == remote {
+            let _ = list.remove(mut pending, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn remove_pending_probes_for_canonical(mut pending: List[Addr], canonical: Addr) {
+    let mut i = 0u64
+    while i < list.len(pending) {
+        if canonicalize_addr(pending[i]) == canonical {
+            let _ = list.remove(mut pending, i)
+        } else {
+            i += 1
+        }
+    }
+}
+
+fn client_remotes_has_canonical(remotes: List[ClientRemoteEntry], canonical: Addr) -> bool noalloc {
+    for e in remotes {
+        if e.addr == canonical {
+            return true
+        }
+    }
+    false
+}
+
+fn purge_expired(mut s: State, now_ns: u64) -> ExpiryCounts {
+    let mut challenges_expired = 0u64
+    let mut pending_opens_expired = 0u64
+    let mut round_expired = false
+
+    if s.round_active {
+        if let Some(started) = s.round_started_at_ns {
+            if int.saturating_add(started, s.config.round_ttl_ns) <= now_ns {
+                round_expired = true
+                s.round_active = false
+                s.next_retry_at_ns = None
+                list.clear(mut s.pending_probes)
+                challenges_expired += list.len(s.sent_challenges)
+                list.clear(mut s.sent_challenges)
+                match s.negotiated.role {
+                    Client => {
+                        for i in 0u64 .. list.len(s.client_remotes) {
+                            if let Active(remaining: _) = s.client_remotes[i].probe {
+                                s.client_remotes[i].probe = Active(remaining: 0)
+                            }
+                        }
+                    },
+                    Server => {
+                        for i in 0u64 .. list.len(s.server_remotes) {
+                            if let Active(remaining: _) = s.server_remotes[i].probe {
+                                s.server_remotes[i].probe = Active(remaining: 0)
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    let mut ci = 0u64
+    while ci < list.len(s.sent_challenges) {
+        if int.saturating_add(s.sent_challenges[ci].sent_at_ns, s.config.challenge_ttl_ns) <= now_ns {
+            let _ = list.remove(mut s.sent_challenges, ci)
+            challenges_expired += 1
+        } else {
+            ci += 1
+        }
+    }
+
+    let mut pi = 0u64
+    while pi < list.len(s.paths_to_be_opened) {
+        if int.saturating_add(
+            s.paths_to_be_opened[pi].validated_at_ns,
+            s.config.pending_path_open_ttl_ns,
+        ) <= now_ns {
+            let _ = list.remove(mut s.paths_to_be_opened, pi)
+            pending_opens_expired += 1
+        } else {
+            pi += 1
+        }
+    }
+
+    if !s.round_active || !has_remaining_probes(s) {
+        s.next_retry_at_ns = None
+    }
+
+    ExpiryCounts(
+        challenges_expired: challenges_expired,
+        pending_opens_expired: pending_opens_expired,
+        round_expired: round_expired,
+    )
+}
+
+/// Computes the capped exponential backoff retry delay for the active round.
+pub fn retry_delay_ns(s: State) -> Option[u64] noalloc {
+    if s.closed || !is_negotiated(s) || s.admission != Granted || !s.round_active {
+        return None
+    }
+    if !has_remaining_probes(s) {
+        return None
+    }
+    let raw_base = s.config.initial_rtt_ns / 10
+    let base = if raw_base == 0 { 1u64 } else { raw_base }
+    let cap = s.config.max_retry_interval_ns
+    let exp = order.min(s.attempt, MAX_BACKOFF_EXPONENT)
+    let mut interval = order.min(base, cap)
+    if exp >= 2 {
+        let mut step = 1u8
+        while step < exp {
+            if interval >= cap || interval > cap - interval {
+                interval = cap
+            } else {
+                interval = interval + interval
+            }
+            step += 1
+        }
+    }
+    Some(interval)
+}
+
+/// Adds a local candidate address for NAT traversal.
+/// Server returns Some(AddAddress) when a new canonical address is inserted; Client returns None.
+pub fn add_local_address(
+    mut s: State,
+    addr: Addr,
+) -> Result[Option[multipath.ExtensionFrame], NatError] {
+    require_active_negotiated(s)?
+    require_admitted(s)?
+    let canonical = canonicalize_addr(addr)
+    match s.negotiated.role {
+        Client => {
+            for existing in s.client_locals {
+                if existing == canonical {
+                    return Ok(None)
+                }
+            }
+            if list.len(s.client_locals) >= s.max_local_addresses {
+                return Error(TooManyAddresses)
+            }
+            list.push(mut s.client_locals, canonical)
+            Ok(None)
+        },
+        Server => {
+            for existing in s.server_locals {
+                if existing.addr == canonical {
+                    return Ok(None)
+                }
+            }
+            if list.len(s.server_locals) >= s.max_local_addresses {
+                return Error(TooManyAddresses)
+            }
+            if s.next_local_addr_id > multipath.MAX_VARINT {
+                return Error(SequenceExhausted)
+            }
+            let id = s.next_local_addr_id
+            s.next_local_addr_id += 1
+            list.push(mut s.server_locals, ServerLocalEntry(addr: canonical, seq_no: id))
+            Ok(Some(multipath.AddAddress(seq_no: id, addr: canonical)))
+        },
+    }
+}
+
+/// Removes a local candidate address from NAT traversal.
+/// Server returns Some(RemoveAddress) when the address was advertised; Client returns None.
+pub fn remove_local_address(
+    mut s: State,
+    addr: Addr,
+) -> Result[Option[multipath.ExtensionFrame], NatError] {
+    require_active_negotiated(s)?
+    require_admitted(s)?
+    let canonical = canonicalize_addr(addr)
+    match s.negotiated.role {
+        Client => {
+            let mut i = 0u64
+            while i < list.len(s.client_locals) {
+                if s.client_locals[i] == canonical {
+                    let _ = list.remove(mut s.client_locals, i)
+                    return Ok(None)
+                }
+                i += 1
+            }
+            Ok(None)
+        },
+        Server => {
+            let mut i = 0u64
+            while i < list.len(s.server_locals) {
+                if s.server_locals[i].addr == canonical {
+                    let removed = list.remove(mut s.server_locals, i)
+                    return Ok(Some(multipath.RemoveAddress(seq_no: removed.seq_no)))
+                }
+                i += 1
+            }
+            Ok(None)
+        },
+    }
+}
+
+/// Returns the canonical local NAT traversal addresses in deterministic order.
+pub fn local_addresses(s: State) -> Result[List[Addr], NatError] {
+    if !is_negotiated(s) {
+        return Error(ExtensionNotNegotiated)
+    }
+    let mut out: List[Addr] = list.new()
+    match s.negotiated.role {
+        Client => {
+            for a in s.client_locals {
+                list.push(mut out, a)
+            }
+        },
+        Server => {
+            for e in s.server_locals {
+                list.push(mut out, e.addr)
+            }
+        },
+    }
+    Ok(take out)
+}
+
+/// Returns the canonical remote addresses advertised by the server (Client only).
+pub fn remote_addresses(s: State) -> Result[List[Addr], NatError] {
+    if !is_negotiated(s) {
+        return Error(ExtensionNotNegotiated)
+    }
+    require_role(s, Client)?
+    let mut out: List[Addr] = list.with_capacity(list.len(s.client_remotes))
+    for e in s.client_remotes {
+        list.push(mut out, e.addr)
+    }
+    Ok(take out)
+}
+
+/// Returns true if an incoming ADD_ADDRESS does not reassign an existing sequence number.
+pub fn check_remote_address(s: State, seq_no: u64, addr: Addr) -> Result[bool, NatError] noalloc {
+    if !is_negotiated(s) {
+        return Error(ExtensionNotNegotiated)
+    }
+    require_role(s, Client)?
+    let canonical = canonicalize_addr(addr)
+    for e in s.client_remotes {
+        if e.seq_no == seq_no {
+            return Ok(e.addr == canonical)
+        }
+    }
+    Ok(true)
+}
+
+/// Applies an inbound ADD_ADDRESS frame on the client.
+pub fn handle_add_address(
+    mut s: State,
+    now_ns: u64,
+    seq_no: u64,
+    addr: Addr,
+) -> Result[Option[Event], NatError] {
+    require_active_negotiated(s)?
+    require_role(s, Client)?
+    require_admitted(s)?
+    check_monotonic_time(s, now_ns)?
+    if seq_no > multipath.MAX_VARINT {
+        return Error(InvalidSequence)
+    }
+    s.last_now_ns = Some(now_ns)
+    let _ = purge_expired(mut s, now_ns)
+
+    let canonical = canonicalize_addr(addr)
+    for i in 0u64 .. list.len(s.client_remotes) {
+        if s.client_remotes[i].seq_no == seq_no {
+            if s.client_remotes[i].addr == canonical {
+                return Ok(None)
+            }
+            let old_addr = s.client_remotes[i].addr
+            s.client_remotes[i].addr = canonical
+            s.client_remotes[i].probe = Active(remaining: s.config.max_probe_attempts)
+            if !client_remotes_has_canonical(s.client_remotes, old_addr) {
+                remove_pending_probes_for_canonical(mut s.pending_probes, old_addr)
+            }
+            if s.round_active && s.next_retry_at_ns == None {
+                if let Some(d) = retry_delay_ns(s) {
+                    s.next_retry_at_ns = Some(int.saturating_add(now_ns, d))
+                }
+            }
+            return Ok(Some(AddressAdded(canonical)))
+        }
+    }
+
+    if list.len(s.client_remotes) >= s.max_remote_addresses {
+        return Error(TooManyAddresses)
+    }
+    list.push(
+        mut s.client_remotes,
+        ClientRemoteEntry(
+            seq_no: seq_no,
+            addr: canonical,
+            probe: Active(remaining: s.config.max_probe_attempts),
+        ),
+    )
+    if s.round_active && s.next_retry_at_ns == None {
+        if let Some(d) = retry_delay_ns(s) {
+            s.next_retry_at_ns = Some(int.saturating_add(now_ns, d))
+        }
+    }
+    Ok(Some(AddressAdded(canonical)))
+}
+
+/// Applies an inbound REMOVE_ADDRESS frame on the client.
+pub fn handle_remove_address(
+    mut s: State,
+    now_ns: u64,
+    seq_no: u64,
+) -> Result[Option[Event], NatError] {
+    require_active_negotiated(s)?
+    require_role(s, Client)?
+    require_admitted(s)?
+    check_monotonic_time(s, now_ns)?
+    if seq_no > multipath.MAX_VARINT {
+        return Error(InvalidSequence)
+    }
+    s.last_now_ns = Some(now_ns)
+    let _ = purge_expired(mut s, now_ns)
+
+    let mut i = 0u64
+    while i < list.len(s.client_remotes) {
+        if s.client_remotes[i].seq_no == seq_no {
+            let removed = list.remove(mut s.client_remotes, i)
+            if !client_remotes_has_canonical(s.client_remotes, removed.addr) {
+                remove_pending_probes_for_canonical(mut s.pending_probes, removed.addr)
+            }
+            if !has_remaining_probes(s) {
+                s.next_retry_at_ns = None
+            }
+            return Ok(Some(AddressRemoved(removed.addr)))
+        }
+        i += 1
+    }
+    Ok(None)
+}
+
+/// Applies an inbound REACH_OUT frame on the server.
+pub fn handle_reach_out(
+    mut s: State,
+    now_ns: u64,
+    round: u64,
+    addr: Addr,
+    ipv6: bool,
+) -> Result[ReachOutOutcome, NatError] {
+    require_active_negotiated(s)?
+    require_role(s, Server)?
+    require_admitted(s)?
+    check_monotonic_time(s, now_ns)?
+    if round == 0 || round > multipath.MAX_VARINT {
+        return Error(InvalidRound)
+    }
+    s.last_now_ns = Some(now_ns)
+    let _ = purge_expired(mut s, now_ns)
+
+    if round < s.round {
+        return Ok(ReachOutOutcome(
+            round_started: false,
+            queued: false,
+            mapped_addr: None,
+            next_retry_at_ns: s.next_retry_at_ns,
+        ))
+    }
+
+    let Some(mapped) = map_addr_to_local_socket_family(addr, ipv6) else {
+        return Ok(ReachOutOutcome(
+            round_started: false,
+            queued: false,
+            mapped_addr: None,
+            next_retry_at_ns: s.next_retry_at_ns,
+        ))
+    }
+
+    if round > s.round {
+        s.round = round
+        s.attempt = 0
+        s.round_started_at_ns = Some(now_ns)
+        s.round_active = true
+        s.next_retry_at_ns = None
+        list.clear(mut s.server_remotes)
+        list.clear(mut s.sent_challenges)
+        list.clear(mut s.pending_probes)
+
+        let rem = s.config.max_probe_attempts - 1
+        list.push(mut s.server_remotes, ServerRemoteEntry(addr: mapped, probe: Active(remaining: rem)))
+        let _ = enqueue_pending_probe(mut s.pending_probes, mapped)
+        if let Some(d) = retry_delay_ns(s) {
+            s.next_retry_at_ns = Some(int.saturating_add(now_ns, d))
+        }
+        return Ok(ReachOutOutcome(
+            round_started: true,
+            queued: true,
+            mapped_addr: Some(mapped),
+            next_retry_at_ns: s.next_retry_at_ns,
+        ))
+    }
+
+    if !s.round_active {
+        return Ok(ReachOutOutcome(
+            round_started: false,
+            queued: false,
+            mapped_addr: Some(mapped),
+            next_retry_at_ns: None,
+        ))
+    }
+
+    for existing in s.server_remotes {
+        if existing.addr == mapped {
+            return Ok(ReachOutOutcome(
+                round_started: false,
+                queued: false,
+                mapped_addr: Some(mapped),
+                next_retry_at_ns: s.next_retry_at_ns,
+            ))
+        }
+    }
+
+    if list.len(s.server_remotes) >= s.max_remote_addresses {
+        return Error(TooManyAddresses)
+    }
+
+    let rem = s.config.max_probe_attempts - 1
+    list.push(mut s.server_remotes, ServerRemoteEntry(addr: mapped, probe: Active(remaining: rem)))
+    let _ = enqueue_pending_probe(mut s.pending_probes, mapped)
+    if s.next_retry_at_ns == None {
+        if let Some(d) = retry_delay_ns(s) {
+            s.next_retry_at_ns = Some(int.saturating_add(now_ns, d))
+        }
+    }
+    Ok(ReachOutOutcome(
+        round_started: false,
+        queued: true,
+        mapped_addr: Some(mapped),
+        next_retry_at_ns: s.next_retry_at_ns,
+    ))
+}
+
+/// Validates and applies a received NAT traversal extension frame via libs/multipath rules.
+pub fn handle_frame(
+    mut s: State,
+    now_ns: u64,
+    space: multipath.PacketSpace,
+    frame: multipath.ExtensionFrame,
+    ipv6: bool,
+) -> Result[FrameOutcome, NatError] {
+    if s.closed {
+        return Error(Closed)
+    }
+    match frame {
+        AddAddress(..) | RemoveAddress(..) | ReachOut(..) => {},
+        _ => return Error(UnexpectedFrame(multipath.frame_type(frame))),
+    }
+    if let Error(w) = multipath.validate_recv_frame(s.negotiated, space, frame) {
+        return Error(Wire(w))
+    }
+    match frame {
+        AddAddress(seq_no, addr) => match handle_add_address(mut s, now_ns, seq_no, addr)? {
+            Some(ev) => Ok(Emitted(ev)),
+            None => Ok(NoChange),
+        },
+        RemoveAddress(seq_no) => match handle_remove_address(mut s, now_ns, seq_no)? {
+            Some(ev) => Ok(Emitted(ev)),
+            None => Ok(NoChange),
+        },
+        ReachOut(round, addr) => {
+            let outcome = handle_reach_out(mut s, now_ns, round, addr, ipv6)?
+            Ok(ReachOutHandled(outcome))
+        },
+        _ => Error(UnexpectedFrame(multipath.frame_type(frame))),
+    }
+}
+
+/// Initiates a new client NAT traversal round, cancelling any previous round.
+pub fn initiate_round(
+    mut s: State,
+    now_ns: u64,
+    ipv6: bool,
+) -> Result[RoundInitiated, NatError] {
+    require_active_negotiated(s)?
+    require_role(s, Client)?
+    require_admitted(s)?
+    check_monotonic_time(s, now_ns)?
+    if list.len(s.client_locals) == 0 {
+        return Error(NotEnoughAddresses)
+    }
+    if s.round >= multipath.MAX_VARINT {
+        return Error(RoundExhausted)
+    }
+    s.last_now_ns = Some(now_ns)
+    let _ = purge_expired(mut s, now_ns)
+
+    s.round += 1
+    s.attempt = 0
+    s.round_started_at_ns = Some(now_ns)
+    s.round_active = true
+    s.next_retry_at_ns = None
+    list.clear(mut s.sent_challenges)
+    list.clear(mut s.pending_probes)
+
+    let rem = s.config.max_probe_attempts - 1
+    for i in 0u64 .. list.len(s.client_remotes) {
+        match map_addr_to_local_socket_family(s.client_remotes[i].addr, ipv6) {
+            Some(mapped) => {
+                let _ = enqueue_pending_probe(mut s.pending_probes, mapped)
+                s.client_remotes[i].probe = Active(remaining: rem)
+            },
+            None => {
+                s.client_remotes[i].probe = Active(remaining: 0)
+            },
+        }
+    }
+
+    let mut probed_addrs: List[Addr] = list.with_capacity(list.len(s.pending_probes))
+    for p in s.pending_probes {
+        list.push(mut probed_addrs, p)
+    }
+
+    let mut reach_out_frames: List[multipath.ExtensionFrame] = list.with_capacity(
+        list.len(s.client_locals),
+    )
+    for local in s.client_locals {
+        list.push(mut reach_out_frames, multipath.ReachOut(round: s.round, addr: local))
+    }
+
+    if let Some(d) = retry_delay_ns(s) {
+        s.next_retry_at_ns = Some(int.saturating_add(now_ns, d))
+    }
+
+    Ok(RoundInitiated(
+        round: s.round,
+        reach_out_frames: take reach_out_frames,
+        probed_addrs: take probed_addrs,
+        next_retry_at_ns: s.next_retry_at_ns,
+    ))
+}
+
+/// Returns the next queued probe destination in deterministic FIFO order.
+pub fn next_probe_addr(s: State) -> Option[Addr] noalloc {
+    if s.closed || !is_negotiated(s) || s.admission != Granted {
+        return None
+    }
+    if list.len(s.pending_probes) == 0 {
+        return None
+    }
+    Some(s.pending_probes[0])
+}
+
+/// Returns true when an off-path PATH_RESPONSE should carry a client PATH_CHALLENGE.
+pub fn should_send_challenge_with_response(
+    s: State,
+    path_already_validated: bool,
+) -> bool noalloc {
+    !s.closed
+        && is_negotiated(s)
+        && s.negotiated.role == Client
+        && s.admission == Granted
+        && !path_already_validated
+}
+
+/// Records an outgoing NAT probe or off-path challenge-with-response and dequeues it.
+pub fn mark_probe_sent(
+    mut s: State,
+    now_ns: u64,
+    remote: Addr,
+    challenge: u64,
+) -> Result[(), NatError] {
+    require_active_negotiated(s)?
+    require_admitted(s)?
+    check_monotonic_time(s, now_ns)?
+    s.last_now_ns = Some(now_ns)
+    let _ = purge_expired(mut s, now_ns)
+
+    for existing in s.sent_challenges {
+        if existing.challenge == challenge {
+            return Error(DuplicateChallenge)
+        }
+    }
+    let max_challenges: u64 = int.widen(s.config.max_sent_challenges)
+    if list.len(s.sent_challenges) >= max_challenges {
+        return Error(ChallengeLimitExceeded)
+    }
+
+    remove_pending_probe(mut s.pending_probes, remote)
+    list.push(
+        mut s.sent_challenges,
+        SentChallenge(challenge: challenge, remote: remote, sent_at_ns: now_ns),
+    )
+    Ok(())
+}
+
+fn queue_retries_inner(mut s: State, now_ns: u64, ipv6: bool) -> u64 {
+    if !s.round_active {
+        s.next_retry_at_ns = None
+        return 0
+    }
+    s.attempt = int.saturating_add(s.attempt, 1u8)
+    let mut queued = 0u64
+    match s.negotiated.role {
+        Client => {
+            for i in 0u64 .. list.len(s.client_remotes) {
+                match s.client_remotes[i].probe {
+                    Active(remaining: rem) => {
+                        if rem > 0 {
+                            match map_addr_to_local_socket_family(s.client_remotes[i].addr, ipv6) {
+                                Some(mapped) => {
+                                    s.client_remotes[i].probe = Active(remaining: rem - 1)
+                                    if enqueue_pending_probe(mut s.pending_probes, mapped) {
+                                        queued += 1
+                                    }
+                                },
+                                None => {
+                                    s.client_remotes[i].probe = Active(remaining: 0)
+                                },
+                            }
+                        }
+                    },
+                    Succeeded => {},
+                }
+            }
+        },
+        Server => {
+            for i in 0u64 .. list.len(s.server_remotes) {
+                match s.server_remotes[i].probe {
+                    Active(remaining: rem) => {
+                        if rem > 0 {
+                            s.server_remotes[i].probe = Active(remaining: rem - 1)
+                            if enqueue_pending_probe(mut s.pending_probes, s.server_remotes[i].addr) {
+                                queued += 1
+                            }
+                        }
+                    },
+                    Succeeded => {},
+                }
+            }
+        },
+    }
+    match retry_delay_ns(s) {
+        Some(d) => {
+            s.next_retry_at_ns = Some(int.saturating_add(now_ns, d))
+        },
+        None => {
+            s.next_retry_at_ns = None
+        },
+    }
+    queued
+}
+
+/// Re-queues probes for all remotes that have not succeeded or exhausted retries.
+pub fn queue_retries(
+    mut s: State,
+    now_ns: u64,
+    ipv6: bool,
+) -> Result[RetryOutcome, NatError] {
+    require_active_negotiated(s)?
+    require_admitted(s)?
+    check_monotonic_time(s, now_ns)?
+    s.last_now_ns = Some(now_ns)
+    let exp = purge_expired(mut s, now_ns)
+    let queued = queue_retries_inner(mut s, now_ns, ipv6)
+    Ok(RetryOutcome(
+        queued_count: queued,
+        round_expired: exp.round_expired,
+        next_retry_at_ns: s.next_retry_at_ns,
+    ))
+}
+
+fn min_opt(a: Option[u64], b: u64) -> Option[u64] noalloc {
+    match a {
+        None => Some(b),
+        Some(x) => Some(order.min(x, b)),
+    }
+}
+
+/// Returns the earliest pending retry or expiry deadline, if any.
+pub fn next_timeout_ns(s: State) -> Option[u64] noalloc {
+    if s.closed || !is_negotiated(s) || s.admission != Granted {
+        return None
+    }
+    let mut best: Option[u64] = None
+    if let Some(retry_at) = s.next_retry_at_ns {
+        best = min_opt(best, retry_at)
+    }
+    if s.round_active {
+        if let Some(started) = s.round_started_at_ns {
+            if list.len(s.sent_challenges) > 0
+                || list.len(s.pending_probes) > 0
+                || has_remaining_probes(s) {
+                best = min_opt(best, int.saturating_add(started, s.config.round_ttl_ns))
+            }
+        }
+    }
+    for c in s.sent_challenges {
+        best = min_opt(best, int.saturating_add(c.sent_at_ns, s.config.challenge_ttl_ns))
+    }
+    for p in s.paths_to_be_opened {
+        best = min_opt(
+            best,
+            int.saturating_add(p.validated_at_ns, s.config.pending_path_open_ttl_ns),
+        )
+    }
+    best
+}
+
+/// Advances expiry timers and triggers retry queueing when the retry deadline is reached.
+pub fn on_timeout(
+    mut s: State,
+    now_ns: u64,
+    ipv6: bool,
+) -> Result[TimeoutOutcome, NatError] {
+    require_active_negotiated(s)?
+    require_admitted(s)?
+    check_monotonic_time(s, now_ns)?
+    s.last_now_ns = Some(now_ns)
+    let exp = purge_expired(mut s, now_ns)
+    let mut retries_queued = 0u64
+    if let Some(due) = s.next_retry_at_ns {
+        if now_ns >= due {
+            retries_queued = queue_retries_inner(mut s, now_ns, ipv6)
+        }
+    }
+    Ok(TimeoutOutcome(
+        retries_queued: retries_queued,
+        challenges_expired: exp.challenges_expired,
+        pending_opens_expired: exp.pending_opens_expired,
+        round_expired: exp.round_expired,
+        next_timeout_ns: next_timeout_ns(s),
+    ))
+}
+
+fn enqueue_pending_path_open_back(
+    mut q: List[PendingPathOpen],
+    max_opens: u64,
+    path: FourTuple,
+    now_ns: u64,
+) -> Result[(), NatError] {
+    for i in 0u64 .. list.len(q) {
+        if q[i].path == path {
+            q[i].validated_at_ns = now_ns
+            return Ok(())
+        }
+    }
+    if list.len(q) >= max_opens {
+        return Error(PendingPathOpenLimitExceeded)
+    }
+    list.push(mut q, PendingPathOpen(path: path, validated_at_ns: now_ns))
+    Ok(())
+}
+
+/// Matches a received PATH_RESPONSE against live sent probes.
+/// Only Client sets should_open_path = true and enqueues the FourTuple for path opening.
+pub fn handle_path_response(
+    mut s: State,
+    now_ns: u64,
+    src: FourTuple,
+    challenge: u64,
+) -> Result[PathResponseOutcome, NatError] {
+    require_active_negotiated(s)?
+    require_admitted(s)?
+    check_monotonic_time(s, now_ns)?
+    s.last_now_ns = Some(now_ns)
+    let _ = purge_expired(mut s, now_ns)
+
+    let mut found_idx: Option[u64] = None
+    for i in 0u64 .. list.len(s.sent_challenges) {
+        if s.sent_challenges[i].challenge == challenge {
+            found_idx = Some(i)
+            break
+        }
+    }
+    let Some(idx) = found_idx else {
+        return Ok(PathResponseOutcome(
+            matched: false,
+            should_open_path: false,
+            unadvertised_remote: false,
+        ))
+    }
+
+    let expected_remote = s.sent_challenges[idx].remote
+    if src.remote != expected_remote {
+        return Ok(PathResponseOutcome(
+            matched: false,
+            should_open_path: false,
+            unadvertised_remote: false,
+        ))
+    }
+
+    match s.negotiated.role {
+        Client => {
+            let max_opens: u64 = int.widen(s.config.max_pending_path_opens)
+            enqueue_pending_path_open_back(mut s.paths_to_be_opened, max_opens, src, now_ns)?
+            let _ = list.remove(mut s.sent_challenges, idx)
+            remove_pending_probe(mut s.pending_probes, expected_remote)
+            let canonical_remote = canonicalize_addr(src.remote)
+            let mut matched_advertised = false
+            for i in 0u64 .. list.len(s.client_remotes) {
+                if s.client_remotes[i].addr == canonical_remote {
+                    s.client_remotes[i].probe = Succeeded
+                    matched_advertised = true
+                }
+            }
+            if !has_remaining_probes(s) {
+                s.next_retry_at_ns = None
+            }
+            Ok(PathResponseOutcome(
+                matched: true,
+                should_open_path: true,
+                unadvertised_remote: !matched_advertised,
+            ))
+        },
+        Server => {
+            let _ = list.remove(mut s.sent_challenges, idx)
+            remove_pending_probe(mut s.pending_probes, expected_remote)
+            let mut matched_advertised = false
+            for i in 0u64 .. list.len(s.server_remotes) {
+                if s.server_remotes[i].addr == src.remote {
+                    s.server_remotes[i].probe = Succeeded
+                    matched_advertised = true
+                }
+            }
+            if !has_remaining_probes(s) {
+                s.next_retry_at_ns = None
+            }
+            Ok(PathResponseOutcome(
+                matched: true,
+                should_open_path: false,
+                unadvertised_remote: !matched_advertised,
+            ))
+        },
+    }
+}
+
+/// Pops the next non-expired validated path to open (Client only).
+pub fn pop_pending_path_open(
+    mut s: State,
+    now_ns: u64,
+) -> Result[Option[FourTuple], NatError] {
+    require_active_negotiated(s)?
+    require_role(s, Client)?
+    require_admitted(s)?
+    check_monotonic_time(s, now_ns)?
+    s.last_now_ns = Some(now_ns)
+    let _ = purge_expired(mut s, now_ns)
+    if list.len(s.paths_to_be_opened) == 0 {
+        return Ok(None)
+    }
+    let popped = list.remove(mut s.paths_to_be_opened, 0)
+    Ok(Some(popped.path))
+}
+
+/// Re-queues a path at the front of the pending-open queue after a temporary open failure (Client only).
+pub fn push_pending_path_open(
+    mut s: State,
+    now_ns: u64,
+    path: FourTuple,
+) -> Result[(), NatError] {
+    require_active_negotiated(s)?
+    require_role(s, Client)?
+    require_admitted(s)?
+    check_monotonic_time(s, now_ns)?
+    s.last_now_ns = Some(now_ns)
+    let _ = purge_expired(mut s, now_ns)
+
+    let mut i = 0u64
+    while i < list.len(s.paths_to_be_opened) {
+        if s.paths_to_be_opened[i].path == path {
+            let _ = list.remove(mut s.paths_to_be_opened, i)
+        } else {
+            i += 1
+        }
+    }
+
+    let max_opens: u64 = int.widen(s.config.max_pending_path_opens)
+    if list.len(s.paths_to_be_opened) >= max_opens {
+        return Error(PendingPathOpenLimitExceeded)
+    }
+
+    let mut rebuilt: List[PendingPathOpen] = list.with_capacity(list.len(s.paths_to_be_opened) + 1)
+    list.push(mut rebuilt, PendingPathOpen(path: path, validated_at_ns: now_ns))
+    for entry in s.paths_to_be_opened {
+        list.push(mut rebuilt, entry)
+    }
+    s.paths_to_be_opened = take rebuilt
+    Ok(())
+}

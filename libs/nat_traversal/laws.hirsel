@@ -1,0 +1,748 @@
+const EPOCH: u64 = 1000000000
+
+const US_NS: u64 = 1000
+
+const MS_NS: u64 = 1000000
+
+const SEC_NS: u64 = 1000000000
+
+fn v4(d: u8, port: u16) -> Addr {
+    Addr(ip: V4(192, 0, 2, d), port: port)
+}
+
+fn v4_alt(d: u8, port: u16) -> Addr {
+    Addr(ip: V4(198, 51, 100, d), port: port)
+}
+
+fn v6(last: u16, port: u16) -> Addr {
+    Addr(ip: V6(0x2001, 0xdb8, 0, 0, 0, 0, 0, last), port: port)
+}
+
+fn v6_mapped_v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> Addr {
+    let hi: u16 = (int.widen(a) << 8) | int.widen(b)
+    let lo: u16 = (int.widen(c) << 8) | int.widen(d)
+    Addr(ip: V6(0, 0, 0, 0, 0, 0xffff, hi, lo), port: port)
+}
+
+fn negotiate_pair(
+    client_max_remote: u8,
+    server_max_remote: u8,
+) -> (multipath.NegotiatedExtensions, multipath.NegotiatedExtensions) {
+    let c_offer = multipath.config_params(8, client_max_remote)
+    let s_offer = multipath.config_params(8, server_max_remote)
+    let c_neg = result.unwrap(multipath.negotiate(multipath.Client, c_offer, s_offer, 8, 8))
+    let s_neg = result.unwrap(multipath.negotiate(multipath.Server, s_offer, c_offer, 8, 8))
+    (c_neg, s_neg)
+}
+
+fn admitted_pair(
+    client_max_remote: u8,
+    server_max_remote: u8,
+    cfg: nat_traversal.Config,
+) -> (nat_traversal.State, nat_traversal.State) {
+    let (c_neg, s_neg) = negotiate_pair(client_max_remote, server_max_remote)
+    let mut c = result.unwrap(nat_traversal.from_negotiated(c_neg, cfg))
+    let mut s = result.unwrap(nat_traversal.from_negotiated(s_neg, cfg))
+    result.unwrap(nat_traversal.decide_admission(mut c, nat_traversal.Allow))
+    result.unwrap(nat_traversal.decide_admission(mut s, nat_traversal.Allow))
+    (take c, take s)
+}
+
+@test
+fn address_canonicalization_and_socket_family_mapping() -> Result[(), ()] {
+    let ip4 = V4(192, 0, 2, 10)
+    let ip6 = V6(0, 0, 0, 0, 0, 0, 0, 1)
+    let mapped = V6(0, 0, 0, 0, 0, 0xffff, 0xc000, 0x020a)
+
+    assert(nat_traversal.map_to_local_socket_family(ip4, false) == Some(ip4))
+    assert(nat_traversal.map_to_local_socket_family(ip4, true) == Some(mapped))
+    assert(nat_traversal.map_to_local_socket_family(ip6, true) == Some(ip6))
+    assert(nat_traversal.map_to_local_socket_family(ip6, false) == None)
+    assert(nat_traversal.map_to_local_socket_family(mapped, false) == Some(ip4))
+    assert(nat_traversal.map_to_local_socket_family(mapped, true) == Some(mapped))
+
+    assert(nat_traversal.canonicalize_ip(mapped) == ip4)
+    assert(nat_traversal.canonicalize_ip(ip4) == ip4)
+    assert(nat_traversal.canonicalize_ip(ip6) == ip6)
+    assert(nat_traversal.canonicalize_addr(v6_mapped_v4(192, 0, 2, 10, 4433)) == v4(10, 4433))
+    assert(nat_traversal.to_ipv6_mapped(ip6) == None)
+    assert(nat_traversal.to_ipv4_mapped(ip4) == None)
+    assert(nat_traversal.to_ipv4_mapped(ip6) == None)
+    Ok(())
+}
+
+@test
+fn basic_server_probe_lifecycle_and_exhaustion() -> Result[(), ()] {
+    let (_, s0) = admitted_pair(2, 2, nat_traversal.default_config())
+    let mut s = take s0
+    let a1 = Addr(ip: V4(127, 0, 0, 1), port: 1001)
+    let a2 = v4(20, 1002)
+
+    let r1 = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 1, a1, true))
+    assert(r1.round_started)
+    assert(r1.queued)
+    let r2 = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 1, a2, true))
+    assert(!r2.round_started)
+    assert(r2.queued)
+    assert(nat_traversal.pending_probe_count(s) == 2)
+
+    let expected1 = v6_mapped_v4(127, 0, 0, 1, 1001)
+    let expected2 = v6_mapped_v4(192, 0, 2, 20, 1002)
+
+    let mut challenge = 0u64
+    let mut now = EPOCH
+    let mut attempt = 0u8
+    while attempt < nat_traversal.DEFAULT_MAX_PROBE_ATTEMPTS {
+        if attempt > 0 {
+            let step = result.unwrap(nat_traversal.queue_retries(mut s, now, true))
+            assert(step.queued_count == 2)
+            assert(!step.round_expired)
+        }
+        let p1 = option.unwrap(nat_traversal.next_probe_addr(s))
+        assert(p1 == expected1)
+        challenge += 1
+        result.unwrap(nat_traversal.mark_probe_sent(mut s, now, p1, challenge))
+
+        let p2 = option.unwrap(nat_traversal.next_probe_addr(s))
+        assert(p2 == expected2)
+        challenge += 1
+        result.unwrap(nat_traversal.mark_probe_sent(mut s, now, p2, challenge))
+
+        assert(nat_traversal.next_probe_addr(s) == None)
+        now += 10 * MS_NS
+        attempt += 1
+    }
+
+    assert(nat_traversal.retry_delay_ns(s) == None)
+    let after = result.unwrap(nat_traversal.queue_retries(mut s, now, true))
+    assert(after.queued_count == 0)
+    assert(nat_traversal.next_probe_addr(s) == None)
+    Ok(())
+}
+
+@test
+fn retry_delay_schedule_server_ipv6() -> Result[(), ()] {
+    let mut cfg = nat_traversal.default_config()
+    cfg.initial_rtt_ns = 333 * MS_NS
+    let (_, s0) = admitted_pair(8, 8, cfg)
+    let mut s = take s0
+    let remote = v6(2, 2002)
+    let local_ip = V6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 3)
+
+    let _ = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 1, remote, true))
+    assert(nat_traversal.retry_delay_ns(s) == Some(33300 * US_NS))
+
+    let mut delays: List[u64] = list.new()
+    list.push(mut delays, 33300 * US_NS)
+    list.push(mut delays, 66600 * US_NS)
+    list.push(mut delays, 133200 * US_NS)
+    list.push(mut delays, 266400 * US_NS)
+    list.push(mut delays, 532800 * US_NS)
+    list.push(mut delays, 1065600 * US_NS)
+    list.push(mut delays, 2000000 * US_NS)
+
+    let mut now = EPOCH
+    for i in 0u64 .. list.len(delays) {
+        let challenge = i + 1
+        let _ = result.unwrap(nat_traversal.queue_retries(mut s, now, true))
+        assert(nat_traversal.next_probe_addr(s) == Some(remote))
+        result.unwrap(nat_traversal.mark_probe_sent(mut s, now, remote, challenge))
+        assert(nat_traversal.retry_delay_ns(s) == Some(delays[i]))
+        now += 1 * MS_NS
+    }
+
+    let resp = result.unwrap(nat_traversal.handle_path_response(
+        mut s,
+        now,
+        nat_traversal.four_tuple(Some(local_ip), remote),
+        7,
+    ))
+    assert(resp.matched)
+    assert(!resp.should_open_path)
+    assert(!resp.unadvertised_remote)
+    assert(nat_traversal.retry_delay_ns(s) == None)
+    assert(nat_traversal.pending_path_open_count(s) == 0)
+    match nat_traversal.pop_pending_path_open(mut s, now) {
+        Error(WrongConnectionSide) => {},
+        _ => fail("server must never pop pending path opens"),
+    }
+    Ok(())
+}
+
+@test
+fn retry_delay_schedule_client_ipv6_and_path_open() -> Result[(), ()] {
+    let mut cfg = nat_traversal.default_config()
+    cfg.initial_rtt_ns = 333 * MS_NS
+    let (c0, _) = admitted_pair(8, 8, cfg)
+    let mut c = take c0
+    let remote = v6(2, 2002)
+    let local_addr = v6(3, 3003)
+
+    assert(result.unwrap(nat_traversal.add_local_address(mut c, local_addr)) == None)
+    let add_ev = result.unwrap(nat_traversal.handle_add_address(mut c, EPOCH, 1, remote))
+    assert(add_ev == Some(nat_traversal.AddressAdded(remote)))
+    assert(nat_traversal.retry_delay_ns(c) == None)
+
+    let started = result.unwrap(nat_traversal.initiate_round(mut c, EPOCH, true))
+    assert(started.round == 1)
+    assert(list.len(started.reach_out_frames) == 1)
+    assert(started.reach_out_frames[0] == multipath.ReachOut(round: 1, addr: local_addr))
+    assert(list.len(started.probed_addrs) == 1)
+    assert(started.probed_addrs[0] == remote)
+    assert(nat_traversal.retry_delay_ns(c) == Some(33300 * US_NS))
+
+    let mut delays: List[u64] = list.new()
+    list.push(mut delays, 33300 * US_NS)
+    list.push(mut delays, 66600 * US_NS)
+    list.push(mut delays, 133200 * US_NS)
+    list.push(mut delays, 266400 * US_NS)
+    list.push(mut delays, 532800 * US_NS)
+    list.push(mut delays, 1065600 * US_NS)
+    list.push(mut delays, 2000000 * US_NS)
+
+    let mut now = EPOCH
+    for i in 0u64 .. list.len(delays) {
+        let challenge = i + 1
+        let _ = result.unwrap(nat_traversal.queue_retries(mut c, now, true))
+        assert(nat_traversal.next_probe_addr(c) == Some(remote))
+        result.unwrap(nat_traversal.mark_probe_sent(mut c, now, remote, challenge))
+        assert(nat_traversal.retry_delay_ns(c) == Some(delays[i]))
+        now += 1 * MS_NS
+    }
+
+    let tuple = nat_traversal.four_tuple(Some(local_addr.ip), remote)
+    let resp = result.unwrap(nat_traversal.handle_path_response(mut c, now, tuple, 7))
+    assert(resp.matched)
+    assert(resp.should_open_path)
+    assert(!resp.unadvertised_remote)
+    assert(nat_traversal.retry_delay_ns(c) == None)
+    assert(nat_traversal.pending_path_open_count(c) == 1)
+    assert(result.unwrap(nat_traversal.pop_pending_path_open(mut c, now)) == Some(tuple))
+    assert(result.unwrap(nat_traversal.pop_pending_path_open(mut c, now)) == None)
+    Ok(())
+}
+
+@test
+fn explicit_admission_blocks_disclosure_and_route_use_in_both_roles() -> Result[(), ()] {
+    let (c_neg, s_neg) = negotiate_pair(4, 4)
+    let mut c = result.unwrap(nat_traversal.from_negotiated(c_neg, nat_traversal.default_config()))
+    let mut s = result.unwrap(nat_traversal.from_negotiated(s_neg, nat_traversal.default_config()))
+    let c_addr = v4(10, 4001)
+    let s_addr = v4(20, 4002)
+
+    assert(nat_traversal.admission(c) == nat_traversal.Pending)
+    assert(nat_traversal.admission(s) == nat_traversal.Pending)
+    assert(!nat_traversal.should_send_challenge_with_response(c, false))
+    assert(!nat_traversal.should_send_challenge_with_response(s, false))
+
+    // Pending client cannot disclose local addresses, accept routes, initiate rounds, or probe.
+    match nat_traversal.add_local_address(mut c, c_addr) {
+        Error(AdmissionPending) => {},
+        _ => fail("pending client must refuse add_local_address"),
+    }
+    assert(list.len(result.unwrap(nat_traversal.local_addresses(c))) == 0)
+    match nat_traversal.handle_frame(mut c, EPOCH, multipath.OneRtt, multipath.AddAddress(seq_no: 0, addr: s_addr), false) {
+        Error(AdmissionPending) => {},
+        _ => fail("pending client must refuse AddAddress"),
+    }
+    assert(list.len(result.unwrap(nat_traversal.remote_addresses(c))) == 0)
+    match nat_traversal.initiate_round(mut c, EPOCH, false) {
+        Error(AdmissionPending) => {},
+        _ => fail("pending client must refuse initiate_round"),
+    }
+    match nat_traversal.mark_probe_sent(mut c, EPOCH, s_addr, 11) {
+        Error(AdmissionPending) => {},
+        _ => fail("pending client must refuse mark_probe_sent"),
+    }
+    match nat_traversal.handle_path_response(mut c, EPOCH, nat_traversal.four_tuple_remote(s_addr), 11) {
+        Error(AdmissionPending) => {},
+        _ => fail("pending client must refuse handle_path_response"),
+    }
+    assert(nat_traversal.next_probe_addr(c) == None)
+
+    // Pending server cannot emit AddAddress or accept ReachOut.
+    match nat_traversal.add_local_address(mut s, s_addr) {
+        Error(AdmissionPending) => {},
+        _ => fail("pending server must refuse add_local_address"),
+    }
+    assert(list.len(result.unwrap(nat_traversal.local_addresses(s))) == 0)
+    match nat_traversal.handle_frame(mut s, EPOCH, multipath.OneRtt, multipath.ReachOut(round: 1, addr: c_addr), false) {
+        Error(AdmissionPending) => {},
+        _ => fail("pending server must refuse ReachOut"),
+    }
+    assert(nat_traversal.pending_probe_count(s) == 0)
+    assert(nat_traversal.next_probe_addr(s) == None)
+
+    // Denying admission is terminal and permanently blocks both roles.
+    result.unwrap(nat_traversal.decide_admission(mut c, nat_traversal.Deny))
+    result.unwrap(nat_traversal.decide_admission(mut s, nat_traversal.Deny))
+    assert(nat_traversal.admission(c) == nat_traversal.Denied)
+    assert(nat_traversal.admission(s) == nat_traversal.Denied)
+    match nat_traversal.decide_admission(mut c, nat_traversal.Allow) {
+        Error(AdmissionAlreadyDecided) => {},
+        _ => fail("denied admission must not flip to Allow"),
+    }
+    match nat_traversal.add_local_address(mut c, c_addr) {
+        Error(AdmissionDenied) => {},
+        _ => fail("denied client must refuse add_local_address"),
+    }
+    match nat_traversal.add_local_address(mut s, s_addr) {
+        Error(AdmissionDenied) => {},
+        _ => fail("denied server must refuse add_local_address"),
+    }
+    match nat_traversal.handle_frame(mut s, EPOCH, multipath.OneRtt, multipath.ReachOut(round: 1, addr: c_addr), false) {
+        Error(AdmissionDenied) => {},
+        _ => fail("denied server must refuse ReachOut"),
+    }
+    assert(nat_traversal.pending_probe_count(s) == 0)
+    assert(!nat_traversal.should_send_challenge_with_response(c, false))
+
+    // Valid admitted control succeeds in both roles.
+    let (c_ok0, s_ok0) = admitted_pair(4, 4, nat_traversal.default_config())
+    let mut c_ok = take c_ok0
+    let mut s_ok = take s_ok0
+    assert(nat_traversal.should_send_challenge_with_response(c_ok, false))
+    assert(!nat_traversal.should_send_challenge_with_response(c_ok, true))
+    assert(!nat_traversal.should_send_challenge_with_response(s_ok, false))
+    match nat_traversal.decide_admission(mut c_ok, nat_traversal.Deny) {
+        Error(AdmissionAlreadyDecided) => {},
+        _ => fail("granted admission must not flip to Deny"),
+    }
+    let add_f = option.unwrap(result.unwrap(nat_traversal.add_local_address(mut s_ok, s_addr)))
+    assert(add_f == multipath.AddAddress(seq_no: 0, addr: s_addr))
+    assert(result.unwrap(nat_traversal.add_local_address(mut c_ok, c_addr)) == None)
+    assert(
+        result.unwrap(nat_traversal.handle_frame(mut c_ok, EPOCH, multipath.OneRtt, add_f, false))
+            == nat_traversal.Emitted(nat_traversal.AddressAdded(s_addr)),
+    )
+    Ok(())
+}
+
+@test
+fn negotiated_limits_and_invalid_configs_enforced() -> Result[(), ()] {
+    // Unnegotiated multipath disables NAT traversal even when NAT parameter was offered.
+    let c_no_mp = multipath.config_params(0, 4)
+    let s_with_mp = multipath.config_params(4, 4)
+    let neg_off = result.unwrap(multipath.negotiate(multipath.Client, c_no_mp, s_with_mp, 8, 8))
+    let mut off = result.unwrap(nat_traversal.from_negotiated(neg_off, nat_traversal.default_config()))
+    assert(!nat_traversal.is_negotiated(off))
+    assert(nat_traversal.limits(off) == None)
+    result.unwrap(nat_traversal.decide_admission(mut off, nat_traversal.Allow))
+    match nat_traversal.add_local_address(mut off, v4(1, 5000)) {
+        Error(ExtensionNotNegotiated) => {},
+        _ => fail("unnegotiated state must refuse add_local_address"),
+    }
+    match nat_traversal.initiate_round(mut off, EPOCH, false) {
+        Error(ExtensionNotNegotiated) => {},
+        _ => fail("unnegotiated state must refuse initiate_round"),
+    }
+
+    // Invalid manually constructed negotiated limits (0 or missing multipath) are refused.
+    let bad_neg = multipath.NegotiatedExtensions(
+        role: multipath.Client,
+        multipath: None,
+        nat_traversal: Some(multipath.NatTraversalNegotiated(max_remote_addresses: 4, max_local_addresses: 4)),
+    )
+    match nat_traversal.from_negotiated(bad_neg, nat_traversal.default_config()) {
+        Error(InvalidNegotiatedLimits) => {},
+        _ => fail("NAT without multipath must be refused"),
+    }
+
+    let mut bad_cfg = nat_traversal.default_config()
+    bad_cfg.max_probe_attempts = 0
+    let (c_neg, _) = negotiate_pair(2, 3)
+    match nat_traversal.from_negotiated(c_neg, bad_cfg) {
+        Error(InvalidConfig(_)) => {},
+        _ => fail("zero max_probe_attempts must be refused"),
+    }
+
+    // Asymmetric limits: client allows 2 remotes & 3 locals; server allows 3 remotes & 2 locals.
+    let (c0, s0) = admitted_pair(2, 3, nat_traversal.default_config())
+    let mut c = take c0
+    let mut s = take s0
+
+    // Client local cap = 3 (server's max_remote_nat_traversal_addresses).
+    assert(result.unwrap(nat_traversal.add_local_address(mut c, v4(1, 5001))) == None)
+    assert(result.unwrap(nat_traversal.add_local_address(mut c, v4(2, 5002))) == None)
+    assert(result.unwrap(nat_traversal.add_local_address(mut c, v4(3, 5003))) == None)
+    // Duplicate (including IPv4-mapped IPv6 canonical equivalent) at capacity succeeds.
+    assert(result.unwrap(nat_traversal.add_local_address(mut c, v6_mapped_v4(192, 0, 2, 1, 5001))) == None)
+    match nat_traversal.add_local_address(mut c, v4(4, 5004)) {
+        Error(TooManyAddresses) => {},
+        _ => fail("client 4th local address must exceed cap 3"),
+    }
+
+    // Server local cap = 2 (client's max_remote_nat_traversal_addresses).
+    let f0 = option.unwrap(result.unwrap(nat_traversal.add_local_address(mut s, v4_alt(1, 6001))))
+    let f1 = option.unwrap(result.unwrap(nat_traversal.add_local_address(mut s, v4_alt(2, 6002))))
+    assert(f0 == multipath.AddAddress(seq_no: 0, addr: v4_alt(1, 6001)))
+    assert(f1 == multipath.AddAddress(seq_no: 1, addr: v4_alt(2, 6002)))
+    // Duplicate at capacity is idempotent and emits no frame.
+    assert(result.unwrap(nat_traversal.add_local_address(mut s, v6_mapped_v4(198, 51, 100, 1, 6001))) == None)
+    match nat_traversal.add_local_address(mut s, v4_alt(3, 6003)) {
+        Error(TooManyAddresses) => {},
+        _ => fail("server 3rd local address must exceed cap 2"),
+    }
+
+    // Client remote cap = 2.
+    assert(
+        result.unwrap(nat_traversal.handle_frame(mut c, EPOCH, multipath.OneRtt, f0, false))
+            == nat_traversal.Emitted(nat_traversal.AddressAdded(v4_alt(1, 6001))),
+    )
+    assert(
+        result.unwrap(nat_traversal.handle_frame(mut c, EPOCH, multipath.OneRtt, f1, false))
+            == nat_traversal.Emitted(nat_traversal.AddressAdded(v4_alt(2, 6002))),
+    )
+    match nat_traversal.handle_add_address(mut c, EPOCH, 2, v4_alt(3, 6003)) {
+        Error(TooManyAddresses) => {},
+        _ => fail("client 3rd remote address must exceed cap 2"),
+    }
+
+    // Server remote cap = 3 within one round; 4th distinct ReachOut fails with TooManyAddresses.
+    let _ = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 1, v4(1, 5001), false))
+    let _ = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 1, v4(2, 5002), false))
+    let _ = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 1, v4(3, 5003), false))
+    // Retransmitted address at capacity is ignored cleanly.
+    let dup = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 1, v4(2, 5002), false))
+    assert(!dup.queued)
+    match nat_traversal.handle_reach_out(mut s, EPOCH, 1, v4(4, 5004), false) {
+        Error(TooManyAddresses) => {},
+        _ => fail("server 4th remote in same round must exceed cap 3"),
+    }
+    Ok(())
+}
+
+@test
+fn role_wire_space_and_frame_validation() -> Result[(), ()] {
+    let (c0, s0) = admitted_pair(4, 4, nat_traversal.default_config())
+    let mut c = take c0
+    let mut s = take s0
+    let a = v4(10, 7001)
+
+    // Wrong role frames rejected via multipath.validate_recv_frame.
+    match nat_traversal.handle_frame(mut s, EPOCH, multipath.OneRtt, multipath.AddAddress(seq_no: 0, addr: a), false) {
+        Error(Wire(WrongRole(_))) => {},
+        _ => fail("server must reject AddAddress as Wire(WrongRole)"),
+    }
+    match nat_traversal.handle_frame(mut s, EPOCH, multipath.OneRtt, multipath.RemoveAddress(seq_no: 0), false) {
+        Error(Wire(WrongRole(_))) => {},
+        _ => fail("server must reject RemoveAddress as Wire(WrongRole)"),
+    }
+    match nat_traversal.handle_frame(mut c, EPOCH, multipath.OneRtt, multipath.ReachOut(round: 1, addr: a), false) {
+        Error(Wire(WrongRole(_))) => {},
+        _ => fail("client must reject ReachOut as Wire(WrongRole)"),
+    }
+
+    // Non-1-RTT packet spaces rejected.
+    match nat_traversal.handle_frame(mut c, EPOCH, multipath.Handshake, multipath.AddAddress(seq_no: 0, addr: a), false) {
+        Error(Wire(WrongPacketSpace(_))) => {},
+        _ => fail("AddAddress in Handshake space must be rejected"),
+    }
+    match nat_traversal.handle_frame(mut s, EPOCH, multipath.ZeroRtt, multipath.ReachOut(round: 1, addr: a), false) {
+        Error(Wire(WrongPacketSpace(_))) => {},
+        _ => fail("ReachOut in ZeroRtt space must be rejected"),
+    }
+
+    // Non-NAT multipath frames rejected cleanly.
+    match nat_traversal.handle_frame(mut c, EPOCH, multipath.OneRtt, multipath.MaxPathId(max_path_id: 4), false) {
+        Error(UnexpectedFrame(_)) => {},
+        _ => fail("non-NAT frame must be rejected with UnexpectedFrame"),
+    }
+
+    // Wrong-side API calls rejected.
+    match nat_traversal.initiate_round(mut s, EPOCH, false) {
+        Error(WrongConnectionSide) => {},
+        _ => fail("server must not initiate NAT round"),
+    }
+    match nat_traversal.remote_addresses(s) {
+        Error(WrongConnectionSide) => {},
+        _ => fail("server has no client remote_addresses list"),
+    }
+    match nat_traversal.check_remote_address(s, 0, a) {
+        Error(WrongConnectionSide) => {},
+        _ => fail("server cannot check_remote_address"),
+    }
+    match nat_traversal.push_pending_path_open(mut s, EPOCH, nat_traversal.four_tuple_remote(a)) {
+        Error(WrongConnectionSide) => {},
+        _ => fail("server cannot push pending path opens"),
+    }
+
+    // Invalid round 0 rejected.
+    match nat_traversal.handle_reach_out(mut s, EPOCH, 0, a, false) {
+        Error(InvalidRound) => {},
+        _ => fail("round 0 must be refused"),
+    }
+    // Client cannot initiate round without any local addresses.
+    match nat_traversal.initiate_round(mut c, EPOCH, false) {
+        Error(NotEnoughAddresses) => {},
+        _ => fail("initiate_round without local addresses must return NotEnoughAddresses"),
+    }
+    Ok(())
+}
+
+@test
+fn response_matching_spoof_resistance_replay_and_expiry() -> Result[(), ()] {
+    let mut cfg = nat_traversal.default_config()
+    cfg.challenge_ttl_ns = 1000 * MS_NS
+    cfg.round_ttl_ns = 2500 * MS_NS
+    cfg.pending_path_open_ttl_ns = 500 * MS_NS
+    cfg.max_sent_challenges = 2
+    cfg.max_pending_path_opens = 1
+
+    let (c0, s0) = admitted_pair(4, 4, cfg)
+    let mut c = take c0
+    let mut s = take s0
+    let c_local = v4(1, 8001)
+    let s_addr1 = v4_alt(1, 9001)
+    let s_addr2 = v4_alt(2, 9002)
+    let spoof_addr = v4_alt(99, 9001)
+    let wrong_port = v4_alt(1, 9999)
+
+    assert(result.unwrap(nat_traversal.add_local_address(mut c, c_local)) == None)
+    let _ = result.unwrap(nat_traversal.handle_add_address(mut c, EPOCH, 0, s_addr1))
+    let _ = result.unwrap(nat_traversal.handle_add_address(mut c, EPOCH, 1, s_addr2))
+    let _ = result.unwrap(nat_traversal.initiate_round(mut c, EPOCH, false))
+
+    let p1 = option.unwrap(nat_traversal.next_probe_addr(c))
+    let p2 = {
+        result.unwrap(nat_traversal.mark_probe_sent(mut c, EPOCH, p1, 0xaa01))
+        option.unwrap(nat_traversal.next_probe_addr(c))
+    }
+    // Duplicate live challenge refused.
+    match nat_traversal.mark_probe_sent(mut c, EPOCH, p2, 0xaa01) {
+        Error(DuplicateChallenge) => {},
+        _ => fail("duplicate challenge must be refused"),
+    }
+    result.unwrap(nat_traversal.mark_probe_sent(mut c, EPOCH, p2, 0xaa02))
+    // Cap = 2 enforced.
+    match nat_traversal.mark_probe_sent(mut c, EPOCH, s_addr1, 0xaa03) {
+        Error(ChallengeLimitExceeded) => {},
+        _ => fail("3rd concurrent challenge must exceed cap 2"),
+    }
+
+    // Wrong IP or wrong port does NOT match and does NOT consume the challenge.
+    let bad_ip = result.unwrap(nat_traversal.handle_path_response(
+        mut c,
+        EPOCH + 10 * MS_NS,
+        nat_traversal.four_tuple(Some(c_local.ip), spoof_addr),
+        0xaa01,
+    ))
+    assert(!bad_ip.matched && !bad_ip.should_open_path)
+    let bad_port = result.unwrap(nat_traversal.handle_path_response(
+        mut c,
+        EPOCH + 20 * MS_NS,
+        nat_traversal.four_tuple(Some(c_local.ip), wrong_port),
+        0xaa01,
+    ))
+    assert(!bad_port.matched && !bad_port.should_open_path)
+    assert(nat_traversal.sent_challenge_count(c) == 2)
+
+    // Legitimate response still succeeds after spoofed attempts.
+    let ok1 = result.unwrap(nat_traversal.handle_path_response(
+        mut c,
+        EPOCH + 30 * MS_NS,
+        nat_traversal.four_tuple(Some(c_local.ip), s_addr1),
+        0xaa01,
+    ))
+    assert(ok1.matched && ok1.should_open_path && !ok1.unadvertised_remote)
+
+    // Replay of consumed challenge fails cleanly.
+    let replay = result.unwrap(nat_traversal.handle_path_response(
+        mut c,
+        EPOCH + 40 * MS_NS,
+        nat_traversal.four_tuple(Some(c_local.ip), s_addr1),
+        0xaa01,
+    ))
+    assert(!replay.matched && !replay.should_open_path)
+
+    // Pending path open cap = 1 enforced while first open is still live.
+    match nat_traversal.handle_path_response(
+        mut c,
+        EPOCH + 50 * MS_NS,
+        nat_traversal.four_tuple(Some(c_local.ip), s_addr2),
+        0xaa02,
+    ) {
+        Error(PendingPathOpenLimitExceeded) => {},
+        _ => fail("2nd pending path open must exceed cap 1"),
+    }
+    // Challenge 0xaa02 was not consumed on PendingPathOpenLimitExceeded!
+    assert(nat_traversal.sent_challenge_count(c) == 1)
+
+    // Advance past pending_path_open_ttl_ns (500ms from EPOCH+30ms => EPOCH+530ms).
+    let to_open = result.unwrap(nat_traversal.on_timeout(mut c, EPOCH + 550 * MS_NS, false))
+    assert(to_open.pending_opens_expired == 1)
+    assert(nat_traversal.pending_path_open_count(c) == 0)
+
+    // Advance past challenge_ttl_ns (1000ms from EPOCH => EPOCH+1000ms): 0xaa02 expires.
+    let late = result.unwrap(nat_traversal.handle_path_response(
+        mut c,
+        EPOCH + 1000 * MS_NS,
+        nat_traversal.four_tuple(Some(c_local.ip), s_addr2),
+        0xaa02,
+    ))
+    assert(!late.matched && !late.should_open_path)
+    assert(nat_traversal.sent_challenge_count(c) == 0)
+
+    // Advance past round_ttl_ns (2500ms): round expires and stops retries.
+    let to_round = result.unwrap(nat_traversal.on_timeout(mut c, EPOCH + 2500 * MS_NS, false))
+    assert(to_round.round_expired)
+    assert(to_round.retries_queued == 0)
+    assert(nat_traversal.retry_delay_ns(c) == None)
+
+    // Clock rollback refused without mutating state.
+    match nat_traversal.on_timeout(mut c, EPOCH + 2400 * MS_NS, false) {
+        Error(TimeWentBackwards(prev_ns: p, now_ns: n)) => {
+            assert(p == EPOCH + 2500 * MS_NS)
+            assert(n == EPOCH + 2400 * MS_NS)
+        },
+        _ => fail("clock rollback must return TimeWentBackwards"),
+    }
+
+    // Server expired round ignores retransmitted ReachOut for same round, accepts strictly newer round.
+    let _ = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 2, c_local, false))
+    let s_exp = result.unwrap(nat_traversal.on_timeout(mut s, EPOCH + 2500 * MS_NS, false))
+    assert(s_exp.round_expired)
+    let stale_same = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH + 2600 * MS_NS, 2, v4(2, 8002), false))
+    assert(!stale_same.round_started && !stale_same.queued)
+    let stale_old = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH + 2600 * MS_NS, 1, v4(2, 8002), false))
+    assert(!stale_old.round_started && !stale_old.queued)
+    let fresh = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH + 2700 * MS_NS, 3, v4(2, 8002), false))
+    assert(fresh.round_started && fresh.queued)
+    assert(nat_traversal.current_round(s) == 3)
+
+    // Close clears everything and refuses subsequent calls.
+    nat_traversal.close(mut s)
+    assert(nat_traversal.is_closed(s))
+    assert(nat_traversal.next_probe_addr(s) == None)
+    assert(nat_traversal.next_timeout_ns(s) == None)
+    match nat_traversal.handle_reach_out(mut s, EPOCH + 2800 * MS_NS, 4, v4(3, 8003), false) {
+        Error(Closed) => {},
+        _ => fail("closed server must refuse ReachOut"),
+    }
+    Ok(())
+}
+
+@test
+fn address_remove_seq_reuse_and_ipv4_only_filtering() -> Result[(), ()] {
+    let (c0, s0) = admitted_pair(4, 4, nat_traversal.default_config())
+    let mut c = take c0
+    let mut s = take s0
+    let s_v4 = v4_alt(5, 6100)
+    let s_v6 = v6(5, 6101)
+    let c_v4 = v4(5, 5100)
+    let c_v6 = v6(9, 5101)
+
+    // Server sequence numbers advance monotonically across add/remove/re-add.
+    let add0 = option.unwrap(result.unwrap(nat_traversal.add_local_address(mut s, s_v4)))
+    assert(add0 == multipath.AddAddress(seq_no: 0, addr: s_v4))
+    let rem0 = option.unwrap(result.unwrap(nat_traversal.remove_local_address(mut s, s_v4)))
+    assert(rem0 == multipath.RemoveAddress(seq_no: 0))
+    assert(result.unwrap(nat_traversal.remove_local_address(mut s, s_v4)) == None)
+    let add1 = option.unwrap(result.unwrap(nat_traversal.add_local_address(mut s, s_v4)))
+    assert(add1 == multipath.AddAddress(seq_no: 1, addr: s_v4))
+
+    // Client check_remote_address catches conflicting seq_no reuse, allows idempotent retransmit.
+    assert(result.unwrap(nat_traversal.check_remote_address(c, 1, s_v4)))
+    assert(result.unwrap(nat_traversal.handle_add_address(mut c, EPOCH, 1, s_v4)) == Some(nat_traversal.AddressAdded(s_v4)))
+    assert(result.unwrap(nat_traversal.check_remote_address(c, 1, s_v4)))
+    assert(!result.unwrap(nat_traversal.check_remote_address(c, 1, s_v6)))
+    assert(result.unwrap(nat_traversal.handle_add_address(mut c, EPOCH, 1, s_v4)) == None)
+    assert(result.unwrap(nat_traversal.handle_add_address(mut c, EPOCH, 2, s_v6)) == Some(nat_traversal.AddressAdded(s_v6)))
+
+    // IPv4-only client skips IPv6 remote candidate but still probes IPv4 and emits both local addrs in ReachOut.
+    assert(result.unwrap(nat_traversal.add_local_address(mut c, c_v4)) == None)
+    assert(result.unwrap(nat_traversal.add_local_address(mut c, c_v6)) == None)
+    let started = result.unwrap(nat_traversal.initiate_round(mut c, EPOCH, false))
+    assert(list.len(started.reach_out_frames) == 2)
+    assert(list.len(started.probed_addrs) == 1)
+    assert(started.probed_addrs[0] == s_v4)
+
+    // Removing the IPv4 remote clears its queued probe and stops retries.
+    assert(result.unwrap(nat_traversal.handle_remove_address(mut c, EPOCH + 1 * MS_NS, 1)) == Some(nat_traversal.AddressRemoved(s_v4)))
+    assert(nat_traversal.next_probe_addr(c) == None)
+    assert(nat_traversal.retry_delay_ns(c) == None)
+
+    // IPv4-only server ignores IPv6 ReachOut without cancelling an active IPv4 round.
+    let r_v4 = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 1, c_v4, false))
+    assert(r_v4.round_started && r_v4.queued)
+    let r_v6 = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH + 1 * MS_NS, 2, c_v6, false))
+    assert(!r_v6.round_started && !r_v6.queued)
+    assert(nat_traversal.current_round(s) == 1)
+    assert(nat_traversal.next_probe_addr(s) == Some(c_v4))
+    Ok(())
+}
+
+@test
+fn dual_stack_v4_mapped_response_seq_update_and_determinism() -> Result[(), ()] {
+    // Dual-stack IPv6 socket probing an IPv4 remote advertised in IPv4-mapped form.
+    let (c0, s0) = admitted_pair(4, 4, nat_traversal.default_config())
+    let mut c = take c0
+    let mut s = take s0
+    let c_v4 = v4(11, 5201)
+    let s_v4 = v4_alt(11, 6201)
+    let s_v4_mapped = v6_mapped_v4(198, 51, 100, 11, 6201)
+    let s_v4_updated = v4_alt(12, 6202)
+    let s_v4_updated_mapped = v6_mapped_v4(198, 51, 100, 12, 6202)
+
+    assert(result.unwrap(nat_traversal.add_local_address(mut c, c_v4)) == None)
+    assert(
+        result.unwrap(nat_traversal.handle_add_address(mut c, EPOCH, 0, s_v4_mapped))
+            == Some(nat_traversal.AddressAdded(s_v4)),
+    )
+    let started = result.unwrap(nat_traversal.initiate_round(mut c, EPOCH, true))
+    assert(list.len(started.probed_addrs) == 1)
+    assert(started.probed_addrs[0] == s_v4_mapped)
+    assert(nat_traversal.next_probe_addr(c) == Some(s_v4_mapped))
+
+    // Updating seq_no 0 to a new address removes the stale pending probe and schedules the new one on retry.
+    assert(!result.unwrap(nat_traversal.check_remote_address(c, 0, s_v4_updated)))
+    assert(
+        result.unwrap(nat_traversal.handle_add_address(mut c, EPOCH + 1 * MS_NS, 0, s_v4_updated))
+            == Some(nat_traversal.AddressAdded(s_v4_updated)),
+    )
+    assert(nat_traversal.next_probe_addr(c) == None)
+    let retried = result.unwrap(nat_traversal.queue_retries(mut c, EPOCH + 50 * MS_NS, true))
+    assert(retried.queued_count == 1)
+    assert(nat_traversal.next_probe_addr(c) == Some(s_v4_updated_mapped))
+    result.unwrap(nat_traversal.mark_probe_sent(mut c, EPOCH + 50 * MS_NS, s_v4_updated_mapped, 0x7777))
+    let resp = result.unwrap(nat_traversal.handle_path_response(
+        mut c,
+        EPOCH + 60 * MS_NS,
+        nat_traversal.four_tuple(None, s_v4_updated_mapped),
+        0x7777,
+    ))
+    assert(resp.matched && resp.should_open_path && !resp.unadvertised_remote)
+    assert(nat_traversal.retry_delay_ns(c) == None)
+
+    // Convenience not_negotiated constructors and transport_error_code mappings.
+    let unneg_c = nat_traversal.not_negotiated(multipath.Client)
+    let unneg_s = nat_traversal.not_negotiated(multipath.Server)
+    assert(!nat_traversal.is_negotiated(unneg_c))
+    assert(nat_traversal.role(unneg_c) == multipath.Client)
+    assert(nat_traversal.role(unneg_s) == multipath.Server)
+    assert(nat_traversal.transport_error_code(nat_traversal.TooManyAddresses) == Some(multipath.ERR_PROTOCOL_VIOLATION))
+    assert(nat_traversal.transport_error_code(nat_traversal.WrongConnectionSide) == Some(multipath.ERR_PROTOCOL_VIOLATION))
+    assert(nat_traversal.transport_error_code(nat_traversal.InvalidRound) == Some(multipath.ERR_PROTOCOL_VIOLATION))
+    assert(nat_traversal.transport_error_code(nat_traversal.AdmissionPending) == None)
+    assert(nat_traversal.transport_error_code(nat_traversal.Closed) == None)
+
+    // Deterministic FIFO ordering across repeated identical sequences.
+    let _ = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 1, v4(1, 5301), false))
+    let _ = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 1, v4(2, 5302), false))
+    let _ = result.unwrap(nat_traversal.handle_reach_out(mut s, EPOCH, 1, v4(3, 5303), false))
+    let (_, s2_0) = admitted_pair(4, 4, nat_traversal.default_config())
+    let mut s2 = take s2_0
+    let _ = result.unwrap(nat_traversal.handle_reach_out(mut s2, EPOCH, 1, v4(1, 5301), false))
+    let _ = result.unwrap(nat_traversal.handle_reach_out(mut s2, EPOCH, 1, v4(2, 5302), false))
+    let _ = result.unwrap(nat_traversal.handle_reach_out(mut s2, EPOCH, 1, v4(3, 5303), false))
+    for k in 0u64 .. 3 {
+        let a = option.unwrap(nat_traversal.next_probe_addr(s))
+        let b = option.unwrap(nat_traversal.next_probe_addr(s2))
+        assert(a == b)
+        result.unwrap(nat_traversal.mark_probe_sent(mut s, EPOCH, a, k + 1))
+        result.unwrap(nat_traversal.mark_probe_sent(mut s2, EPOCH, b, k + 1))
+    }
+    assert(nat_traversal.next_probe_addr(s) == None)
+    assert(nat_traversal.next_probe_addr(s2) == None)
+    Ok(())
+}

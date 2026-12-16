@@ -1,0 +1,34 @@
+pkg_v1.Package(
+    name: "hirsel.ai/nat_traversal",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("Bounded client and server NAT traversal round, probe, retry, and admission state machine."),
+    topics: Some(["quic", "multipath", "nat-traversal", "networking"]),
+    charge: ChargeV1,
+    sources: [
+        ("types.hirsel", "nat_traversal"),
+        ("addr.hirsel", "nat_traversal"),
+        ("state.hirsel", "nat_traversal"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        (
+            "multipath",
+            Path(
+                package: "hirsel.ai/multipath",
+                major: 1,
+                path: "../multipath",
+                authority: [],
+            ),
+        ),
+    ],
+    tests: Some(Tests(
+        sources: [
+            ("laws.hirsel", "laws"),
+            ("simulation_laws.hirsel", "laws"),
+        ],
+        root_limit: Some(16777216),
+        grants: [],
+        runs: [],
+    )),
+)

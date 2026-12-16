@@ -1,0 +1,167 @@
+pub const DEFAULT_MAX_PROBE_ATTEMPTS: u8 = 9
+
+pub const MAX_CONFIGURABLE_PROBE_ATTEMPTS: u8 = 32
+
+pub const MAX_BACKOFF_EXPONENT: u8 = 8
+
+pub const DEFAULT_INITIAL_RTT_NS: u64 = 333000000
+
+pub const DEFAULT_MAX_RETRY_INTERVAL_NS: u64 = 2000000000
+
+pub const DEFAULT_CHALLENGE_TTL_NS: u64 = 10000000000
+
+pub const DEFAULT_ROUND_TTL_NS: u64 = 10000000000
+
+pub const DEFAULT_PENDING_PATH_OPEN_TTL_NS: u64 = 10000000000
+
+pub const DEFAULT_MAX_SENT_CHALLENGES: u32 = 512
+
+pub const DEFAULT_MAX_PENDING_PATH_OPENS: u32 = 32
+
+pub type AdmissionState: key = Pending | Granted | Denied
+
+pub type AdmissionDecision: key = Allow | Deny
+
+pub type FourTuple: key {
+    local_ip: Option[Ip],
+    remote: Addr,
+}
+
+pub type Config: key {
+    initial_rtt_ns: u64,
+    max_probe_attempts: u8,
+    max_retry_interval_ns: u64,
+    challenge_ttl_ns: u64,
+    round_ttl_ns: u64,
+    pending_path_open_ttl_ns: u64,
+    max_sent_challenges: u32,
+    max_pending_path_opens: u32,
+}
+
+pub type Event: key =
+    AddressAdded(Addr)
+    | AddressRemoved(Addr)
+
+pub type RoundInitiated: key {
+    round: u64,
+    reach_out_frames: List[multipath.ExtensionFrame],
+    probed_addrs: List[Addr],
+    next_retry_at_ns: Option[u64],
+}
+
+pub type ReachOutOutcome: key {
+    round_started: bool,
+    queued: bool,
+    mapped_addr: Option[Addr],
+    next_retry_at_ns: Option[u64],
+}
+
+pub type FrameOutcome: key =
+    NoChange
+    | Emitted(Event)
+    | ReachOutHandled(ReachOutOutcome)
+
+pub type PathResponseOutcome: key {
+    matched: bool,
+    should_open_path: bool,
+    unadvertised_remote: bool,
+}
+
+pub type RetryOutcome: key {
+    queued_count: u64,
+    round_expired: bool,
+    next_retry_at_ns: Option[u64],
+}
+
+pub type TimeoutOutcome: key {
+    retries_queued: u64,
+    challenges_expired: u64,
+    pending_opens_expired: u64,
+    round_expired: bool,
+    next_timeout_ns: Option[u64],
+}
+
+pub type NatError =
+    InvalidConfig(String)
+    | InvalidNegotiatedLimits
+    | ExtensionNotNegotiated
+    | WrongConnectionSide
+    | Closed
+    | AdmissionPending
+    | AdmissionDenied
+    | AdmissionAlreadyDecided
+    | TooManyAddresses
+    | NotEnoughAddresses
+    | InvalidRound
+    | InvalidSequence
+    | SequenceExhausted
+    | RoundExhausted
+    | DuplicateChallenge
+    | ChallengeLimitExceeded
+    | PendingPathOpenLimitExceeded
+    | TimeWentBackwards(prev_ns: u64, now_ns: u64)
+    | UnexpectedFrame(u64)
+    | Wire(multipath.WireError)
+
+pub fn default_config() -> Config noalloc {
+    Config(
+        initial_rtt_ns: DEFAULT_INITIAL_RTT_NS,
+        max_probe_attempts: DEFAULT_MAX_PROBE_ATTEMPTS,
+        max_retry_interval_ns: DEFAULT_MAX_RETRY_INTERVAL_NS,
+        challenge_ttl_ns: DEFAULT_CHALLENGE_TTL_NS,
+        round_ttl_ns: DEFAULT_ROUND_TTL_NS,
+        pending_path_open_ttl_ns: DEFAULT_PENDING_PATH_OPEN_TTL_NS,
+        max_sent_challenges: DEFAULT_MAX_SENT_CHALLENGES,
+        max_pending_path_opens: DEFAULT_MAX_PENDING_PATH_OPENS,
+    )
+}
+
+pub fn validate_config(c: Config) -> Result[(), NatError] {
+    if c.initial_rtt_ns == 0 {
+        return Error(InvalidConfig("initial_rtt_ns must be non-zero"))
+    }
+    if c.max_probe_attempts == 0 || c.max_probe_attempts > MAX_CONFIGURABLE_PROBE_ATTEMPTS {
+        return Error(InvalidConfig("max_probe_attempts must be in 1..=32"))
+    }
+    if c.max_retry_interval_ns == 0 {
+        return Error(InvalidConfig("max_retry_interval_ns must be non-zero"))
+    }
+    if c.challenge_ttl_ns == 0 {
+        return Error(InvalidConfig("challenge_ttl_ns must be non-zero"))
+    }
+    if c.round_ttl_ns == 0 {
+        return Error(InvalidConfig("round_ttl_ns must be non-zero"))
+    }
+    if c.pending_path_open_ttl_ns == 0 {
+        return Error(InvalidConfig("pending_path_open_ttl_ns must be non-zero"))
+    }
+    if c.max_sent_challenges == 0 {
+        return Error(InvalidConfig("max_sent_challenges must be non-zero"))
+    }
+    if c.max_pending_path_opens == 0 {
+        return Error(InvalidConfig("max_pending_path_opens must be non-zero"))
+    }
+    Ok(())
+}
+
+pub fn four_tuple(local_ip: Option[Ip], remote: Addr) -> FourTuple noalloc {
+    FourTuple(local_ip: local_ip, remote: remote)
+}
+
+pub fn four_tuple_remote(remote: Addr) -> FourTuple noalloc {
+    FourTuple(local_ip: None, remote: remote)
+}
+
+/// Maps peer-caused NAT traversal errors to QUIC transport error codes for CONNECTION_CLOSE.
+pub fn transport_error_code(err: NatError) -> Option[u64] noalloc {
+    match err {
+        Wire(w) => multipath.transport_error_code(w),
+        ExtensionNotNegotiated
+            | WrongConnectionSide
+            | TooManyAddresses
+            | InvalidRound
+            | InvalidSequence
+            | UnexpectedFrame(_) => Some(multipath.ERR_PROTOCOL_VIOLATION),
+        _ => None,
+    }
+}
