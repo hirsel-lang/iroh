@@ -1,0 +1,22 @@
+pkg_v1.Package(
+    name: "hirsel.ai/path_keys",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("QUIC multipath 1-RTT packet keys: per-path sealers and numbers under one connection key phase."),
+    topics: Some(["quic", "multipath", "tls", "key-update", "networking"]),
+    charge: ChargeV1,
+    sources: [
+        ("path_keys.hirsel", "path_keys"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    tests: Some(Tests(
+        sources: [
+            ("laws.hirsel", "laws"),
+        ],
+        root_limit: Some(16777216),
+        grants: [],
+        runs: [],
+    )),
+)

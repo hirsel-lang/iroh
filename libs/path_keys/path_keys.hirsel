@@ -1,0 +1,596 @@
+/// Which receive key opened a 1-RTT packet: the current one, the one kept from before the
+/// last receive update, or the next one, whose success commits an update.
+pub type KeyPhase: key = Current | Previous | Next
+
+/// `Paths`: the active path bound is full. `Unknown`: the path is not active. `Present`:
+/// the path is already active. `Range`: a path ID past 32 bits, a packet number past
+/// 2^62 - 1, a zero path bound or a limit above the cipher's. `Blocked`: an update is not
+/// yet allowed. `Exhausted`: the send key reached its confidentiality limit
+/// (AEAD_LIMIT_REACHED). `KeyUpdate`: an authenticated packet made an invalid update
+/// (KEY_UPDATE_ERROR). `Integrity`: failed opens passed the integrity limit
+/// (AEAD_LIMIT_REACHED). `Protection`: the packet did not authenticate; drop it.
+pub type PathKeysError =
+    Paths
+    | Unknown
+    | Present
+    | Range
+    | Blocked
+    | Exhausted
+    | KeyUpdate
+    | Integrity
+    | Protection
+    | Schedule(schedule.ScheduleError)
+    | Packet(packet.PacketError)
+    | Capacity(Capacity)
+
+/// RFC 9001 §6.6 counts. `update_at` and `confidentiality` are seals under one send key,
+/// across every path; `integrity` is failed opens over the connection, across every key.
+pub type Limits: key {
+    update_at: u64,
+    confidentiality: u64,
+    integrity: u64
+}
+
+pub type Counts: key {
+    sealed: u64,
+    failed: u64,
+    initiated: u64,
+    answered: u64
+}
+
+/// An authenticated packet: the key that opened it, the plaintext length, and whether it
+/// committed a receive update and whether that update also moved the send key.
+pub type Opened: key {
+    phase: KeyPhase,
+    length: u64,
+    committed: bool,
+    answered: bool
+}
+
+const NO_LIMIT: u64 = 0xffffffffffffffff
+
+const PATH_ID_LIMIT: u64 = 1u64 << 32
+
+const NUMBER_LIMIT: u64 = 1u64 << 62
+
+const KEY_UPDATE_ERROR: u64 = 0x0e
+
+const AEAD_LIMIT_REACHED: u64 = 0x0f
+
+/// `next` is the lowest number the path may still seal and `phase_start` the first one
+/// under the current send key. `end` is the first number received under the current
+/// receive key while the previous one is kept: an older number with the old phase bit was
+/// sent before the update reached this path.
+type PathState {
+    id: u64,
+    sealer: Option[packet.Sealer],
+    next: u64,
+    phase_start: u64,
+    largest: Option[u64],
+    end: Option[u64]
+}
+
+pub opaque type PathKeys {
+    schedule: schedule.Schedule,
+    opener: packet.Opener,
+    next: Option[packet.Opener],
+    previous: Option[packet.Opener],
+    previous_until: u64,
+    send_mask: packet.HeaderMask,
+    receive_mask: packet.HeaderMask,
+    paths: List[PathState],
+    max_paths: u64,
+    tx_phase: bool,
+    rx_phase: bool,
+    tx_acked: bool,
+    answer_unsent: bool,
+    confirmed: bool,
+    limits: Limits,
+    ceiling: Limits,
+    sealed: u64,
+    failed: u64,
+    initiated: u64,
+    answered: u64
+}
+
+/// RFC 9001 §6.6: AES-GCM keys seal at most 2^23 packets and are updated at 2^22, and fail
+/// at most 2^52 opens; ChaCha20-Poly1305 has no practical seal limit and fails 2^36.
+pub fn cipher_limits(cipher: schedule.PacketCipher) -> Limits noalloc {
+    match cipher {
+        ChaCha20Poly1305 => Limits(
+            update_at: NO_LIMIT,
+            confidentiality: NO_LIMIT,
+            integrity: 1u64 << 36,
+        ),
+        _ => Limits(update_at: 1u64 << 22, confidentiality: 1u64 << 23, integrity: 1u64 << 52),
+    }
+}
+
+/// Take the application keys of a `QuicMultipath` schedule after `schedule.application`,
+/// with room for `max_paths` active paths. No path is open; open path 0 with the
+/// application space's next packet number.
+pub fn new(take s: schedule.Schedule, max_paths: u64) -> Result[PathKeys, PathKeysError] {
+    let mut keys = take s
+    if max_paths == 0 || max_paths > PATH_ID_LIMIT {
+        return Error(Range)
+    }
+    let info = match schedule.inspect(keys, Application) {
+        Ok(i) => i,
+        Error(e) => return Error(Schedule(e)),
+    }
+    if !info.send || !info.receive {
+        return Error(Schedule(Invalid))
+    }
+    let opener = match schedule.opener(keys, Application) {
+        Ok(take o) => take o,
+        Error(e) => return Error(Schedule(e)),
+    }
+    let next = match schedule.next_opener(keys) {
+        Ok(take o) => take o,
+        Error(e) => return Error(Schedule(e)),
+    }
+    let send_mask = match schedule.header_mask(keys, Application, true) {
+        Ok(take m) => take m,
+        Error(e) => return Error(Schedule(e)),
+    }
+    let receive_mask = match schedule.header_mask(keys, Application, false) {
+        Ok(take m) => take m,
+        Error(e) => return Error(Schedule(e)),
+    }
+    let mut paths: List[PathState] = list.new()
+    if let Error(c) = list.try_reserve(mut paths, max_paths) {
+        return Error(Capacity(c))
+    }
+    let limits = cipher_limits(info.cipher)
+    Ok(PathKeys(
+        schedule: take keys,
+        opener: take opener,
+        next: Some(take next),
+        previous: None,
+        previous_until: 0,
+        send_mask: take send_mask,
+        receive_mask: take receive_mask,
+        paths: take paths,
+        max_paths: max_paths,
+        tx_phase: false,
+        rx_phase: false,
+        tx_acked: false,
+        answer_unsent: false,
+        confirmed: false,
+        limits: limits,
+        ceiling: limits,
+        sealed: 0,
+        failed: 0,
+        initiated: 0,
+        answered: 0,
+    ))
+}
+
+fn find(k: PathKeys, path: u64) -> Option[u64] noalloc {
+    let n = list.len(k.paths)
+    for i in 0u64 .. n {
+        if k.paths[i].id == path {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn index(k: PathKeys, path: u64) -> Result[u64, PathKeysError] noalloc {
+    match find(k, path) {
+        Some(i) => Ok(i),
+        None => Error(Unknown),
+    }
+}
+
+/// Start keeping keys for `path`: it seals from `next_send` on, and `received` is the
+/// largest number already authenticated on it, if any.
+pub fn open_path(
+    mut k: PathKeys,
+    path: u64,
+    next_send: u64,
+    received: Option[u64],
+) -> Result[(), PathKeysError] {
+    if path >= PATH_ID_LIMIT || next_send >= NUMBER_LIMIT {
+        return Error(Range)
+    }
+    if let Some(n) = received {
+        if n >= NUMBER_LIMIT {
+            return Error(Range)
+        }
+    }
+    if let Some(_) = find(k, path) {
+        return Error(Present)
+    }
+    if list.len(k.paths) >= k.max_paths {
+        return Error(Paths)
+    }
+    list.push(
+        mut k.paths,
+        PathState(
+            id: path,
+            sealer: None,
+            next: next_send,
+            phase_start: next_send,
+            largest: received,
+            end: None,
+        ),
+    )
+    Ok(())
+}
+
+/// Stop keeping keys for an abandoned path. Its ID is never reused for this connection.
+pub fn close_path(mut k: PathKeys, path: u64) -> Result[(), PathKeysError] {
+    let i = index(k, path)?
+    let last = list.len(k.paths) - 1
+    list.swap(mut k.paths, i, last)
+    let _ = list.pop(mut k.paths)
+    Ok(())
+}
+
+pub fn active_paths(k: PathKeys) -> u64 noalloc {
+    list.len(k.paths)
+}
+
+/// RFC 9001 §4.1.2: the handshake is confirmed, so the endpoint may initiate updates.
+pub fn confirm(mut k: PathKeys) noalloc {
+    k.confirmed = true
+}
+
+/// Lower the limits. A limit above the cipher's is `Range`.
+pub fn narrow_limits(mut k: PathKeys, l: Limits) -> Result[(), PathKeysError] noalloc {
+    if l.update_at > k.ceiling.update_at
+        || l.confidentiality > k.ceiling.confidentiality
+        || l.integrity > k.ceiling.integrity {
+        return Error(Range)
+    }
+    k.limits = l
+    Ok(())
+}
+
+pub fn limits(k: PathKeys) -> Limits noalloc {
+    k.limits
+}
+
+/// The key phase bit for a 1-RTT packet sealed now, on every path.
+pub fn send_phase(k: PathKeys) -> bool noalloc {
+    k.tx_phase
+}
+
+pub fn counts(k: PathKeys) -> Counts noalloc {
+    Counts(sealed: k.sealed, failed: k.failed, initiated: k.initiated, answered: k.answered)
+}
+
+/// The header protection mask for a packet this endpoint sends, from `sample[at..at + 16]`.
+pub fn send_mask(k: PathKeys, sample: Bytes, at: u64) -> Inline[u8, 5] noalloc {
+    packet.mask(k.send_mask, sample, at)
+}
+
+/// The header protection mask for a received packet, from `sample[at..at + 16]`.
+pub fn receive_mask(k: PathKeys, sample: Bytes, at: u64) -> Inline[u8, 5] noalloc {
+    packet.mask(k.receive_mask, sample, at)
+}
+
+/// Seal `buf[at..]` under the current send key for `path` and packet `number`, with
+/// `buf[aad_at..at]` as the header, and answer the tag length. Each path numbers its
+/// packets apart; a number not above the path's last is `Packet(Reused)`. At the
+/// confidentiality limit nothing is sealed.
+pub fn seal(
+    mut k: PathKeys,
+    path: u64,
+    number: u64,
+    mut buf: Bytes,
+    aad_at: u64,
+    at: u64,
+) -> Result[u64, PathKeysError] {
+    let i = index(k, path)?
+    if k.sealed >= k.limits.confidentiality {
+        return Error(Exhausted)
+    }
+    if let None = k.paths[i].sealer {
+        let floor = k.paths[i].next
+        match schedule.sealer(mut k.schedule, Application, path, floor) {
+            Ok(take s) => {
+                k.paths[i].sealer = Some(take s)
+            },
+            Error(e) => return Error(Schedule(e)),
+        }
+    }
+    let sealed = if let Some(mut s) = k.paths[i].sealer {
+        packet.seal(mut s, number, mut buf, aad_at, at, b"")
+    } else {
+        return Error(Unknown)
+    }
+    match sealed {
+        Ok(tag) => {
+            k.paths[i].next = number + 1
+            k.sealed = int.saturating_add(k.sealed, 1)
+            k.answer_unsent = false
+            Ok(tag)
+        },
+        Error(e) => Error(Packet(e)),
+    }
+}
+
+/// An ACK on `path` with `largest` as its largest acknowledged number. One that covers a
+/// packet sealed under the current send key allows the next update (§6.1).
+pub fn acknowledged(mut k: PathKeys, path: u64, largest: u64) -> Result[(), PathKeysError] noalloc {
+    let i = index(k, path)?
+    if largest >= k.paths[i].phase_start && largest < k.paths[i].next {
+        k.tx_acked = true
+    }
+    Ok(())
+}
+
+fn may_initiate(k: PathKeys) -> bool noalloc {
+    k.confirmed && k.tx_acked && k.tx_phase == k.rx_phase
+}
+
+/// Move the send key of every path to the next phase (§6.1). `Blocked` before the
+/// handshake is confirmed, before a packet of the current phase is acknowledged, and while
+/// the peer has not yet answered the last update.
+pub fn initiate(mut k: PathKeys) -> Result[(), PathKeysError] {
+    if !may_initiate(k) {
+        return Error(Blocked)
+    }
+    update_send(mut k)?
+    k.initiated += 1
+    Ok(())
+}
+
+/// Before staging 1-RTT packets: update at `update_at` when allowed, and `Exhausted` at the
+/// confidentiality limit if no update was made (§6.6). Answers whether it updated.
+pub fn maintain(mut k: PathKeys) -> Result[bool, PathKeysError] {
+    let mut updated = false
+    if k.sealed >= k.limits.update_at && may_initiate(k) {
+        update_send(mut k)?
+        k.initiated += 1
+        updated = true
+    }
+    if k.sealed >= k.limits.confidentiality {
+        return Error(Exhausted)
+    }
+    Ok(updated)
+}
+
+/// Each path issues its sealer for the new key at its next seal, from its next number.
+fn update_send(mut k: PathKeys) -> Result[(), PathKeysError] {
+    if let Error(e) = schedule.key_update(mut k.schedule, true) {
+        return Error(Schedule(e))
+    }
+    let n = list.len(k.paths)
+    for i in 0u64 .. n {
+        k.paths[i].sealer = None
+        k.paths[i].phase_start = k.paths[i].next
+    }
+    k.tx_phase = !k.tx_phase
+    k.tx_acked = false
+    k.sealed = 0
+    Ok(())
+}
+
+/// When the kept previous receive key is dropped, if one is kept.
+pub fn discard_at(k: PathKeys) -> Option[u64] noalloc {
+    match k.previous {
+        Some(_) => Some(k.previous_until),
+        None => None,
+    }
+}
+
+/// Drop the previous receive key once `now` reaches its deadline. Answers whether it did.
+pub fn expire(mut k: PathKeys, now: u64) -> bool {
+    let due = match k.previous {
+        Some(_) => now >= k.previous_until,
+        None => false,
+    }
+    if due {
+        k.previous = None
+        let n = list.len(k.paths)
+        for i in 0u64 .. n {
+            k.paths[i].end = None
+        }
+    }
+    due
+}
+
+fn select(k: PathKeys, i: u64, number: u64, phase: bool) -> KeyPhase noalloc {
+    if phase == k.rx_phase {
+        return Current
+    }
+    if let Some(_) = k.previous {
+        let before = match k.paths[i].end {
+            Some(end) => number < end,
+            None => true,
+        }
+        if before {
+            return Previous
+        }
+    }
+    Next
+}
+
+fn checked(k: PathKeys, path: u64, number: u64) -> Result[u64, PathKeysError] noalloc {
+    if number >= NUMBER_LIMIT {
+        return Error(Range)
+    }
+    index(k, path)
+}
+
+/// Open the 1-RTT packet `number` received on `path` in place: `buf[aad_at..at]` is its
+/// unprotected header, `phase` its key phase bit. The previous key is dropped first once
+/// `now` reaches its deadline. A packet under the next key commits the receive update
+/// only after it authenticates, keeps the old key until `now + retain` (three times the
+/// largest PTO across paths), and answers a peer's update with our own. A refusal of an
+/// authenticated packet zeroes its plaintext, so no refused packet is delivered.
+pub fn open(
+    mut k: PathKeys,
+    now: u64,
+    retain: u64,
+    path: u64,
+    number: u64,
+    phase: bool,
+    mut buf: Bytes,
+    aad_at: u64,
+    at: u64,
+) -> Result[Opened, PathKeysError] {
+    let i = checked(k, path, number)?
+    let _ = expire(mut k, now)
+    let which = select(k, i, number, phase)
+    let opened = match which {
+        Current => packet.open(k.opener, path, number, mut buf, aad_at, at, b""),
+        Previous => match k.previous {
+            Some(o) => packet.open(o, path, number, mut buf, aad_at, at, b""),
+            None => Error(Tampered),
+        },
+        Next => match k.next {
+            Some(o) => packet.open(o, path, number, mut buf, aad_at, at, b""),
+            None => Error(Tampered),
+        },
+    }
+    let delivered = match opened {
+        Ok(n) => n,
+        Error(_) => 0,
+    }
+    let settled = settle(mut k, now, retain, i, number, which, opened)
+    if let Error(_) = settled {
+        list.fill_slice(mut buf, at, delivered, 0u8)
+    }
+    settled
+}
+
+/// As `open`, appending the plaintext of `src` to `dst`. A refusal leaves `dst` unchanged.
+pub fn open_into(
+    mut k: PathKeys,
+    now: u64,
+    retain: u64,
+    path: u64,
+    number: u64,
+    phase: bool,
+    src: Bytes,
+    aad_at: u64,
+    at: u64,
+    mut dst: Bytes,
+) -> Result[Opened, PathKeysError] {
+    let i = checked(k, path, number)?
+    let _ = expire(mut k, now)
+    let mark = list.len(dst)
+    let which = select(k, i, number, phase)
+    let opened = match which {
+        Current => packet.open_into(k.opener, path, number, src, aad_at, at, b"", mut dst),
+        Previous => match k.previous {
+            Some(o) => packet.open_into(o, path, number, src, aad_at, at, b"", mut dst),
+            None => Error(Tampered),
+        },
+        Next => match k.next {
+            Some(o) => packet.open_into(o, path, number, src, aad_at, at, b"", mut dst),
+            None => Error(Tampered),
+        },
+    }
+    let settled = settle(mut k, now, retain, i, number, which, opened)
+    if let Error(_) = settled {
+        list.truncate(mut dst, mark)
+    }
+    settled
+}
+
+fn settle(
+    mut k: PathKeys,
+    now: u64,
+    retain: u64,
+    i: u64,
+    number: u64,
+    which: KeyPhase,
+    opened: Result[u64, packet.PacketError],
+) -> Result[Opened, PathKeysError] {
+    let length = match opened {
+        Ok(n) => n,
+        Error(Tampered) => {
+            k.failed = int.saturating_add(k.failed, 1)
+            if k.failed > k.limits.integrity {
+                return Error(Integrity)
+            }
+            return Error(Protection)
+        },
+        Error(e) => return Error(Packet(e)),
+    }
+    let mut committed = false
+    let mut answered = false
+    match which {
+        Current => {
+            if let Some(_) = k.previous {
+                if let None = k.paths[i].end {
+                    k.paths[i].end = Some(number)
+                }
+            }
+        },
+        Previous => (),
+        Next => {
+            // §6.5 and multipath §2.5: an update numbered at or below a packet already
+            // received on its path, or a second one before we sent under our answer.
+            let stale = match k.paths[i].largest {
+                Some(l) => number <= l,
+                None => false,
+            }
+            if stale || k.answer_unsent {
+                return Error(KeyUpdate)
+            }
+            answered = commit_receive(mut k, now, retain, i, number)?
+            committed = true
+        },
+    }
+    let raise = match k.paths[i].largest {
+        Some(l) => number > l,
+        None => true,
+    }
+    if raise {
+        k.paths[i].largest = Some(number)
+    }
+    Ok(Opened(phase: which, length: length, committed: committed, answered: answered))
+}
+
+fn commit_receive(
+    mut k: PathKeys,
+    now: u64,
+    retain: u64,
+    i: u64,
+    number: u64,
+) -> Result[bool, PathKeysError] {
+    if let Error(e) = schedule.key_update(mut k.schedule, false) {
+        return Error(Schedule(e))
+    }
+    let Some(take next) = replace(mut k.next, None) else {
+        return Error(Protection)
+    }
+    let old = replace(mut k.opener, take next)
+    k.previous = Some(take old)
+    k.previous_until = int.saturating_add(now, retain)
+    let n = list.len(k.paths)
+    for p in 0u64 .. n {
+        k.paths[p].end = None
+    }
+    k.paths[i].end = Some(number)
+    k.rx_phase = !k.rx_phase
+    match schedule.next_opener(k.schedule) {
+        Ok(take o) => {
+            k.next = Some(take o)
+        },
+        Error(e) => return Error(Schedule(e)),
+    }
+    if k.tx_phase == k.rx_phase {
+        return Ok(false)
+    }
+    update_send(mut k)?
+    k.answered += 1
+    k.answer_unsent = true
+    Ok(true)
+}
+
+/// The QUIC transport error code that closes the connection for `e`, if any.
+pub fn transport_code(e: PathKeysError) -> Option[u64] noalloc {
+    match e {
+        KeyUpdate => Some(KEY_UPDATE_ERROR),
+        Exhausted => Some(AEAD_LIMIT_REACHED),
+        Integrity => Some(AEAD_LIMIT_REACHED),
+        _ => None,
+    }
+}

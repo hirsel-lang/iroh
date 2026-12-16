@@ -1,0 +1,609 @@
+// Both ends run real QuicMultipath schedules made from the RFC 8448 §3 X25519 scalars and
+// transcript hashes, so their application secrets are the RFC's. Expected ciphertexts
+// were computed with Python HMAC-SHA256 HKDF-Expand-Label and pyca AES-128-GCM using the
+// path nonce IV ^ (path_id_be32 || pn_be64); that oracle reproduces the picoquic
+// multipath_aead_test vector (path 2, pn 12345) before it was used here.
+
+fn hex(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    if !std.hex.decode(mut out, string.as_bytes(s)) {
+        fail("bad hex literal")
+    }
+    take out
+}
+
+fn client_scalar() -> Bytes {
+    hex("49af42ba7f7994852d713ef2784bcbcaa7911de26adc5642cb634540e7ea5005")
+}
+
+fn server_scalar() -> Bytes {
+    hex("b1580eeadf6dd589b8ef4f2d5652578cc810e9980191ec8d058308cea216a21e")
+}
+
+fn hello_hash() -> Bytes {
+    hex("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+}
+
+fn finished_hash() -> Bytes {
+    hex("9608102a0f1ccc6db6250b7b7e417b1a000eaada3daae4777a7686c9ff83df13")
+}
+
+fn server_secret() -> Bytes {
+    hex("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+}
+
+const HEADER_LEN: u64 = 14
+
+const RETAIN: u64 = 300
+
+const SUITE: schedule.Profile13 = QuicMultipath(Aes128GcmSha256)
+
+fn header() -> Bytes {
+    clone(b"This is a test")
+}
+
+fn payload() -> Bytes {
+    clone(b"The quick brown fox jumps over the lazy dog")
+}
+
+/// The client and server application schedules of one RFC 8448 handshake.
+fn schedules() -> (schedule.Schedule, schedule.Schedule) {
+    let mut cp: Bytes = list.with_capacity(32)
+    let mut sp: Bytes = list.with_capacity(32)
+    let client_share = result
+        .unwrap(secret.key_share(provide.random_tape(client_scalar()), X25519, mut cp))
+    let server_share = result
+        .unwrap(secret.key_share(provide.random_tape(server_scalar()), X25519, mut sp))
+    let mut client = result
+        .unwrap(schedule.tls13(SUITE, Client, take client_share, sp, hello_hash()))
+    let mut server = result
+        .unwrap(schedule.tls13(SUITE, Server, take server_share, cp, hello_hash()))
+    result.unwrap(schedule.application(mut client, finished_hash()))
+    result.unwrap(schedule.application(mut server, finished_hash()))
+    (take client, take server)
+}
+
+fn pair(max_paths: u64) -> (path_keys.PathKeys, path_keys.PathKeys) {
+    let (c, s) = schedules()
+    let client = result.unwrap(path_keys.new(take c, max_paths))
+    let server = result.unwrap(path_keys.new(take s, max_paths))
+    (take client, take server)
+}
+
+fn name(e: path_keys.PathKeysError) -> String {
+    match e {
+        Paths => "Paths",
+        Unknown => "Unknown",
+        Present => "Present",
+        Range => "Range",
+        Blocked => "Blocked",
+        Exhausted => "Exhausted",
+        KeyUpdate => "KeyUpdate",
+        Integrity => "Integrity",
+        Protection => "Protection",
+        Schedule(Issued) => "Schedule(Issued)",
+        Schedule(_) => "Schedule",
+        Packet(Reused) => "Packet(Reused)",
+        Packet(_) => "Packet",
+        Capacity(_) => "Capacity",
+    }
+}
+
+fn refuses(r: Result[(), path_keys.PathKeysError], want: String, what: String) {
+    match r {
+        Ok(()) => fail(clone(what)),
+        Error(e) => {
+            if name(e) != want {
+                fail(clone(what))
+            }
+        },
+    }
+}
+
+fn plain(body: Bytes) -> Bytes {
+    let h = header()
+    let mut buf: Bytes = list.with_capacity(list.len(h) + list.len(body) + 16)
+    list.append(mut buf, h)
+    list.append(mut buf, body)
+    take buf
+}
+
+fn sealed(mut k: path_keys.PathKeys, path: u64, number: u64, body: Bytes) -> Bytes {
+    let mut buf = plain(body)
+    let tag = result.unwrap(path_keys.seal(mut k, path, number, mut buf, 0, HEADER_LEN))
+    if tag != 16 || list.slice(buf, 0, HEADER_LEN) != header() {
+        fail("a seal did not append one tag behind an unchanged header")
+    }
+    take buf
+}
+
+fn body_of(wire: Bytes) -> Bytes {
+    clone(list.slice(wire, HEADER_LEN, list.len(wire)))
+}
+
+fn opens(
+    mut k: path_keys.PathKeys,
+    now: u64,
+    path: u64,
+    number: u64,
+    phase: bool,
+    wire: Bytes,
+    expected: Bytes,
+) -> path_keys.Opened {
+    let mut dst: Bytes = list.with_capacity(list.len(wire))
+    let o = match path_keys.open_into(
+        mut k,
+        now,
+        RETAIN,
+        path,
+        number,
+        phase,
+        wire,
+        0,
+        HEADER_LEN,
+        mut dst,
+    ) {
+        Ok(o) => o,
+        Error(_) => fail("a packet sealed for this path and phase did not open"),
+    }
+    if dst != expected || o.length != list.len(expected) {
+        fail("an opened packet did not deliver exactly its plaintext")
+    }
+    o
+}
+
+fn refused_open(
+    mut k: path_keys.PathKeys,
+    now: u64,
+    path: u64,
+    number: u64,
+    phase: bool,
+    wire: Bytes,
+) -> String {
+    let mut dst: Bytes = list.with_capacity(list.len(wire))
+    match path_keys.open_into(
+        mut k,
+        now,
+        RETAIN,
+        path,
+        number,
+        phase,
+        wire,
+        0,
+        HEADER_LEN,
+        mut dst,
+    ) {
+        Ok(_) => fail("a packet opened that must not"),
+        Error(e) => {
+            if list.len(dst) != 0 {
+                fail("a refused open delivered bytes")
+            }
+            name(e)
+        },
+    }
+}
+
+/// Server and client ciphertexts on paths 0, 2 and 0xaead match the oracle before and
+/// after one update; path 0 is byte-identical to a single-path `Quic` sealer of the same
+/// secret; a peer update answered by the client moves its send key to the next generation.
+@test
+fn vectors_and_path_zero_parity() {
+    let (c0, s0) = pair(4)
+    let mut client = c0
+    let mut server = s0
+    for p in [0u64, 2u64] {
+        result.unwrap(path_keys.open_path(mut server, p, 12345, None))
+    }
+    for p in [0u64, 2u64, 0xaeadu64] {
+        result.unwrap(path_keys.open_path(mut client, p, 12345, None))
+    }
+    let s_path0 = sealed(mut server, 0, 12345, payload())
+    let s_path2 = sealed(mut server, 2, 12345, payload())
+    if body_of(s_path0)
+        != hex(
+            "e7da7be202a106b097842f9ec107532061f2799e42e2dd5ae5d07bfddf4770ad979c63d4109e815026556a67e9393127cc77df98709c3d62347f67",
+        ) {
+        fail("server path 0 ciphertext differs from the oracle")
+    }
+    if body_of(s_path2)
+        != hex(
+            "f453edf735fcd562542a9ce1a38ea6b2de91496a8761f0247c71a58ec28898a15fbd7205c4ff49dfcfcead5d83b902e6f34d68833d26dc10d1f933",
+        ) {
+        fail("server path 2 ciphertext differs from the oracle")
+    }
+    let single = result.unwrap(secret.seal(server_secret(), "traffic_import(send)"))
+    let mut quic = result.unwrap(schedule.import_traffic(Quic(Aes128GcmSha256), take single))
+    let mut one = result.unwrap(schedule.sealer(mut quic, Application, 0, 12345))
+    let mut parity = plain(payload())
+    let _ = result.unwrap(packet.seal(mut one, 12345, mut parity, 0, HEADER_LEN, b""))
+    if parity != s_path0 {
+        fail("path 0 differs from single-path QUIC protection")
+    }
+    let a = opens(mut client, 1, 0, 12345, false, s_path0, payload())
+    let b = opens(mut client, 1, 2, 12345, false, s_path2, payload())
+    if a.phase != Current || b.phase != Current || a.committed || b.committed {
+        fail("current-phase packets did not open under the current key")
+    }
+    let c_path2 = sealed(mut client, 2, 12345, payload())
+    if body_of(c_path2)
+        != hex(
+            "928c2899b38e3f2fd1f00464bcb9c5bf295ffb0794254152fd82cca224f36705844a87ae9f415754324468e4a190196e7eb05785b7bf2cb2d30a0a",
+        ) {
+        fail("client path 2 ciphertext differs from the oracle")
+    }
+    let _ = opens(mut server, 1, 2, 12345, false, c_path2, payload())
+
+    path_keys.confirm(mut server)
+    result.unwrap(path_keys.acknowledged(mut server, 2, 12345))
+    result.unwrap(path_keys.initiate(mut server))
+    result.unwrap(path_keys.open_path(mut server, 0xaead, 12345, None))
+    if !path_keys.send_phase(server) {
+        fail("an update did not flip the send phase")
+    }
+    let s_next = sealed(mut server, 0xaead, 12345, payload())
+    if body_of(s_next)
+        != hex(
+            "9ce0a30dec105bbe9b7d9fe535254b0b631992ee9fa2214772517ebe49fb1c9642889bf4e1c5bac37fd89a963395edc573002e573db7312fa8b3b6",
+        ) {
+        fail("server next-generation ciphertext differs from the oracle")
+    }
+    let n = opens(mut client, 2, 0xaead, 12345, true, s_next, payload())
+    if n.phase != Next || !n.committed || !n.answered || !path_keys.send_phase(client) {
+        fail("the client did not commit and answer the server's update")
+    }
+    let c_next = sealed(mut client, 0xaead, 12345, payload())
+    if body_of(c_next)
+        != hex(
+            "1e00cdf0fcf3bda2a5b2420410445db1147c07914f41c5074dccdb2df3dfeda4d268d21576ada165fc7cb8fe4e18ff73620d65f670fdea643eaa64",
+        ) {
+        fail("client answer ciphertext differs from the oracle")
+    }
+    let back = opens(mut server, 3, 0xaead, 12345, true, c_next, payload())
+    if back.phase != Next || !back.committed || back.answered {
+        fail("the server did not take the answer as the end of its own update")
+    }
+    let sc = path_keys.counts(server)
+    let cc = path_keys.counts(client)
+    if sc.initiated != 1 || sc.answered != 0 || cc.initiated != 0 || cc.answered != 1 {
+        fail("update counts differ")
+    }
+}
+
+/// Three paths seal the same numbers with one key: each packet opens only on its own path,
+/// every cross-path open is Protection with nothing delivered, and each counts as a
+/// failed open.
+@test
+fn same_numbers_on_simultaneous_paths() {
+    let (c0, s0) = pair(3)
+    let mut client = c0
+    let mut server = s0
+    let ids = [0u64, 1u64, 3u64]
+    for p in ids {
+        result.unwrap(path_keys.open_path(mut client, p, 0, None))
+        result.unwrap(path_keys.open_path(mut server, p, 0, None))
+    }
+    let mut wires: List[Bytes] = list.new()
+    for n in 0u64 .. 3 {
+        for p in ids {
+            list.push(mut wires, sealed(mut client, p, n, payload()))
+        }
+    }
+    for n in 0u64 .. 3 {
+        for a in 0u64 .. 3 {
+            for b in (a + 1) .. 3 {
+                if wires[n * 3 + a] == wires[n * 3 + b] {
+                    fail("two paths produced one ciphertext for one packet number")
+                }
+            }
+        }
+    }
+    let mut failed = 0u64
+    for n in 0u64 .. 3 {
+        for a in 0u64 .. 3 {
+            for b in 0u64 .. 3 {
+                if a != b {
+                    if refused_open(mut server, 1, ids[b], n, false, wires[n * 3 + a])
+                        != "Protection" {
+                        fail("a packet opened as another path's")
+                    }
+                    failed += 1
+                }
+            }
+        }
+    }
+    for n in 0u64 .. 3 {
+        for a in 0u64 .. 3 {
+            let o = opens(mut server, 1, ids[a], n, false, wires[n * 3 + a], payload())
+            if o.phase != Current {
+                fail("a path packet did not open under the current key")
+            }
+        }
+    }
+    if path_keys.counts(server).failed != failed || failed != 18 {
+        fail("failed opens were not counted exactly")
+    }
+}
+
+/// Packets sealed before and after a client update arrive out of order across two paths:
+/// old-phase packets below each path's first new-phase number open with the kept key, a
+/// higher old-phase number is tried as a further update and refused without a commit, and
+/// the kept key ends exactly at its deadline.
+@test
+fn reordered_packets_across_update() {
+    let (c0, s0) = pair(2)
+    let mut client = c0
+    let mut server = s0
+    for p in [1u64, 2u64] {
+        result.unwrap(path_keys.open_path(mut client, p, 0, None))
+        result.unwrap(path_keys.open_path(mut server, p, 0, None))
+    }
+    let old_1_0 = sealed(mut client, 1, 0, clone(b"a"))
+    let old_1_1 = sealed(mut client, 1, 1, clone(b"b"))
+    let old_1_2 = sealed(mut client, 1, 2, clone(b"c"))
+    let old_2_0 = sealed(mut client, 2, 0, clone(b"d"))
+    let old_2_1 = sealed(mut client, 2, 1, clone(b"e"))
+    let _ = opens(mut server, 10, 1, 0, false, old_1_0, clone(b"a"))
+
+    refuses(path_keys.initiate(mut client), "Blocked", "an update began before confirmation")
+    path_keys.confirm(mut client)
+    refuses(path_keys.initiate(mut client), "Blocked", "an update began before any ACK")
+    result.unwrap(path_keys.acknowledged(mut client, 2, 7))
+    refuses(
+        path_keys.initiate(mut client),
+        "Blocked",
+        "an ACK of an unsent number allowed an update",
+    )
+    result.unwrap(path_keys.acknowledged(mut client, 1, 0))
+    result.unwrap(path_keys.initiate(mut client))
+    refuses(
+        path_keys.initiate(mut client),
+        "Blocked",
+        "a second update began before the first was answered",
+    )
+    let new_2_2 = sealed(mut client, 2, 2, clone(b"f"))
+    let new_1_3 = sealed(mut client, 1, 3, clone(b"g"))
+    let new_1_4 = sealed(mut client, 1, 4, clone(b"h"))
+
+    let commit = opens(mut server, 20, 2, 2, true, new_2_2, clone(b"f"))
+    if commit.phase != Next || !commit.committed || !commit.answered {
+        fail("the first new-phase packet did not commit and answer")
+    }
+    if path_keys.discard_at(server) != Some(20 + RETAIN) {
+        fail("the previous key deadline is not three PTOs after the commit")
+    }
+    let p = opens(mut server, 21, 2, 1, false, old_2_1, clone(b"e"))
+    let q = opens(mut server, 21, 1, 2, false, old_1_2, clone(b"c"))
+    let r = opens(mut server, 22, 1, 3, true, new_1_3, clone(b"g"))
+    let s = opens(mut server, 23, 1, 1, false, old_1_1, clone(b"b"))
+    if p.phase != Previous || q.phase != Previous || r.phase != Current || s.phase != Previous {
+        fail("reordered packets did not open under their own key phase")
+    }
+    if refused_open(mut server, 24, 1, 4, false, new_1_4) != "Protection" {
+        fail("an old phase above the path's first new number was not tried as a new update")
+    }
+    let t = opens(mut server, 25, 1, 4, true, new_1_4, clone(b"h"))
+    if t.phase != Current || path_keys.counts(server).answered != 1 {
+        fail("a refused candidate update committed")
+    }
+
+    let answer = sealed(mut server, 1, 0, clone(b"i"))
+    let done = opens(mut client, 26, 1, 0, true, answer, clone(b"i"))
+    if done.phase != Next || !done.committed || done.answered {
+        fail("the client did not take the server's answer as the end of its update")
+    }
+
+    let _ = opens(mut server, 20 + RETAIN - 1, 2, 0, false, old_2_0, clone(b"d"))
+    if refused_open(mut server, 20 + RETAIN, 2, 0, false, old_2_0) != "Protection" {
+        fail("the previous key outlived its deadline")
+    }
+    if path_keys.discard_at(server) != None {
+        fail("an expired previous key is still reported")
+    }
+}
+
+fn raw_seal(mut s: schedule.Schedule, path: u64, number: u64, body: Bytes) -> Bytes {
+    let mut sealer = result.unwrap(schedule.sealer(mut s, Application, path, number))
+    let mut buf = plain(body)
+    let _ = result.unwrap(packet.seal(mut sealer, number, mut buf, 0, HEADER_LEN, b""))
+    take buf
+}
+
+/// A peer on a real schedule flips to a new key at a number already received on the
+/// path: the packet authenticates and is KEY_UPDATE_ERROR, not a commit.
+@test
+fn stale_update_number_is_key_update_error() {
+    let (c, s) = schedules()
+    let mut peer = take c
+    let mut server = result.unwrap(path_keys.new(take s, 2))
+    result.unwrap(path_keys.open_path(mut server, 0, 0, None))
+    let first = raw_seal(mut peer, 0, 20, clone(b"x"))
+    let _ = opens(mut server, 1, 0, 20, false, first, clone(b"x"))
+    result.unwrap(schedule.key_update(mut peer, true))
+    let stale = raw_seal(mut peer, 0, 15, clone(b"y"))
+    let e = refused_open(mut server, 2, 0, 15, true, stale)
+    if e != "KeyUpdate" || path_keys.transport_code(KeyUpdate) != Some(0x0e) {
+        fail("an update numbered below the path's largest was not KEY_UPDATE_ERROR")
+    }
+    let mut in_place = clone(stale)
+    match path_keys.open(mut server, 2, RETAIN, 0, 15, true, mut in_place, 0, HEADER_LEN) {
+        Error(KeyUpdate) => {
+            if list.slice(in_place, HEADER_LEN, list.len(in_place)) != clone(b"\x00") {
+                fail("a refused in-place open left plaintext")
+            }
+        },
+        _ => fail("an in-place stale update was not KEY_UPDATE_ERROR"),
+    }
+    if path_keys.counts(server).answered != 0 || path_keys.send_phase(server) {
+        fail("a refused update moved the send key")
+    }
+}
+
+fn second_update(answer_first: bool) -> String {
+    let (c, s) = schedules()
+    let mut peer = take c
+    let mut server = result.unwrap(path_keys.new(take s, 2))
+    result.unwrap(path_keys.open_path(mut server, 0, 0, None))
+    result.unwrap(schedule.key_update(mut peer, true))
+    let one = raw_seal(mut peer, 0, 10, clone(b"x"))
+    let o = opens(mut server, 1, 0, 10, true, one, clone(b"x"))
+    if !o.committed || !o.answered {
+        fail("the first peer update was not committed and answered")
+    }
+    if answer_first {
+        let _ = sealed(mut server, 0, 0, clone(b"ack"))
+    }
+    result.unwrap(schedule.key_update(mut peer, true))
+    let two = raw_seal(mut peer, 0, 11, clone(b"z"))
+    let mut dst: Bytes = list.with_capacity(64)
+    match path_keys.open_into(mut server, 2, RETAIN, 0, 11, false, two, 0, HEADER_LEN, mut dst) {
+        Ok(o2) => {
+            if !o2.committed || o2.phase != Next || dst != clone(b"z") {
+                fail("a valid second update did not commit")
+            }
+            "Ok"
+        },
+        Error(e) => {
+            if list.len(dst) != 0 {
+                fail("a refused update delivered bytes")
+            }
+            name(e)
+        },
+    }
+}
+
+/// A peer's second update before we sent anything under our answer is KEY_UPDATE_ERROR;
+/// the same update after one packet under the answer commits.
+@test
+fn second_update_before_answer_is_key_update_error() {
+    if second_update(false) != "KeyUpdate" {
+        fail("a second update before our answer was sent was accepted")
+    }
+    if second_update(true) != "Ok" {
+        fail("a second update after our answer was refused")
+    }
+}
+
+/// The active path bound, path and number ranges, limits that may only be lowered,
+/// reuse of a number or of a path ID within one key, the confidentiality limit with no
+/// sealing past it, and the integrity limit.
+@test
+fn bounds_limits_and_refusals() {
+    let (c0, s0) = pair(2)
+    let mut client = c0
+    let mut server = s0
+    refuses(
+        path_keys.open_path(mut client, 1u64 << 32, 0, None),
+        "Range",
+        "a 33-bit path ID was taken",
+    )
+    refuses(
+        path_keys.open_path(mut client, 0, 1u64 << 62, None),
+        "Range",
+        "a 63-bit packet number was taken",
+    )
+    result.unwrap(path_keys.open_path(mut client, 0, 0, None))
+    result.unwrap(path_keys.open_path(mut client, 1, 0, None))
+    refuses(path_keys.open_path(mut client, 1, 0, None), "Present", "a path was opened twice")
+    refuses(path_keys.open_path(mut client, 2, 0, None), "Paths", "the path bound was exceeded")
+    let mut probe = plain(b"p")
+    match path_keys.seal(mut client, 7, 0, mut probe, 0, HEADER_LEN) {
+        Error(Unknown) => (),
+        _ => fail("an unknown path sealed"),
+    }
+    let zero = result.unwrap(secret.seal(server_secret(), "traffic_import(send)"))
+    let zero_schedule = result.unwrap(schedule.import_traffic(SUITE, take zero))
+    match path_keys.new(take zero_schedule, 0) {
+        Error(Range) => (),
+        _ => fail("a zero path bound was taken"),
+    }
+    let one_way = result.unwrap(secret.seal(server_secret(), "traffic_import(send)"))
+    let one_way_schedule = result.unwrap(schedule.import_traffic(SUITE, take one_way))
+    match path_keys.new(take one_way_schedule, 2) {
+        Error(Schedule(Invalid)) => (),
+        _ => fail("a send-only schedule was taken for both directions"),
+    }
+
+    let ceiling = path_keys.limits(client)
+    if ceiling.update_at != 1u64 << 22
+        || ceiling.confidentiality != 1u64 << 23
+        || ceiling.integrity != 1u64 << 52 {
+        fail("AES-GCM limits differ from RFC 9001 §6.6")
+    }
+    let raised = path_keys.Limits(
+        update_at: ceiling.update_at + 1,
+        confidentiality: 4,
+        integrity: 2,
+    )
+    refuses(
+        path_keys.narrow_limits(mut client, raised),
+        "Range",
+        "a limit was raised above the cipher's",
+    )
+    result
+        .unwrap(path_keys.narrow_limits(
+        mut client,
+        path_keys.Limits(update_at: 2, confidentiality: 4, integrity: 2),
+    ))
+
+    let _ = sealed(mut client, 1, 0, clone(b"q"))
+    result.unwrap(path_keys.close_path(mut client, 1))
+    result.unwrap(path_keys.open_path(mut client, 1, 5, None))
+    let mut again = plain(b"r")
+    match path_keys.seal(mut client, 1, 5, mut again, 0, HEADER_LEN) {
+        Error(Schedule(Issued)) => (),
+        _ => fail("a path ID was issued twice under one key"),
+    }
+    result.unwrap(path_keys.close_path(mut client, 1))
+
+    path_keys.confirm(mut client)
+    let _ = sealed(mut client, 0, 0, clone(b"s"))
+    if result.unwrap(path_keys.maintain(mut client)) {
+        fail("an update ran without an ACK of the current phase")
+    }
+    result.unwrap(path_keys.acknowledged(mut client, 0, 0))
+    if !result.unwrap(path_keys.maintain(mut client)) || path_keys.counts(client).sealed != 0 {
+        fail("an update did not run at update_at")
+    }
+    let mut reused = plain(b"t")
+    match path_keys.seal(mut client, 0, 0, mut reused, 0, HEADER_LEN) {
+        Error(Packet(Reused)) => (),
+        _ => fail("a path number was sealed twice across an update"),
+    }
+    for n in 1u64 .. 5 {
+        let _ = sealed(mut client, 0, n, clone(b"u"))
+    }
+    match path_keys.maintain(mut client) {
+        Error(Exhausted) => (),
+        _ => fail("the confidentiality limit did not stop the connection"),
+    }
+    let mut over = plain(b"v")
+    let before = clone(over)
+    match path_keys.seal(mut client, 0, 5, mut over, 0, HEADER_LEN) {
+        Error(e) => {
+            if name(e) != "Exhausted" || over != before || path_keys.counts(client).sealed != 4 {
+                fail("a packet was sealed past the confidentiality limit")
+            }
+            if path_keys.transport_code(e) != Some(0x0f) {
+                fail("the confidentiality limit is not AEAD_LIMIT_REACHED")
+            }
+        },
+        Ok(_) => fail("a packet was sealed past the confidentiality limit"),
+    }
+
+    result.unwrap(path_keys.open_path(mut server, 0, 0, None))
+    result
+        .unwrap(path_keys.narrow_limits(
+        mut server,
+        path_keys.Limits(update_at: 2, confidentiality: 4, integrity: 2),
+    ))
+    let forged = clone(plain(b"0123456789abcdef0"))
+    let first = refused_open(mut server, 1, 0, 0, false, forged)
+    let second = refused_open(mut server, 1, 0, 1, false, forged)
+    let third = refused_open(mut server, 1, 0, 2, false, forged)
+    if first != "Protection" || second != "Protection" || third != "Integrity" {
+        fail("the integrity limit did not end the connection on the third failed open")
+    }
+    if refused_open(mut server, 1, 0, 1u64 << 62, false, forged) != "Range" {
+        fail("a 63-bit packet number was opened")
+    }
+}
