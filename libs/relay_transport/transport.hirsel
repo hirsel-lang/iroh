@@ -71,8 +71,9 @@ pub type Settings {
     max_mtu: u16,
     /// Relay messages one drive receives at most.
     receive: u64,
-    /// Deadline for writing one relay message. A drive can wait on several writes before
-    /// serving UDP again.
+    /// Cumulative budget for all relay writes in one drive (datagram batches, keepalive Ping
+    /// and Pong replies). Once spent, any further relay write in the same drive times out
+    /// immediately and faults the session.
     write_ms: u32,
     /// Silence after which the client pings the relay.
     ping_ms: u32,

@@ -159,3 +159,169 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
     }
     assert(committed == ledger.accepted + relayed + down)
 }
+
+type DelayedPing: send {
+    clock: Clock,
+    at: u64,
+    commands: Sender[Command],
+    data: u64
+}
+
+fn send_delayed_ping(take p: DelayedPing) -> Sender[Command] waits {
+    let DelayedPing(clock, at, commands: take commands, data) = take p
+    host.sleep_until(clock, at)
+    let mut body: Bytes = list.new()
+    result.unwrap(relay_wire.put_ping(mut body, data))
+    let _ = channel.send(commands, Inject(0, take body))
+    take commands
+}
+
+/// bug: Successive relay writes in one drive each get a fresh `write_ms` deadline, so partial
+/// stalls or a write that commits at its deadline let one drive wait out multiple `write_ms`;
+/// or non-write time between writes drains the budget and faults healthy writes.
+/// oracle: the drive write-budget contract: one drive starts with `write_ms` of write budget,
+/// each write gets `now + remaining` (saturating at `u64` max), only time elapsed inside the
+/// write reduces the remaining budget, equal or backward timestamps leave it intact, and once
+/// exhausted the deadline is `now` so the next write fails immediately without another wait.
+@test
+fn drive_write_budget_caps_successive_writes() -> Result[(), ()] {
+    let budget0 = WRITE_MS * MS
+    let t0 = 1000 * SECOND
+    assert(relay_transport.write_deadline(t0, budget0) == t0 + budget0)
+    let b1 = relay_transport.spend_write(budget0, t0, t0 + MS)
+    assert(b1 == budget0 - MS)
+    let t1 = t0 + 10 * SECOND
+    assert(relay_transport.write_deadline(t1, b1) == t1 + (budget0 - MS))
+    let b2 = relay_transport.spend_write(b1, t1, t1 + 120 * MS)
+    assert(b2 == budget0 - 121 * MS)
+    let t2 = t1 + 500 * MS
+    assert(relay_transport.write_deadline(t2, b2) == t2 + (budget0 - 121 * MS))
+    assert(relay_transport.spend_write(b2, t2, t2) == b2)
+    assert(relay_transport.spend_write(b2, t2, t2 - 1) == b2)
+    let b3 = relay_transport.spend_write(b2, t2, t2 + b2)
+    assert(b3 == 0)
+    assert(relay_transport.spend_write(b2, t2, t2 + b2 + 5 * MS) == 0)
+    let t3 = t2 + 200 * MS
+    assert(relay_transport.write_deadline(t3, b3) == t3)
+    let max_u64: u64 = 18446744073709551615
+    assert(relay_transport.write_deadline(max_u64 - 10, 100) == max_u64)
+    assert(relay_transport.write_deadline(max_u64, 0) == max_u64)
+    Ok(())
+}
+
+/// bug: A drive that blocks on one relay write gives the next write in the same drive a fresh
+/// `write_ms` deadline, so a single blocked drive waits at least `2 * write_ms` (and more if
+/// writes trickle); or a read wait longer than `write_ms` consumes the write budget and faults
+/// a healthy Pong reply.
+/// oracle: A Ping arriving after a read wait exceeding `write_ms` is answered cleanly on the
+/// same drive without faulting. Once the relay stops reading and floods Pings until the TCP
+/// path fills, the faulting drive waits out at least one `write_ms` and strictly less than
+/// two `write_ms`, faults with `Socket(Network(TimedOut))`, and stops answering Pings.
+@test
+fn blocked_relay_drive_faults_within_one_write_budget(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    let hub = start_relay(n, c, tasks, 1, 40000)
+    let mut s = relay_transport.defaults()
+    s.write_ms = int.truncate(WRITE_MS)
+    s.receive = 1024
+    let mut a = node(n, c, r, hub, take s)
+    let Fixture(
+        job: take relay_job,
+        url: take relay_url,
+        roots: take relay_roots,
+        commands: take relay_commands,
+    ) = take hub
+    let wait_start = host.mono_ns(c)
+    let ping_job = task.spawn(
+        tasks,
+        bytes 1048576,
+        DelayedPing(
+            clock: c,
+            at: wait_start + (WRITE_MS + 60) * MS,
+            commands: take relay_commands,
+            data: 42,
+        ),
+        send_delayed_ping,
+    )
+    let healthy = relay_transport.drive(
+        mut a.t,
+        mut a.e,
+        c,
+        mut a.events,
+        wait_start + (WRITE_MS + 1000) * MS,
+    )
+    let read_wait = host.mono_ns(c) - wait_start
+    let relay_commands = result.unwrap(task.join(take ping_job))
+    let hub = Fixture(
+        job: take relay_job,
+        url: take relay_url,
+        roots: take relay_roots,
+        commands: take relay_commands,
+    )
+    if let Error(_) = healthy {
+        fail("a healthy Pong faulted after a read wait longer than write_ms")
+    }
+    if read_wait < WRITE_MS * MS {
+        fail("the delayed Ping arrived before one write_ms had elapsed")
+    }
+    if relay_transport.pongs(a.t) != 1 || !relay_transport.is_up(a.t) {
+        fail("the drive did not answer the delayed Ping cleanly")
+    }
+    command(hub, Stall(0))
+    command(hub, Flood(0))
+    let mut faults = 0u64
+    let mut blocked = 0u64
+    let mut waited = 0u64
+    let mut answered = 0u64
+    let deadline = host.mono_ns(c) + 30 * SECOND
+    while host.mono_ns(c) < deadline {
+        let start = host.mono_ns(c)
+        let driven = relay_transport.drive(mut a.t, mut a.e, c, mut a.events, start + 5 * MS)
+        let took = host.mono_ns(c) - start
+        if took >= WRITE_MS * MS {
+            waited += took
+        }
+        match driven {
+            Ok(()) => {},
+            Error(Relay(Socket(Network(TimedOut)))) => {
+                faults += 1
+                blocked = took
+                answered = relay_transport.pongs(a.t)
+                break
+            },
+            Error(_) => fail("the relay-only drive failed other than by a relay write timeout"),
+        }
+    }
+    let seen = stop_relay(take hub)
+    assert(faults == 1)
+    if blocked < WRITE_MS * MS {
+        fail("the faulting drive did not wait out the relay write budget")
+    }
+    if blocked >= 2 * WRITE_MS * MS {
+        fail("a single faulting drive waited longer than one write budget")
+    }
+    if waited >= 3 * WRITE_MS * MS {
+        fail("drives waited on the blocked relay longer than two write deadlines")
+    }
+    match relay_transport.fault(a.t) {
+        Some(Socket(Network(TimedOut))) => {},
+        _ => fail("the transport recorded another fault than the write timeout"),
+    }
+    match relay_transport.drive(mut a.t, mut a.e, c, mut a.events, host.mono_ns(c) + MS) {
+        Error(Relay(Socket(Network(TimedOut)))) => {},
+        _ => fail("a follow-up relay-only drive did not report the recorded write timeout"),
+    }
+    assert(relay_transport.pongs(a.t) == answered)
+    if (answered - 1) * PONG_FRAME < 65536 {
+        fail("a relay write blocked before the unread Pongs could fill a TCP buffer")
+    }
+    assert(seen[0].trouble == None && answered <= seen[0].flooded + 1)
+    assert(list.len(seen[0].pongs) <= 1)
+    if list.len(seen[0].pongs) == 1 {
+        assert(seen[0].pongs[0] == 42)
+    }
+}

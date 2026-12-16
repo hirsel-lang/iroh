@@ -9,9 +9,9 @@ const ROUNDS: u64 = 8
 /// One round for an endpoint reachable only through the relay: due timers, sends, the
 /// keepalive, then relay messages until the endpoint's next deadline, the keepalive's or
 /// `until`, whichever comes first; no read waits past it. With work ready it polls the relay
-/// as the combined drive does. Appends admitted events only. Fails
-/// with `Relay(fault)` while no session is attached, after the drive has run the endpoint's
-/// timers and counted what it could not send.
+/// as the combined drive does. All relay writes in one drive share one `write_ms` budget.
+/// Appends admitted events only. Fails with `Relay(fault)` while no session is attached,
+/// after the drive has run the endpoint's timers and counted what it could not send.
 pub fn drive(
     mut t: Transport,
     mut e: iroh.Endpoint,
@@ -28,6 +28,7 @@ pub fn drive(
     let mut next: Option[u64] = None
     let mut busy = false
     let mut rounds = 0u64
+    let mut budget = write_budget(t)
     loop {
         rounds += 1
         let (deadline, staged) = stage(mut t, mut e, clock)
@@ -36,34 +37,33 @@ pub fn drive(
             break
         }
         let mut k = 0u64
-        let wire = send_deadline(t, clock)
         for i in 0 .. list.len(t.tx) {
             if let Transmit(to: to, at: at, len: len, ecn: ecn, ..) = t.tx[i] {
                 if in_prefix(t.routes, to) {
-                    match relayed_out(mut t, clock, to, at, len, ecn, wire) {
+                    match relayed_out(mut t, clock, to, at, len, ecn, mut budget) {
                         Ok(n) => {
                             k += n
                         },
                         Error(take err) => return abort(mut t, mut e, clock, k, take err),
                     }
                 } else {
-                    k += close_message(mut t, clock, wire)
+                    k += close_message(mut t, clock, mut budget)
                     t.counts.no_udp += 1
                     k += 1
                 }
             }
         }
-        k += close_message(mut t, clock, wire)
+        k += close_message(mut t, clock, mut budget)
         commit(mut t, mut e, clock, k)
         if rounds == ROUNDS {
             busy = true
             break
         }
     }
-    keepalive(mut t, clock)
+    keepalive(mut t, clock, mut budget)
     let ready = busy || list.len(events) > from
     let at = relay_read(mut t, ceiling(t, next, until), ready, host.mono_ns(clock))
-    receive_relay(mut t, mut e, clock, mut events, at)
+    receive_relay(mut t, mut e, clock, mut events, at, mut budget)
     hold(mut t, mut e, mut events, from)
     verdict(mut t, true)
 }
@@ -74,10 +74,10 @@ pub fn drive(
 /// past it. While a relay session is attached the wait to read from it lasts at most
 /// `slice_us` before the socket is read again; without one the drive waits on the socket
 /// alone. A drive with work ready still polls the relay for up to 50 microseconds, within
-/// that deadline, once `slice_us` has passed without a full poll. Each relay write may wait
-/// up to `write_ms`, during which the socket is not served. Appends admitted events only. A
-/// relay fault fails the drive it happens in once; later drives carry on over UDP and count
-/// each relay-bound datagram.
+/// that deadline, once `slice_us` has passed without a full poll. All relay writes in one
+/// drive share one `write_ms` budget, during which the socket is not served. Appends admitted
+/// events only. A relay fault fails the drive it happens in once; later drives carry on over
+/// UDP and count each relay-bound datagram.
 pub fn drive_udp(
     mut t: Transport,
     mut e: iroh.Endpoint,
@@ -96,6 +96,7 @@ pub fn drive_udp(
     let mut busy = false
     let mut failed: Option[NetError] = None
     let mut rounds = 0u64
+    let mut budget = write_budget(t)
     loop {
         rounds += 1
         let (deadline, staged) = stage(mut t, mut e, clock)
@@ -105,13 +106,12 @@ pub fn drive_udp(
         }
         let mut k = 0u64
         let mut stopped = false
-        let wire = send_deadline(t, clock)
         list.clear(mut t.udp)
         for i in 0 .. list.len(t.tx) {
             if let Transmit(to: to, at: at, len: len, ecn: ecn, ..) = t.tx[i] {
                 if in_prefix(t.routes, to) {
                     if list.len(t.udp) > 0 {
-                        let (sent, err) = flush_udp(mut t, mut sock, clock, wire)
+                        let (sent, err) = flush_udp(mut t, mut sock, clock, send_deadline(t, clock))
                         k += sent
                         if sent < list.len(t.udp) {
                             failed = err
@@ -120,22 +120,22 @@ pub fn drive_udp(
                         }
                         list.clear(mut t.udp)
                     }
-                    match relayed_out(mut t, clock, to, at, len, ecn, wire) {
+                    match relayed_out(mut t, clock, to, at, len, ecn, mut budget) {
                         Ok(n) => {
                             k += n
                         },
                         Error(take err) => return abort(mut t, mut e, clock, k, take err),
                     }
                 } else {
-                    k += close_message(mut t, clock, wire)
+                    k += close_message(mut t, clock, mut budget)
                     list.push(mut t.udp, UdpTx(to, at: at, len: len, ecn: ecn, dscp: 0))
                 }
             }
         }
         if !stopped {
-            k += close_message(mut t, clock, wire)
+            k += close_message(mut t, clock, mut budget)
             if list.len(t.udp) > 0 {
-                let (sent, err) = flush_udp(mut t, mut sock, clock, wire)
+                let (sent, err) = flush_udp(mut t, mut sock, clock, send_deadline(t, clock))
                 k += sent
                 if sent < list.len(t.udp) {
                     failed = err
@@ -151,7 +151,7 @@ pub fn drive_udp(
         }
     }
     if let None = failed {
-        keepalive(mut t, clock)
+        keepalive(mut t, clock, mut budget)
         let (got, err) = receive_udp(mut t, mut e, clock, mut sock, mut events, None)
         failed = err
         let ready = busy || got > 0 || list.len(events) > from
@@ -161,7 +161,7 @@ pub fn drive_udp(
             if is_up(t) {
                 let slice = now + int.widen(t.s.slice_us) * US
                 let at = relay_read(mut t, order.min(limit, slice), ready, now)
-                receive_relay(mut t, mut e, clock, mut events, at)
+                receive_relay(mut t, mut e, clock, mut events, at, mut budget)
                 let (_, err) = receive_udp(mut t, mut e, clock, mut sock, mut events, None)
                 failed = err
             } else {
@@ -198,8 +198,36 @@ fn commit(mut t: Transport, mut e: iroh.Endpoint, clock: Clock, k: u64) waits {
     iroh.committed(mut e, host.mono_ns(clock), k)
 }
 
+const MAX_U64: u64 = 18446744073709551615
+
+fn write_budget(t: Transport) -> u64 {
+    int.widen(t.s.write_ms) * MS
+}
+
+/// Absolute deadline for one relay write drawn from a drive's remaining write `budget`.
+pkg fn write_deadline(now: u64, budget: u64) -> u64 {
+    if budget > MAX_U64 - now {
+        MAX_U64
+    } else {
+        now + budget
+    }
+}
+
+/// Remaining write budget after one write that ran from `before` to `after`.
+pkg fn spend_write(budget: u64, before: u64, after: u64) -> u64 {
+    if after <= before {
+        return budget
+    }
+    let spent = after - before
+    if spent >= budget {
+        0
+    } else {
+        budget - spent
+    }
+}
+
 fn send_deadline(t: Transport, clock: Clock) -> u64 waits {
-    host.mono_ns(clock) + int.widen(t.s.write_ms) * MS
+    write_deadline(host.mono_ns(clock), write_budget(t))
 }
 
 fn verdict(mut t: Transport, relay_only: bool) -> Result[(), Error] {
@@ -305,10 +333,10 @@ fn relayed_out(
     at: u64,
     len: u64,
     ecn: u8,
-    deadline: u64,
+    mut budget: u64,
 ) -> Result[u64, Error] waits {
     let Some(slot) = slot_at(t.routes, to) else {
-        let k = close_message(mut t, clock, deadline)
+        let k = close_message(mut t, clock, mut budget)
         t.counts.unrouted += 1
         return Ok(k + 1)
     }
@@ -319,7 +347,7 @@ fn relayed_out(
     let mut k = 0u64
     if let Some(p) = t.pending {
         if p.slot != slot {
-            k += close_message(mut t, clock, deadline)
+            k += close_message(mut t, clock, mut budget)
         }
     }
     if let Some(mut p) = t.pending {
@@ -328,7 +356,7 @@ fn relayed_out(
         }
     }
     if let Some(_) = t.pending {
-        k += close_message(mut t, clock, deadline)
+        k += close_message(mut t, clock, mut budget)
     }
     if !is_up(t) {
         t.counts.relay_down += 1
@@ -345,7 +373,7 @@ fn relayed_out(
 
 /// Send the message being filled. Returns its datagrams: sent, or counted as RelayDown when
 /// the write failed and faulted the session.
-fn close_message(mut t: Transport, clock: Clock, deadline: u64) -> u64 waits {
+fn close_message(mut t: Transport, clock: Clock, mut budget: u64) -> u64 waits {
     let Some(p) = replace(mut t.pending, None) else {
         return 0
     }
@@ -353,7 +381,7 @@ fn close_message(mut t: Transport, clock: Clock, deadline: u64) -> u64 waits {
     if n == 0 {
         return 0
     }
-    if write(mut t, clock, deadline) {
+    if write(mut t, clock, mut budget) {
         t.counts.messages_out += 1
         t.counts.datagrams_out += n
     } else {
@@ -363,13 +391,17 @@ fn close_message(mut t: Transport, clock: Clock, deadline: u64) -> u64 waits {
     n
 }
 
-/// Write `t.msg` as one binary message. A failed write faults the session.
-fn write(mut t: Transport, clock: Clock, deadline: u64) -> bool waits {
+/// Write `t.msg` as one binary message within the drive's remaining write `budget`. A failed
+/// write faults the session.
+fn write(mut t: Transport, clock: Clock, mut budget: u64) -> bool waits {
+    let before = host.mono_ns(clock)
+    let deadline = write_deadline(before, budget)
     let sent = if let Some(mut s) = t.session {
         std.websocket.send(mut s, BinaryFrame, t.msg, clock, t.random, deadline)
     } else {
         return false
     }
+    budget = spend_write(budget, before, host.mono_ns(clock))
     match sent {
         Ok(()) => true,
         Error(take err) => {
@@ -389,7 +421,7 @@ fn flush_udp(mut t: Transport, mut sock: UdpSocket, clock: Clock, deadline: u64)
 }
 
 /// Fault an unanswered Ping, or ping a relay that has been silent for `ping_ms`.
-fn keepalive(mut t: Transport, clock: Clock) waits {
+fn keepalive(mut t: Transport, clock: Clock, mut budget: u64) waits {
     if !is_up(t) {
         return
     }
@@ -411,7 +443,7 @@ fn keepalive(mut t: Transport, clock: Clock) waits {
         list.clear(mut t.msg)
         return
     }
-    if write(mut t, clock, now + int.widen(t.s.write_ms) * MS) {
+    if write(mut t, clock, mut budget) {
         t.pings += 1
         t.ping = Some(Probe(data: data, sent: now))
     }
@@ -426,6 +458,7 @@ fn receive_relay(
     clock: Clock,
     mut events: List[quic.Event],
     wake: u64,
+    mut budget: u64,
 ) waits {
     let mut deadline = wake
     for _ in 0 .. t.s.receive {
@@ -438,7 +471,7 @@ fn receive_relay(
             Ok(Binary(take m)) => {
                 let mut msg = take m
                 t.last_rx = host.mono_ns(clock)
-                on_message(mut t, mut e, clock, mut msg, mut events)
+                on_message(mut t, mut e, clock, mut msg, mut events, mut budget)
             },
             Ok(Pong(_)) => {},
             Ok(Text(_)) => {
@@ -465,6 +498,7 @@ fn on_message(
     clock: Clock,
     mut msg: Bytes,
     mut events: List[quic.Event],
+    mut budget: u64,
 ) waits {
     let decoded = match relay_wire.decode_relay(msg, V3, mut t.ids) {
         Ok(d) => d,
@@ -516,8 +550,7 @@ fn on_message(
         Ping(data) => {
             list.clear(mut t.msg)
             if let Ok(()) = relay_wire.put_pong(mut t.msg, data) {
-                let deadline = host.mono_ns(clock) + int.widen(t.s.write_ms) * MS
-                if write(mut t, clock, deadline) {
+                if write(mut t, clock, mut budget) {
                     t.counts.pongs += 1
                 }
             }
