@@ -1,0 +1,117 @@
+pub fn group_code(group: Group) -> u16 noalloc {
+    match group {
+        X25519 => 29,
+        P256 => 23,
+        X25519MlKem768 => 0x11ec,
+        MlKem1024 => 0x0202,
+    }
+}
+
+fn wire_group(code: u64) -> Result[Group, Error] noalloc {
+    match code {
+        29 => Ok(X25519),
+        23 => Ok(P256),
+        0x11ec => Ok(X25519MlKem768),
+        0x0202 => Ok(MlKem1024),
+        _ => Error(UnsupportedGroup),
+    }
+}
+
+fn share_size(group: Group, sender: schedule.Side) -> u64 noalloc {
+    match group {
+        X25519 => 32,
+        P256 => 65,
+        X25519MlKem768 => match sender {
+            Client => 1216,
+            Server => 1120
+        },
+        MlKem1024 => 1568,
+    }
+}
+
+fn valid_share(group: Group, sender: schedule.Side, peer: Bytes) -> bool noalloc {
+    list.len(peer) == share_size(group, sender) && (group != P256 || peer[0] == 4)
+}
+
+fn classical_group(group: secret.Group) -> Group noalloc {
+    match group {
+        X25519 => X25519,
+        P256 => P256
+    }
+}
+
+type ProviderGroup = Ecdh(secret.Group) | Kem(secret.PqGroup)
+
+fn provider_group(group: Group) -> ProviderGroup noalloc {
+    match group {
+        X25519 => Ecdh(X25519),
+        P256 => Ecdh(P256),
+        X25519MlKem768 => Kem(X25519MlKem768),
+        MlKem1024 => Kem(MlKem1024),
+    }
+}
+
+fn pq(group: Group) -> bool noalloc {
+    if let Kem(_) = provider_group(group) {
+        true
+    } else {
+        false
+    }
+}
+
+fn peer_key_error(take e: KeyError) -> Error noalloc {
+    match e {
+        Invalid => IllegalParameter,
+        _ => LocalFailure,
+    }
+}
+
+type ClientExchange = ClassicalOffer(secret.KeyShare) | KemOffer(secret.ClientOffer)
+
+/// ECDH consumes the peer point at schedule creation. KEM consumes it at
+/// answer/finish and retains only the opaque, one-shot IKM until ServerHello.
+type HandshakeInput = Agreement(secret.KeyShare, Bytes) | KemInput(secret.HandshakeIkm)
+
+fn offer_client(group: Group, random: Random, mut out: Bytes) -> Result[ClientExchange, Error] {
+    match provider_group(group) {
+        Ecdh(g) => {
+            let key = secret.key_share(random, g, mut out) ?=> |_| LocalFailure
+            Ok(ClassicalOffer(take key))
+        },
+        Kem(g) => {
+            let state = secret.offer_client(g, random, mut out) ?=> |_| LocalFailure
+            Ok(KemOffer(take state))
+        },
+    }
+}
+
+fn answer_server(
+    group: Group,
+    take peer: Bytes,
+    random: Random,
+    mut out: Bytes,
+) -> Result[HandshakeInput, Error] {
+    if !valid_share(group, Client, peer) {
+        return Error(IllegalParameter)
+    }
+    match provider_group(group) {
+        Ecdh(g) => {
+            let key = secret.key_share(random, g, mut out) ?=> |_| LocalFailure
+            Ok(Agreement(take key, take peer))
+        },
+        Kem(g) => {
+            let ikm = secret.answer_server(g, peer, random, mut out) ?=> peer_key_error
+            Ok(KemInput(take ikm))
+        },
+    }
+}
+
+fn finish_client(take state: ClientExchange, take peer: Bytes) -> Result[HandshakeInput, Error] {
+    match take state {
+        ClassicalOffer(take k) => Ok(Agreement(take k, take peer)),
+        KemOffer(take offer) => {
+            let ikm = secret.finish_client(take offer, peer) ?=> peer_key_error
+            Ok(KemInput(take ikm))
+        },
+    }
+}
