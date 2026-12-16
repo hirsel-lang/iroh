@@ -12,10 +12,14 @@ See [the endpoint and block protocol](iroh/README.md) for admission, bounded rea
 
 For an echo, agree on `iroh-example/echo/0`. The client writes `Hello, world!` and finishes the stream's send side. The server echoes the request through EOF and finishes its send side. The client must receive the entire response and EOF before closing. Continue driving the endpoint so the close can leave the socket.
 
+## Relay connections
+
+Use [relay](libs/relay/README.md) to sign in over a verified WebSocket. The [transport](libs/relay_transport/README.md) drives the endpoint over that session alone or alongside UDP. Inbound grants still apply. The local tests use a relay fixture and two native endpoints.
+
 ## Tests and benchmarks
 
 Use a Hirsel 0.6 development kit with the standard library and workspace support. The [workspace manifest](hirsel.hcfg) lists integrated members. To discover the available test definitions, run `hirsel test --workspace --list`. Run a package with `hirsel test DIR` or select a specific definition with `hirsel test --workspace --exact DEFINITION`. A listing shows coverage available to run. Check executed test bodies and exit status separately.
 
-The benchmark protocol uses `n0/iroh-bench/0`. Compare identical upload and download lengths, stream concurrency, crypto, MTU, flow control, CPU allocation and network conditions. Keep cold connection establishment separate from warm transfers. Report receiver-verified bytes, elapsed time and CPU cost together. A local two-endpoint run exercises the driver. Speed comparisons require a separately measured reference endpoint.
+The [benchmark driver](bench/README.md) uses `n0/iroh-bench/0`. Compare identical upload and download lengths, stream concurrency, crypto, MTU, flow control, CPU allocation and network conditions. Keep cold connection establishment separate from warm transfers. Report receiver-verified bytes, elapsed time and CPU cost together. A local two-endpoint run exercises the driver. Speed comparisons require a separately measured reference endpoint.
 
 See [third-party notices](NOTICES.md) for the source revisions and license terms.
