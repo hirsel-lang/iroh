@@ -107,6 +107,13 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/iroh@1", "hirsel.ai/quic@1", "std@1"],
         )),
+        ("local/iroh_transfer@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "examples/transfer",
+            ),
+            edges: ["hirsel.ai/iroh@1", "hirsel.ai/quic@1", "std@1"],
+        )),
         ("std@1", LockRow(
             kind: Toolchain,
             edges: [],

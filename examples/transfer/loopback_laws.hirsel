@@ -1,0 +1,298 @@
+// Both roles between Hirsel endpoints over real loopback UDP, and a hand-driven peer on the
+// other side for each refusal.
+
+const MS: u64 = 1000000
+
+const SECOND: u64 = 1000000000
+
+type Side {
+    e: iroh.Endpoint,
+    sock: UdpSocket,
+    addr: Addr,
+    events: List[quic.Event]
+}
+
+fn side(n: Net, r: Random) -> Side waits {
+    let (sock, addr) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    Side(
+        e: result.unwrap(iroh.create(r, transfer.ALPN)),
+        sock: take sock,
+        addr: addr,
+        events: list.new(),
+    )
+}
+
+fn drive_both(mut a: Side, mut b: Side, clock: Clock) waits {
+    let now = host.mono_ns(clock)
+    result.unwrap(iroh.drive(mut a.e, clock, mut a.sock, mut a.events, now + MS))
+    let now = host.mono_ns(clock)
+    result.unwrap(iroh.drive(mut b.e, clock, mut b.sock, mut b.events, now + MS))
+}
+
+/// A provider admitting only the fetcher, and the fetcher's dial to it.
+fn pair(n: Net, clock: Clock, r: Random) -> (Side, Side, quic.ConnectionHandle) waits {
+    let mut prov = side(n, r)
+    let mut fetch = side(n, r)
+    result.unwrap(iroh.allow(mut prov.e, iroh.id(fetch.e)))
+    let c = result.unwrap(iroh.dial(mut fetch.e, host.mono_ns(clock), prov.addr, iroh.id(prov.e)))
+    (take prov, take fetch, c)
+}
+
+/// What the provider machine reported: a graceful end with its counts, or its refusal.
+type Served: key = Served(size: u64, sent: u64, early_fin: bool) | Refused(transfer.Refusal) | Unfinished
+
+/// Feeds the provider side's events to its machine and pumps it.
+fn serve_round(mut prov: Side, mut p: Option[transfer.Provider]) -> Served {
+    let mut outcome = Unfinished
+    for ev in prov.events {
+        if let Connected(c: h, ..) = ev {
+            p = Some(transfer.provider(h, cli.MAX_SIZE))
+            continue
+        }
+        if let Some(mut x) = p {
+            match transfer.provider_event(mut x, ev) {
+                Ok(true) => {
+                    outcome = Served(
+                        size: option.unwrap(transfer.provider_size(x)),
+                        sent: transfer.provider_sent(x),
+                        early_fin: transfer.provider_early_fin(x),
+                    )
+                },
+                Ok(false) => (),
+                Error(r) => {
+                    outcome = Refused(r)
+                },
+            }
+        }
+    }
+    list.clear(mut prov.events)
+    if outcome != Unfinished {
+        return outcome
+    }
+    if let Some(mut x) = p {
+        if let Error(r) = transfer.provider_pump(mut x, mut prov.e) {
+            iroh.close(mut prov.e, transfer.provider_conn(x), transfer.REFUSED)
+            return Refused(r)
+        }
+    }
+    Unfinished
+}
+
+/// One download of `size` bytes with both machines.
+fn download(n: Net, clock: Clock, r: Random, size: u64) waits {
+    let (prov0, fetch0, c) = pair(n, clock, r)
+    let mut prov = prov0
+    let mut fetch = fetch0
+    let mut p: Option[transfer.Provider] = None
+    let mut f: Option[transfer.Fetcher] = None
+    let mut closed = false
+    let mut got = 0u64
+    let mut served = Unfinished
+    let deadline = host.mono_ns(clock) + 60 * SECOND
+    while host.mono_ns(clock) < deadline {
+        drive_both(mut fetch, mut prov, clock)
+        served = serve_round(mut prov, mut p)
+        if served != Unfinished {
+            break
+        }
+        for ev in fetch.events {
+            if let Connected(c: h, ..) = ev {
+                assert(h == c && iroh.peer(fetch.e, c) == Some(iroh.id(prov.e)))
+                f = Some(transfer.fetcher(c, size))
+                continue
+            }
+            if !closed {
+                if let Some(mut x) = f {
+                    if let Error(_) = transfer.fetcher_event(mut x, ev) {
+                        fail("the fetcher refused a correct provider")
+                    }
+                }
+            }
+        }
+        list.clear(mut fetch.events)
+        if closed {
+            continue
+        }
+        if let Some(mut x) = f {
+            if let Error(_) = transfer.fetcher_pump(mut x, mut fetch.e) {
+                fail("the fetcher refused a correct payload")
+            }
+            if transfer.fetcher_ready(x) {
+                got = transfer.fetcher_got(x)
+                iroh.close(mut fetch.e, c, transfer.GRACEFUL_CLOSE)
+                closed = true
+            }
+        }
+    }
+    let Served(size: asked, sent: sent, early_fin: early) = served else {
+        fail("the provider did not see a graceful close after the transfer")
+    }
+    assert(asked == size && sent == size && got == size)
+    // The fetcher finished its side only after reading the provider's FIN.
+    assert(!early)
+}
+
+/// bug: Either machine loses, adds or misorders payload bytes, ends early, or closes before
+/// the other side has everything: an empty download, one byte, and several stream windows.
+/// oracle: The requested size; the upstream FIN-then-close order (code 1).
+@test
+fn downloads_complete_between_hirsel_peers(n: Net, clock: Clock, r: Random) waits {
+    for size in [0u64, 1u64, 3145735u64] {
+        download(n, clock, r, size)
+    }
+}
+
+/// A hand-driven provider answering a `size`-byte request with `payload` and FIN. Returns
+/// the fetcher's refusal.
+fn bad_provider(n: Net, clock: Clock, r: Random, size: u64, payload: Bytes) -> transfer.FetchError waits {
+    let (prov0, fetch0, c) = pair(n, clock, r)
+    let mut prov = prov0
+    let mut fetch = fetch0
+    let mut stream: Option[(quic.ConnectionHandle, quic.StreamId)] = None
+    let mut head: Bytes = list.with_capacity(64)
+    let mut answered = false
+    let mut f: Option[transfer.Fetcher] = None
+    let want = transfer.download_request(size)
+    let deadline = host.mono_ns(clock) + 10 * SECOND
+    while host.mono_ns(clock) < deadline {
+        drive_both(mut fetch, mut prov, clock)
+        for ev in prov.events {
+            if let Opened(c: h, s: s, ..) = ev {
+                stream = Some((h, s))
+            }
+        }
+        list.clear(mut prov.events)
+        if let Some((h, s)) = stream {
+            if !answered {
+                let _ = result.unwrap(iroh.read(mut prov.e, h, s, mut head))
+                if list.len(head) >= list.len(want) {
+                    assert(head == want)
+                    let k = result.unwrap(iroh.write(mut prov.e, h, s, payload, true))
+                    assert(k == list.len(payload))
+                    answered = true
+                }
+            }
+        }
+        for ev in fetch.events {
+            if let Connected(..) = ev {
+                f = Some(transfer.fetcher(c, size))
+                continue
+            }
+            if let Some(mut x) = f {
+                if let Error(e) = transfer.fetcher_event(mut x, ev) {
+                    return e
+                }
+            }
+        }
+        list.clear(mut fetch.events)
+        if let Some(mut x) = f {
+            if let Error(e) = transfer.fetcher_pump(mut x, mut fetch.e) {
+                return e
+            }
+            // The fetcher never finishes its side of a payload it has not accepted.
+            assert(!transfer.fetcher_finished(x))
+        }
+    }
+    fail("the fetcher neither accepted nor refused the payload")
+}
+
+fn fill(n: u64) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.fill(mut b, n, transfer.FILL)
+    take b
+}
+
+/// bug: The fetcher counts a short, long or altered payload as a completed transfer, or
+/// takes the FIN of a short one as the end of a good one.
+/// oracle: 20 bytes requested; the payload lengths and the altered offset are chosen here.
+@test
+fn the_fetcher_refuses_a_wrong_payload(n: Net, clock: Clock, r: Random) waits {
+    assert(bad_provider(n, clock, r, 20, fill(10)) == Body(Short(10)))
+    assert(bad_provider(n, clock, r, 20, fill(21)) == Body(Long(21)))
+    let mut altered = fill(20)
+    let _ = list.set(mut altered, 5, 0xac)
+    assert(bad_provider(n, clock, r, 20, altered) == Body(Corrupt(5)))
+}
+
+/// A hand-driven fetcher writing `request`, with FIN when `fin`, then reading the response
+/// through FIN and closing with code 1. Returns what the provider machine reported, and
+/// the close code the hand-driven side saw if the provider closed first.
+fn bad_fetcher(n: Net, clock: Clock, r: Random, request: Bytes, fin: bool) -> (Served, Option[u64]) waits {
+    let (prov0, fetch0, c) = pair(n, clock, r)
+    let mut prov = prov0
+    let mut fetch = fetch0
+    let mut p: Option[transfer.Provider] = None
+    let mut s: Option[quic.StreamId] = None
+    let mut sink: Bytes = list.with_capacity(65536)
+    let mut served = Unfinished
+    let mut seen: Option[u64] = None
+    let mut closed = false
+    let deadline = host.mono_ns(clock) + 10 * SECOND
+    while host.mono_ns(clock) < deadline {
+        drive_both(mut fetch, mut prov, clock)
+        if served == Unfinished {
+            served = serve_round(mut prov, mut p)
+        } else {
+            list.clear(mut prov.events)
+        }
+        for ev in fetch.events {
+            if let Connected(..) = ev {
+                let id = result.unwrap(iroh.open(mut fetch.e, c, true))
+                let k = result.unwrap(iroh.write(mut fetch.e, c, id, request, fin))
+                assert(k == list.len(request))
+                s = Some(id)
+            }
+            if let Closed(_, Application(code: code)) = ev {
+                seen = Some(code)
+            }
+        }
+        list.clear(mut fetch.events)
+        if served != Unfinished && (seen != None || closed) {
+            break
+        }
+        if closed {
+            continue
+        }
+        if let Some(id) = s {
+            list.clear(mut sink)
+            if let Ok(true) = iroh.read(mut fetch.e, c, id, mut sink) {
+                if !fin {
+                    let _ = iroh.write(mut fetch.e, c, id, b"", true)
+                }
+                iroh.close(mut fetch.e, c, transfer.GRACEFUL_CLOSE)
+                closed = true
+            }
+        }
+    }
+    (served, seen)
+}
+
+/// bug: The provider serves an upload, a timed download, a size above its bound or a
+/// request with trailing bytes, or leaves the fetcher waiting instead of closing.
+/// oracle: The provider serves only Download(Size(n)) with n at most 1 GiB, followed by
+/// nothing but FIN; refusals close with REFUSED.
+@test
+fn the_provider_refuses_requests_it_does_not_serve(n: Net, clock: Clock, r: Random) waits {
+    let refused = Some(transfer.REFUSED)
+    assert(bad_fetcher(n, clock, r, b"\x00\x00\x00\x01\x01", false) == (Refused(Unsupported(Upload)), refused))
+    assert(
+        bad_fetcher(n, clock, r, b"\x00\x00\x00\x03\x00\x01\x0a", false)
+            == (Refused(Unsupported(Download(Time(10)))), refused),
+    )
+    let over = transfer.download_request(cli.MAX_SIZE + 1)
+    assert(bad_fetcher(n, clock, r, over, false) == (Refused(TooLarge(cli.MAX_SIZE + 1)), refused))
+    let mut extra = transfer.download_request(10)
+    list.push(mut extra, transfer.FILL)
+    assert(bad_fetcher(n, clock, r, extra, false) == (Refused(Extra), refused))
+    assert(bad_fetcher(n, clock, r, b"\x00\x00\x00", true) == (Refused(Incomplete), refused))
+}
+
+/// bug: The provider's early-FIN record cannot tell a fetcher that finished before reading
+/// the payload, so the download law above could not catch one.
+/// oracle: A FIN sent with the request precedes every payload byte; the upstream provider
+/// still serves it.
+@test
+fn a_fin_with_the_request_is_served_and_recorded(n: Net, clock: Clock, r: Random) waits {
+    let (served, _) = bad_fetcher(n, clock, r, transfer.download_request(100), true)
+    assert(served == Served(size: 100, sent: 100, early_fin: true))
+}

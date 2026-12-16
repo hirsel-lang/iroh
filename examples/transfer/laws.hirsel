@@ -1,0 +1,213 @@
+// Request bytes, payload checks, ids and command lines. Header vectors are derived by hand
+// from the postcard wire format (a variant index and every integer as an unsigned LEB128
+// varint) behind tokio's big-endian u32 length, as the upstream example writes them. Ids
+// come from RFC 8032 section 7.1, test 1.
+
+const RFC8032_SEED: String = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+
+const RFC8032_KEY: String = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+
+fn text(s: String) -> Bytes {
+    string.into_bytes(string.from(s))
+}
+
+fn parsed(b: Bytes) -> Result[Option[(transfer.Request, u64)], transfer.HeaderError] {
+    transfer.parse_request(b)
+}
+
+/// bug: The fetcher's request differs from the upstream bytes, so a stock provider misreads
+/// or refuses it.
+/// oracle: Hand-encoded postcard: Download = 0, Size = 0, then the LEB128 size.
+@test
+fn download_requests_are_the_upstream_bytes() -> Result[(), ()] {
+    assert(transfer.download_request(0) == b"\x00\x00\x00\x03\x00\x00\x00")
+    assert(transfer.download_request(127) == b"\x00\x00\x00\x03\x00\x00\x7f")
+    assert(transfer.download_request(128) == b"\x00\x00\x00\x04\x00\x00\x80\x01")
+    assert(transfer.download_request(1048576) == b"\x00\x00\x00\x05\x00\x00\x80\x80\x40")
+    assert(
+        transfer.download_request(18446744073709551615)
+            == b"\x00\x00\x00\x0c\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01",
+    )
+    Ok(())
+}
+
+/// bug: The provider misreads a request a stock fetcher sends, or acts on a partial header.
+/// oracle: Hand-encoded postcard; 10 s is 10000000 us = LEB128 80 ad e2 04.
+@test
+fn upstream_requests_parse() -> Result[(), ()] {
+    let size = b"\x00\x00\x00\x05\x00\x00\x80\x80\x40"
+    for i in 0u64 .. 9 {
+        assert(parsed(list.slice(size, 0, i)) == Ok(None))
+    }
+    assert(parsed(size) == Ok(Some((Download(Size(1048576)), 9))))
+    // The caller sees bytes after the header and refuses them.
+    assert(parsed(b"\x00\x00\x00\x03\x00\x00\x07\xab") == Ok(Some((Download(Size(7)), 7))))
+    assert(parsed(b"\x00\x00\x00\x01\x01") == Ok(Some((Upload, 5))))
+    assert(
+        parsed(b"\x00\x00\x00\x06\x00\x01\x80\xad\xe2\x04")
+            == Ok(Some((Download(Time(10000000)), 10))),
+    )
+    Ok(())
+}
+
+/// bug: A malformed or hostile header is served, read past its bound, or decoded as another
+/// request.
+/// oracle: The upstream bound (17 bytes), the two enums' variant counts and minimal LEB128.
+@test
+fn malformed_headers_are_refused() -> Result[(), ()] {
+    assert(parsed(b"\x00\x00\x00\x00") == Error(BadLength(0)))
+    assert(parsed(b"\x00\x00\x00\x12") == Error(BadLength(18)))
+    assert(parsed(b"\xff\xff\xff\xff") == Error(BadLength(4294967295)))
+    assert(parsed(b"\x00\x00\x00\x01\x02") == Error(Variant(0, 2)))
+    assert(parsed(b"\x00\x00\x00\x03\x00\x02\x00") == Error(Variant(1, 2)))
+    assert(parsed(b"\x00\x00\x00\x02\x00\x00") == Error(Truncated))
+    assert(parsed(b"\x00\x00\x00\x03\x00\x00\x80") == Error(Truncated))
+    assert(parsed(b"\x00\x00\x00\x04\x00\x00\x80\x00") == Error(Varint))
+    assert(parsed(b"\x00\x00\x00\x03\x80\x00\x00") == Error(Varint))
+    // 2^64 and an eleventh byte both pass u64's range.
+    assert(
+        parsed(b"\x00\x00\x00\x0c\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02")
+            == Error(Varint),
+    )
+    assert(
+        parsed(b"\x00\x00\x00\x0d\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\xff\x81\x00")
+            == Error(Varint),
+    )
+    assert(parsed(b"\x00\x00\x00\x02\x01\x00") == Error(Trailing(1)))
+    Ok(())
+}
+
+/// bug: The fetcher accepts a payload that is not exactly `size` bytes of 0xab.
+/// oracle: The upstream provider's payload, a run of 0xab of the requested length.
+@test
+fn payload_bytes_are_checked() -> Result[(), ()] {
+    assert(transfer.check_chunk(0, b"\xab\xab", 2) == Ok(()))
+    assert(transfer.check_chunk(0, b"", 0) == Ok(()))
+    assert(transfer.check_chunk(0, b"\xab\xab\xab", 2) == Error(Long(3)))
+    assert(transfer.check_chunk(5, b"\xab", 5) == Error(Long(6)))
+    assert(transfer.check_chunk(1, b"\xab\x00\xab", 5) == Error(Corrupt(2)))
+    assert(transfer.check_chunk(0, b"\xaa", 1) == Error(Corrupt(0)))
+    Ok(())
+}
+
+/// bug: The provider takes a request from a stream the fetcher could not have opened for it.
+/// oracle: RFC 9000 section 2.1 stream id bits.
+@test
+fn only_a_fetcher_bidirectional_stream_carries_the_request() -> Result[(), ()] {
+    assert(transfer.request_stream(0) == Ok(()))
+    assert(transfer.request_stream(4) == Ok(()))
+    assert(transfer.request_stream(1) == Error(ServerOpened))
+    assert(transfer.request_stream(2) == Error(Unidirectional))
+    assert(transfer.request_stream(3) == Error(ServerOpened))
+    Ok(())
+}
+
+/// bug: A granted seed yields another id than the upstream endpoint derives from the same
+/// secret key bytes, so neither side can name the other.
+/// oracle: RFC 8032 section 7.1 test 1, secret key to public key.
+@test
+fn a_seed_gives_the_rfc8032_id() -> Result[(), ()] {
+    let mut seed: Bytes = list.new()
+    assert(std.hex.decode(mut seed, text(RFC8032_SEED)))
+    let sealed = match secret.seal(take seed, "seed(ed25519)") {
+        Ok(s) => s,
+        Error(_) => fail("a 32-byte seed seals"),
+    }
+    let Ok((_, public)) = transfer.identity(sealed) else {
+        fail("the seed makes a key")
+    }
+    assert(cli.id_text(public) == RFC8032_KEY)
+    Ok(())
+}
+
+/// bug: A size is misread, or one above the bound reaches the wire.
+/// oracle: Decimal with 1024-based K, M, G suffixes and the 1 GiB bound.
+@test
+fn sizes_parse_within_their_bound() -> Result[(), ()] {
+    assert(cli.parse_size(b"0") == Ok(0))
+    assert(cli.parse_size(b"1500") == Ok(1500))
+    assert(cli.parse_size(b"1k") == Ok(1024))
+    assert(cli.parse_size(b"3M") == Ok(3145728))
+    assert(cli.parse_size(b"1G") == Ok(1073741824))
+    assert(cli.parse_size(b"1073741824") == Ok(1073741824))
+    assert(cli.parse_size(b"1073741825") == Error(Overflow))
+    assert(cli.parse_size(b"1025M") == Error(Above(1074790400)))
+    assert(cli.parse_size(b"") == Error(Empty))
+    assert(cli.parse_size(b"M") == Error(Empty))
+    assert(cli.parse_size(b"1.5M") == Error(NotDigit(1)))
+    assert(cli.parse_size(b"-1") == Error(NotDigit(0)))
+    assert(cli.parse_size(b"1T") == Error(NotDigit(1)))
+    assert(cli.parse_size(b"99999999999999999999999") == Error(Overflow))
+    Ok(())
+}
+
+fn args(xs: List[String]) -> Result[cli.Mode, cli.UsageError] {
+    cli.parse(xs)
+}
+
+/// bug: The provider starts without one explicit allowed id, or the fetcher without the
+/// provider's id, address and size.
+/// oracle: The usage line.
+@test
+fn command_lines_name_ids_addresses_and_size() -> Result[(), ()] {
+    let Ok(id) = cli.parse_id(text(RFC8032_KEY)) else {
+        fail("RFC 8032 test 1 key")
+    }
+    assert(args(["id"]) == Ok(Id))
+    assert(args(["provide", "127.0.0.1:0", RFC8032_KEY]) == Ok(Provide(bind: std.net.localhost(0), allow: clone(id))))
+    assert(
+        args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:7000", "1M"])
+            == Ok(Fetch(bind: std.net.localhost(0), provider: id, to: std.net.localhost(7000), size: 1048576)),
+    )
+    assert(args([]) == Error(Missing("mode")))
+    assert(args(["id", "x"]) == Error(Extra(1)))
+    assert(args(["provide", "127.0.0.1:0"]) == Error(Missing("allowed")))
+    assert(args(["provide", "127.0.0.1:0", "*"]) == Error(BadId(which: "allowed", why: Length(1))))
+    assert(args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:7000"]) == Error(Missing("size")))
+    assert(
+        args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:0", "1"]) == Error(ZeroPort("provider")),
+    )
+    assert(
+        args(["fetch", "0.0.0.0:0", RFC8032_KEY, "0.0.0.0:7000", "1"])
+            == Error(Unspecified("provider")),
+    )
+    assert(args(["fetch", "127.0.0.1:0", RFC8032_KEY, "[::1]:7000", "1"]) == Error(Families))
+    assert(
+        args(["fetch", "127.0.0.1:0", RFC8032_KEY, "localhost:7000", "1"])
+            == Error(BadAddr(which: "provider", at: 0)),
+    )
+    assert(
+        args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:7000", "2G"])
+            == Error(BadSize(Above(2147483648))),
+    )
+    assert(args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:7000", "1", "x"]) == Error(Extra(5)))
+    Ok(())
+}
+
+/// bug: An id the upstream endpoint would print is refused, or a malformed or weak one
+/// reaches a dial or a grant.
+/// oracle: RFC 8032 test 1; the small-order y = 0 and non-canonical y = p encodings.
+@test
+fn ids_are_lower_hex_ed25519_keys() -> Result[(), ()] {
+    let Ok(id) = cli.parse_id(text(RFC8032_KEY)) else {
+        fail("RFC 8032 test 1 key")
+    }
+    assert(cli.id_text(id) == RFC8032_KEY)
+    assert(
+        cli.parse_id(text("D75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+            == Error(NotHex(0)),
+    )
+    assert(
+        cli.parse_id(text("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f70751"))
+            == Error(Length(62)),
+    )
+    assert(
+        cli.parse_id(text("0000000000000000000000000000000000000000000000000000000000000000"))
+            == Error(WeakKey),
+    )
+    assert(
+        cli.parse_id(text("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+            == Error(WeakKey),
+    )
+    Ok(())
+}

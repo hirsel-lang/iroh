@@ -12,6 +12,8 @@ See [the endpoint and block protocol](iroh/README.md) for admission, bounded rea
 
 For an echo, agree on `iroh-example/echo/0`. The client writes `Hello, world!` and finishes the stream's send side. The server echoes the request through EOF and finishes its send side. The client must receive the entire response and EOF before closing. Continue driving the endpoint so the close can leave the socket.
 
+For a checked download, follow the [transfer example](examples/transfer/README.md). It serves a single request from a preapproved peer and verifies the requested byte count, content and stream completion on loopback. Its size-based transfer protocol is separate from the benchmark protocol.
+
 ## Relay connections
 
 Use [relay](libs/relay/README.md) to sign in over a verified WebSocket. The [transport](libs/relay_transport/README.md) drives the endpoint over that session alone or alongside UDP. Inbound grants still apply. The local tests use a relay fixture and two native endpoints.

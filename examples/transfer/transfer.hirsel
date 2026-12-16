@@ -1,0 +1,486 @@
+// The protocol of iroh's transfer example, limited to a download of a given size. The
+// fetcher opens one bidirectional stream and writes the request header: a big-endian u32
+// length, then the postcard encoding of the request. The provider answers with exactly the
+// requested count of 0xAB bytes and its FIN. The fetcher finishes its own side only after
+// reading that FIN, and then closes the connection with code 1.
+
+pub const ALPN: String = "n0/iroh/transfer/example/1"
+
+/// The application close code of a completed transfer.
+pub const GRACEFUL_CLOSE: u64 = 1
+
+/// The application close code either side sends when it refuses the exchange.
+pub const REFUSED: u64 = 2
+
+/// Every payload byte.
+pub const FILL: u8 = 0xab
+
+/// The header's big-endian length field.
+pub const LENGTH_BYTES: u64 = 4
+
+/// The longest request body the provider accepts: postcard's bound for the upstream request,
+/// a discriminant byte, then a length's discriminant byte and a Duration (10 + 5).
+pub const BODY_MAX: u64 = 17
+
+/// The most bytes queued on the stream per write call.
+const CHUNK: u64 = 65536
+
+/// The key uses an endpoint needs to both dial and accept.
+const KEY_USES: String = "sign(ed25519) tls_serve"
+
+/// The endpoint key whose RFC 8032 secret is the 32 bytes of `seed`, and its public half:
+/// the identity the upstream endpoint derives when those bytes are its secret key.
+pub fn identity(seed: Secret) -> Result[(Secret, Bytes), KeyError] {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = secret.sign_key_from_seed(Ed25519, seed, KEY_USES, mut public)?
+    Ok((take key, take public))
+}
+
+/// How much a transfer carries: a byte count, or a time in microseconds.
+pub type Length: key = Size(u64) | Time(u64)
+
+pub type Request: key = Download(Length) | Upload
+
+pub type HeaderError: key =
+    /// The length field is zero or above BODY_MAX.
+    BadLength(u64)
+    /// A discriminant the upstream request does not define, as (field, value).
+    | Variant(u64, u64)
+    /// A varint that is unterminated, not minimal or past its type's range.
+    | Varint
+    /// The body ends inside the request.
+    | Truncated
+    /// Bytes inside the stated length after the request.
+    | Trailing(u64)
+
+/// The header of a download of `size` bytes, as the upstream fetcher writes it.
+pub fn download_request(size: u64) -> Bytes {
+    let mut body: Bytes = list.with_capacity(BODY_MAX)
+    list.push(mut body, 0)
+    list.push(mut body, 0)
+    push_varint(mut body, size)
+    let mut out: Bytes = list.with_capacity(LENGTH_BYTES + list.len(body))
+    let n: u32 = int.narrow(list.len(body))
+    list.put_word_be(mut out, n)
+    list.append(mut out, body)
+    take out
+}
+
+fn push_varint(mut out: Bytes, x: u64) {
+    let mut v = x
+    while v >= 0x80 {
+        list.push(mut out, int.narrow((v & 0x7f) | 0x80))
+        v = v >> 7
+    }
+    list.push(mut out, int.narrow(v))
+}
+
+/// Reads a minimal LEB128 varint of at most `max` bytes from `b[at..end]`, whose value must
+/// fit in `bits`. Returns the value and the index after it.
+fn varint(b: Bytes, at: u64, end: u64, max: u64, bits: u64) -> Result[(u64, u64), HeaderError] {
+    let mut v = 0u64
+    for i in 0u64 .. max {
+        if at + i >= end {
+            return Error(Truncated)
+        }
+        let byte = b[at + i]
+        let low: u64 = int.widen(byte & 0x7f)
+        let shift = 7 * i
+        if shift + 7 > bits && (low >> (bits - shift)) != 0 {
+            return Error(Varint)
+        }
+        v = v | (low << shift)
+        if byte & 0x80 == 0 {
+            if i > 0 && byte == 0 {
+                return Error(Varint)
+            }
+            return Ok((v, at + i + 1))
+        }
+    }
+    Error(Varint)
+}
+
+/// The request at the front of `b`, the bytes read so far. Ok(None) while the header is
+/// incomplete; otherwise the request and the header's length. Bytes after the header are
+/// left to the caller.
+pub fn parse_request(b: Bytes) -> Result[Option[(Request, u64)], HeaderError] {
+    let n = list.len(b)
+    if n < LENGTH_BYTES {
+        return Ok(None)
+    }
+    let len: u64 = int.widen((list.word_be(b, 0): u32))
+    if len == 0 || len > BODY_MAX {
+        return Error(BadLength(len))
+    }
+    let end = LENGTH_BYTES + len
+    if n < end {
+        return Ok(None)
+    }
+    let (kind, at) = varint(b, LENGTH_BYTES, end, 5, 32)?
+    let (request, at) = match kind {
+        0 => {
+            let (length_kind, at) = varint(b, at, end, 5, 32)?
+            let (value, at) = varint(b, at, end, 10, 64)?
+            match length_kind {
+                0 => (Download(Size(value)), at),
+                1 => (Download(Time(value)), at),
+                other => return Error(Variant(1, other)),
+            }
+        },
+        1 => (Upload, at),
+        other => return Error(Variant(0, other)),
+    }
+    if at != end {
+        return Error(Trailing(end - at))
+    }
+    Ok(Some((request, end)))
+}
+
+pub type BodyError: key =
+    /// The byte at this offset is not FILL.
+    Corrupt(u64)
+    /// The stream carries more than the requested size; the count so far.
+    | Long(u64)
+    /// FIN came after this many bytes, short of the requested size.
+    | Short(u64)
+
+/// Checks `chunk`, arriving after `seen` payload bytes of a `size`-byte download.
+pub fn check_chunk(seen: u64, chunk: Bytes, size: u64) -> Result[(), BodyError] {
+    let n = list.len(chunk)
+    for i in 0u64 .. n {
+        if seen + i >= size {
+            return Error(Long(seen + n))
+        }
+        if chunk[i] != FILL {
+            return Error(Corrupt(seen + i))
+        }
+    }
+    Ok(())
+}
+
+/// Whether stream `raw` can carry a request: RFC 9000 section 2.1 puts the initiator in bit
+/// 0 (1 for the server) and the direction in bit 1 (1 for unidirectional).
+pub fn request_stream(raw: u64) -> Result[(), Refusal] {
+    if raw & 1 != 0 {
+        return Error(ServerOpened)
+    }
+    if raw & 2 != 0 {
+        return Error(Unidirectional)
+    }
+    Ok(())
+}
+
+/// Why the provider ends an exchange. Each ends the connection with REFUSED, except Closed.
+pub type Refusal: key =
+    Header(HeaderError)
+    /// A request this provider does not serve: upload, or a download bounded by time.
+    | Unsupported(Request)
+    /// A download above the provider's limit.
+    | TooLarge(u64)
+    /// Bytes after the request header. The fetcher sends nothing more but its FIN.
+    | Extra
+    /// The fetcher's FIN arrived inside the header.
+    | Incomplete
+    | Unidirectional
+    | ServerOpened
+    | SecondStream
+    | EarlyData
+    | StreamReset(u64)
+    | ReadStopped(u64)
+    /// The connection closed before the transfer completed, or with a code other than
+    /// GRACEFUL_CLOSE: the application code, or None for a transport-level end.
+    | Ended(Option[u64])
+    /// The stream refused a read or write.
+    | StreamFailed
+
+/// The provider's side of one admitted connection: one request stream, one response.
+pub opaque type Provider {
+    c: quic.ConnectionHandle,
+    limit: u64,
+    s: Option[quic.StreamId],
+    head: Bytes,
+    size: Option[u64],
+    sent: u64,
+    fill: Bytes,
+    fin_out: bool,
+    fin_in: bool,
+    /// The fetcher's FIN arrived before the whole response was queued.
+    early_fin: bool,
+    done: bool
+}
+
+/// A provider for admitted connection `c` that serves downloads of at most `limit` bytes.
+pub fn provider(c: quic.ConnectionHandle, limit: u64) -> Provider {
+    let mut fill: Bytes = list.new()
+    list.fill(mut fill, CHUNK, FILL)
+    Provider(
+        c: c,
+        limit: limit,
+        s: None,
+        head: list.with_capacity(LENGTH_BYTES + BODY_MAX + 1),
+        size: None,
+        sent: 0,
+        fill: take fill,
+        fin_out: false,
+        fin_in: false,
+        early_fin: false,
+        done: false,
+    )
+}
+
+/// The connection this provider serves.
+pub fn provider_conn(p: Provider) -> quic.ConnectionHandle {
+    p.c
+}
+
+/// The requested size once the header is read.
+pub fn provider_size(p: Provider) -> Option[u64] {
+    p.size
+}
+
+/// Payload bytes queued so far.
+pub fn provider_sent(p: Provider) -> u64 {
+    p.sent
+}
+
+/// Whether the fetcher finished its side before the provider had queued its whole response.
+pub fn provider_early_fin(p: Provider) -> bool {
+    p.early_fin
+}
+
+/// Whether the response and its FIN are queued and the fetcher's FIN has been read.
+pub fn provider_done(p: Provider) -> bool {
+    p.fin_out && p.fin_in
+}
+
+fn close_code(reason: quic.CloseReason) -> Option[u64] {
+    match reason {
+        Application(code: code) => Some(code),
+        _ => None,
+    }
+}
+
+/// Takes one event for this provider's connection. Ok(true) once the fetcher closed with
+/// GRACEFUL_CLOSE after a completed transfer.
+pub fn provider_event(mut p: Provider, ev: quic.Event) -> Result[bool, Refusal] {
+    match ev {
+        Opened(c: c, s: s, early_data: early) if c == p.c => {
+            if early {
+                return Error(EarlyData)
+            }
+            match p.s {
+                None => {
+                    let quic.StreamId(raw) = s
+                    request_stream(raw)?
+                    p.s = Some(s)
+                },
+                Some(have) => if have != s {
+                    return Error(SecondStream)
+                },
+            }
+        },
+        Readable(c: c, early_data: early, ..) if c == p.c => if early {
+            return Error(EarlyData)
+        },
+        Reset(c: c, s: s, code: code, ..) if c == p.c && p.s == Some(s) => {
+            return Error(StreamReset(code))
+        },
+        Stopped(c: c, s: s, code: code, ..) if c == p.c && p.s == Some(s) => {
+            return Error(ReadStopped(code))
+        },
+        Closed(c, reason) if c == p.c => {
+            let code = close_code(reason)
+            if provider_done(p) && code == Some(GRACEFUL_CLOSE) {
+                p.done = true
+                return Ok(true)
+            }
+            return Error(Ended(code))
+        },
+        _ => (),
+    }
+    Ok(false)
+}
+
+/// Reads the header and the fetcher's FIN, and queues as much of the response as the stream
+/// takes. Call after each batch of events.
+pub fn provider_pump(mut p: Provider, mut e: iroh.Endpoint) -> Result[(), Refusal] {
+    let Some(s) = p.s else {
+        return Ok(())
+    }
+    if p.done {
+        return Ok(())
+    }
+    // The header buffer holds one byte past the longest header, so extra bytes show.
+    while p.size == None && !p.fin_in {
+        let before = list.len(p.head)
+        p.fin_in = iroh.read(mut e, p.c, s, mut p.head) ?=> |_| StreamFailed
+        let parsed = parse_request(p.head) ?=> Header
+        match parsed {
+            Some((request, used)) => {
+                let size = match request {
+                    Download(Size(n)) => n,
+                    other => return Error(Unsupported(other)),
+                }
+                if size > p.limit {
+                    return Error(TooLarge(size))
+                }
+                if list.len(p.head) > used {
+                    return Error(Extra)
+                }
+                p.size = Some(size)
+            },
+            None => {
+                if p.fin_in {
+                    return Error(Incomplete)
+                }
+                if list.len(p.head) == before {
+                    return Ok(())
+                }
+            },
+        }
+    }
+    let Some(size) = p.size else {
+        return Error(Incomplete)
+    }
+    while !p.fin_in {
+        list.clear(mut p.head)
+        p.fin_in = iroh.read(mut e, p.c, s, mut p.head) ?=> |_| StreamFailed
+        if list.len(p.head) > 0 {
+            return Error(Extra)
+        }
+        if !p.fin_in {
+            break
+        }
+    }
+    if p.fin_in && !p.fin_out {
+        p.early_fin = true
+    }
+    while !p.fin_out {
+        let k = order.min(CHUNK, size - p.sent)
+        let last = p.sent + k == size
+        let n = iroh.write(mut e, p.c, s, list.slice(p.fill, 0, k), last) ?=> |_| StreamFailed
+        p.sent += n
+        if n < k {
+            break
+        }
+        p.fin_out = last
+    }
+    Ok(())
+}
+
+pub type FetchError: key =
+    Body(BodyError)
+    | ResponseReset(u64)
+    | RequestStopped(u64)
+    /// The provider opened a stream; the protocol has it open none.
+    | ProviderOpened
+    | EarlyResponse
+    /// The connection closed before the transfer: the application code, or None.
+    | ClosedEarly(Option[u64])
+    /// The stream refused a read or write.
+    | Transport
+
+/// The fetcher's side: one download of `size` bytes over one stream.
+pub opaque type Fetcher {
+    c: quic.ConnectionHandle,
+    size: u64,
+    s: Option[quic.StreamId],
+    header: Bytes,
+    header_sent: u64,
+    buf: Bytes,
+    got: u64,
+    fin_in: bool,
+    fin_out: bool,
+    acked: bool
+}
+
+pub fn fetcher(c: quic.ConnectionHandle, size: u64) -> Fetcher {
+    Fetcher(
+        c: c,
+        size: size,
+        s: None,
+        header: download_request(size),
+        header_sent: 0,
+        buf: list.with_capacity(CHUNK),
+        got: 0,
+        fin_in: false,
+        fin_out: false,
+        acked: false,
+    )
+}
+
+/// Payload bytes received and checked so far.
+pub fn fetcher_got(f: Fetcher) -> u64 {
+    f.got
+}
+
+/// Whether the whole payload arrived and was checked, and the provider acknowledged this
+/// side's FIN: the connection can close with GRACEFUL_CLOSE.
+pub fn fetcher_ready(f: Fetcher) -> bool {
+    f.fin_in && f.fin_out && f.acked
+}
+
+/// Whether this side's FIN is queued.
+pub fn fetcher_finished(f: Fetcher) -> bool {
+    f.fin_out
+}
+
+pub fn fetcher_event(mut f: Fetcher, ev: quic.Event) -> Result[(), FetchError] {
+    match ev {
+        Opened(c: c, s: s, ..) if c == f.c && f.s != Some(s) => return Error(ProviderOpened),
+        Readable(c: c, early_data: early, ..) if c == f.c && early => return Error(EarlyResponse),
+        Acked(c, s) if c == f.c && f.s == Some(s) && f.fin_out => {
+            f.acked = true
+        },
+        Reset(c: c, s: s, code: code, ..) if c == f.c && f.s == Some(s) => {
+            return Error(ResponseReset(code))
+        },
+        Stopped(c: c, s: s, code: code, ..) if c == f.c && f.s == Some(s) => {
+            return Error(RequestStopped(code))
+        },
+        Closed(c, reason) if c == f.c => return Error(ClosedEarly(close_code(reason))),
+        _ => (),
+    }
+    Ok(())
+}
+
+/// Opens the stream, writes the header, checks what has arrived and finishes this side once
+/// the provider's FIN closes a complete, correct payload.
+pub fn fetcher_pump(mut f: Fetcher, mut e: iroh.Endpoint) -> Result[(), FetchError] {
+    let s = match f.s {
+        Some(s) => s,
+        None => {
+            let s = iroh.open(mut e, f.c, true) ?=> |_| Transport
+            f.s = Some(s)
+            s
+        },
+    }
+    let h = list.len(f.header)
+    if f.header_sent < h {
+        let n = iroh.write(mut e, f.c, s, list.slice(f.header, f.header_sent, h), false) ?=> |_| Transport
+        f.header_sent += n
+    }
+    while !f.fin_in {
+        list.clear(mut f.buf)
+        f.fin_in = iroh.read(mut e, f.c, s, mut f.buf) ?=> |_| Transport
+        if let Error(b) = check_chunk(f.got, f.buf, f.size) {
+            let _ = iroh.stop(mut e, f.c, s, REFUSED)
+            return Error(Body(b))
+        }
+        f.got += list.len(f.buf)
+        if list.len(f.buf) == 0 {
+            break
+        }
+    }
+    if !f.fin_in {
+        return Ok(())
+    }
+    if f.got < f.size {
+        return Error(Body(Short(f.got)))
+    }
+    if !f.fin_out && f.header_sent == h {
+        let _ = iroh.write(mut e, f.c, s, b"", true) ?=> |_| Transport
+        f.fin_out = true
+    }
+    Ok(())
+}

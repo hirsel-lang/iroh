@@ -1,0 +1,384 @@
+// A size-bounded download peer for iroh's transfer protocol on explicit UDP addresses:
+//   id                                   prints the endpoint id of the granted key.
+//   provide BIND ALLOW_ID                admits only ALLOW_ID, serves its one download and
+//                                        waits for its close.
+//   fetch BIND PROVIDER_ID ADDR SIZE     downloads SIZE bytes, checks each, finishes its side
+//                                        after the provider's FIN and closes with code 1.
+// The identity is the Ed25519 key whose 32-byte seed the run grants as `key`. stdout
+// carries the id, then the bound address. Progress and errors go to stderr. The seed and
+// the private key never leave their Secret.
+const SECOND: u64 = 1000000000
+
+/// How long the provider waits for the admitted fetcher to connect.
+const ACCEPT_WAIT: u64 = 300 * SECOND
+
+/// How long a handshake plus one transfer may take once dialed or accepted.
+const EXCHANGE_WAIT: u64 = 120 * SECOND
+
+/// How long a finished endpoint keeps answering with its close before exit.
+const DRAIN_WAIT: u64 = SECOND
+
+/// The longest single wait inside the packet loop.
+const TICK: u64 = 100000000
+
+type Failure = Failure(String)
+
+fn say(err: Stderr, text: String) waits {
+    let _ = stderr.write_line(err, text)
+}
+
+fn reason_text(reason: Option[u64]) -> String {
+    match reason {
+        Some(code) => "application close \(code)",
+        None => "a transport error or timeout",
+    }
+}
+
+fn header_text(e: transfer.HeaderError) -> String {
+    match e {
+        BadLength(n) => "a header length of \(n)",
+        Variant(field, value) => "an unknown discriminant \(value) in field \(field)",
+        Varint => "a malformed varint",
+        Truncated => "a header that ends inside the request",
+        Trailing(n) => "\(n) bytes after the request inside the header",
+    }
+}
+
+fn refusal_text(r: transfer.Refusal) -> String {
+    match r {
+        Header(e) => "the request has \(header_text(e))",
+        Unsupported(Upload) => "the fetcher asked to upload; only downloads are served",
+        Unsupported(_) => "the fetcher asked for a download bounded by time; only sizes are served",
+        TooLarge(n) => "the fetcher asked for \(n) bytes, above 1 GiB",
+        Extra => "the fetcher sent bytes after its request",
+        Incomplete => "the fetcher finished its stream inside the request header",
+        Unidirectional => "the fetcher sent its request on a unidirectional stream",
+        ServerOpened => "the request came on a stream this side opened",
+        SecondStream => "the fetcher opened a second stream",
+        EarlyData => "the fetcher sent early data",
+        StreamReset(code) => "the fetcher reset its stream with code \(code)",
+        ReadStopped(code) => "the fetcher stopped reading with code \(code)",
+        Ended(code) => "the connection ended before a graceful close: \(reason_text(code))",
+        StreamFailed => "the stream could not be read or written",
+    }
+}
+
+fn fetch_text(e: transfer.FetchError) -> String {
+    match e {
+        Body(Corrupt(at)) => "the payload byte at \(at) is not 0xab",
+        Body(Long(n)) => "the payload ran on to \(n) bytes",
+        Body(Short(n)) => "the payload ended after \(n) bytes",
+        ResponseReset(code) => "the provider reset its stream with code \(code)",
+        RequestStopped(code) => "the provider stopped reading with code \(code)",
+        ProviderOpened => "the provider opened a stream",
+        EarlyResponse => "the provider sent early data",
+        ClosedEarly(code) => "the connection ended before the transfer: \(reason_text(code))",
+        Transport => "the stream could not be opened, read or written",
+    }
+}
+
+fn words(a: Args) -> List[String] {
+    let n = args.len(a)
+    let mut out: List[String] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut out, clone(option.unwrap(args.get(a, i))))
+    }
+    take out
+}
+
+fn bind(n: Net, at: Addr) -> Result[(UdpSocket, Addr), Failure] waits {
+    match host.udp_bind(n, at, net.udp_defaults()) {
+        Ok((take socket, bound)) => Ok((take socket, bound)),
+        Error(e) => {
+            let mut line = string.from("cannot bind UDP: ")
+            std.net.push_error(mut line, e, UdpBind, at)
+            Error(Failure(take line))
+        },
+    }
+}
+
+/// One pass of the packet loop, waiting at most TICK and never past `deadline`. A socket
+/// error that waiting cannot clear ends the run; any other is reported once and slept out.
+fn step(
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut socket: UdpSocket,
+    mut events: List[quic.Event],
+    deadline: u64,
+    mut warned: bool,
+    err: Stderr,
+) -> Result[(), Failure] waits {
+    list.clear(mut events)
+    let until = order.min(deadline, host.mono_ns(clock) + TICK)
+    match iroh.drive(mut e, clock, mut socket, mut events, until) {
+        Ok(()) => Ok(()),
+        Error(Net(n)) => {
+            if cli.fatal(n) {
+                return Error(Failure("the socket failed: \(cli.net_error_name(n))"))
+            }
+            if !warned {
+                say(err, "a transient socket error; still waiting")
+                warned = true
+            }
+            host.sleep_until(clock, until)
+            Ok(())
+        },
+        Error(_) => Error(Failure("the endpoint failed while driving the socket")),
+    }
+}
+
+/// Keeps the endpoint answering for DRAIN_WAIT so a queued close reaches the peer.
+fn drain(mut e: iroh.Endpoint, clock: Clock, mut socket: UdpSocket, err: Stderr) waits {
+    let mut events: List[quic.Event] = list.new()
+    let mut warned = true
+    let deadline = host.mono_ns(clock) + DRAIN_WAIT
+    while host.mono_ns(clock) < deadline {
+        if let Error(_) = step(mut e, clock, mut socket, mut events, deadline, mut warned, err) {
+            return
+        }
+    }
+}
+
+/// Checks that the transport admitted `c` for `peer` on this protocol.
+fn admitted_as(e: iroh.Endpoint, c: quic.ConnectionHandle, alpn: String, peer: Bytes) -> Result[(), Failure] {
+    if alpn != transfer.ALPN {
+        return Error(Failure("the transport admitted ALPN \(alpn)"))
+    }
+    match iroh.peer(e, c) {
+        Some(p) => if p != peer {
+            return Error(Failure("the transport admitted another peer, \(cli.id_text(p))"))
+        },
+        None => return Error(Failure("the transport admitted a peer without a key")),
+    }
+    Ok(())
+}
+
+/// The provider: one admitted fetcher, one download, then the fetcher's close.
+fn provide(
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut socket: UdpSocket,
+    allow: Bytes,
+    err: Stderr,
+) -> Result[(), Failure] waits {
+    if let Error(_) = iroh.allow(mut e, allow) {
+        return Error(Failure("the endpoint refused the allowed id as an inbound grant"))
+    }
+    say(err, "waiting for \(cli.id_text(allow))")
+    let mut events: List[quic.Event] = list.new()
+    let mut warned = false
+    let mut deadline = host.mono_ns(clock) + ACCEPT_WAIT
+    let mut started = 0u64
+    let mut serving: Option[transfer.Provider] = None
+    while true {
+        if let Error(f) = step(mut e, clock, mut socket, mut events, deadline, mut warned, err) {
+            if let Some(p) = serving {
+                iroh.close(mut e, transfer.provider_conn(p), transfer.REFUSED)
+            }
+            return Error(f)
+        }
+        for event in events {
+            if let Connected(c: c, alpn: alpn) = event {
+                if let Some(_) = serving {
+                    iroh.close(mut e, c, transfer.REFUSED)
+                    say(err, "refused a second connection")
+                    continue
+                }
+                if let Error(f) = admitted_as(e, c, alpn, allow) {
+                    iroh.close(mut e, c, transfer.REFUSED)
+                    return Error(f)
+                }
+                serving = Some(transfer.provider(c, cli.MAX_SIZE))
+                started = host.mono_ns(clock)
+                deadline = started + EXCHANGE_WAIT
+                say(err, "accepted \(cli.id_text(allow))")
+                continue
+            }
+            if let Some(mut p) = serving {
+                match transfer.provider_event(mut p, event) {
+                    Ok(true) => {
+                        let ms = (host.mono_ns(clock) - started) / 1000000
+                        say(
+                            err,
+                            "uploaded \(transfer.provider_sent(p)) bytes in \(ms) ms; the fetcher closed with code 1",
+                        )
+                        return Ok(())
+                    },
+                    Ok(false) => (),
+                    Error(r) => {
+                        iroh.close(mut e, transfer.provider_conn(p), transfer.REFUSED)
+                        return Error(Failure(refusal_text(r)))
+                    },
+                }
+            }
+        }
+        if let Some(mut p) = serving {
+            let had = transfer.provider_size(p)
+            if let Error(r) = transfer.provider_pump(mut p, mut e) {
+                iroh.close(mut e, transfer.provider_conn(p), transfer.REFUSED)
+                return Error(Failure(refusal_text(r)))
+            }
+            if had == None {
+                if let Some(n) = transfer.provider_size(p) {
+                    say(err, "serving a download of \(n) bytes")
+                }
+            }
+        }
+        if host.mono_ns(clock) >= deadline {
+            return match serving {
+                None => Error(Failure("the allowed fetcher did not connect within 300 s")),
+                Some(p) => {
+                    iroh.close(mut e, transfer.provider_conn(p), transfer.REFUSED)
+                    Error(Failure("the transfer did not finish within 120 s"))
+                },
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The fetcher: one download of `size` bytes, every byte checked, then a graceful close.
+fn fetch(
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut socket: UdpSocket,
+    to: Addr,
+    peer: Bytes,
+    size: u64,
+    err: Stderr,
+) -> Result[(), Failure] waits {
+    let start = host.mono_ns(clock)
+    let c = match iroh.dial(mut e, start, to, peer) {
+        Ok(c) => c,
+        Error(_) => return Error(Failure("the endpoint could not dial \(cli.addr_text(to))")),
+    }
+    say(err, "dialing \(cli.addr_text(to))")
+    let mut events: List[quic.Event] = list.new()
+    let mut warned = false
+    let deadline = start + EXCHANGE_WAIT
+    let mut job: Option[transfer.Fetcher] = None
+    while true {
+        if let Error(f) = step(mut e, clock, mut socket, mut events, deadline, mut warned, err) {
+            iroh.close(mut e, c, transfer.REFUSED)
+            return Error(f)
+        }
+        for event in events {
+            if let Connected(c: rc, alpn: alpn) = event {
+                if rc != c {
+                    continue
+                }
+                if let Error(f) = admitted_as(e, c, alpn, peer) {
+                    iroh.close(mut e, c, transfer.REFUSED)
+                    return Error(f)
+                }
+                let ms = (host.mono_ns(clock) - start) / 1000000
+                say(err, "connected to \(cli.id_text(peer)) in \(ms) ms")
+                job = Some(transfer.fetcher(c, size))
+                continue
+            }
+            if let Some(mut f) = job {
+                if let Error(x) = transfer.fetcher_event(mut f, event) {
+                    iroh.close(mut e, c, transfer.REFUSED)
+                    return Error(Failure(fetch_text(x)))
+                }
+            } else if let Closed(rc, _) = event {
+                if rc == c {
+                    return Error(Failure("no connection to the provider"))
+                }
+            }
+        }
+        if let Some(mut f) = job {
+            if let Error(x) = transfer.fetcher_pump(mut f, mut e) {
+                iroh.close(mut e, c, transfer.REFUSED)
+                return Error(Failure(fetch_text(x)))
+            }
+            if transfer.fetcher_ready(f) {
+                iroh.close(mut e, c, transfer.GRACEFUL_CLOSE)
+                let ms = (host.mono_ns(clock) - start) / 1000000
+                say(err, "downloaded and checked \(transfer.fetcher_got(f)) bytes in \(ms) ms")
+                return Ok(())
+            }
+        }
+        if host.mono_ns(clock) >= deadline {
+            iroh.close(mut e, c, transfer.REFUSED)
+            return Error(Failure(
+                match job {
+                    Some(_) => "the transfer did not finish within 120 s",
+                    None => "no handshake with the provider within 120 s",
+                },
+            ))
+        }
+    }
+    Ok(())
+}
+
+pub fn main(
+    a: Args,
+    n: Net,
+    clock: Clock,
+    r: Random,
+    key: Secret,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let mode = match cli.parse(words(a)) {
+        Ok(m) => m,
+        Error(u) => {
+            say(err, cli.usage_text(u))
+            say(err, cli.USAGE)
+            return Error(Exit(status: 2))
+        },
+    }
+    let (signing, public) = match transfer.identity(key) {
+        Ok((take k, p)) => (take k, p),
+        Error(_) => {
+            say(err, "the granted key is not a 32-byte Ed25519 seed with the seed(ed25519) use")
+            return Error(Exit(status: 1))
+        },
+    }
+    let mut e = match iroh.from_key(r, transfer.ALPN, take signing, public) {
+        Ok(e) => e,
+        Error(_) => {
+            say(err, "the endpoint could not be created")
+            return Error(Exit(status: 1))
+        },
+    }
+    let own = iroh.id(e)
+    let _ = stdout.write_line(out, cli.id_text(own))
+    let at = match mode {
+        Id => return Ok(()),
+        Provide(bind: b, ..) => b,
+        Fetch(bind: b, ..) => b,
+    }
+    let mut socket = match bind(n, at) {
+        Ok((take s, bound)) => {
+            let _ = stdout.write_line(out, cli.addr_text(bound))
+            take s
+        },
+        Error(Failure(text)) => {
+            say(err, text)
+            return Error(Exit(status: 1))
+        },
+    }
+    let outcome = match mode {
+        Id => Ok(()),
+        Provide(allow: allow, ..) => if allow == own {
+            Error(Failure("the allowed id is this endpoint's own id"))
+        } else {
+            provide(mut e, clock, mut socket, allow, err)
+        },
+        Fetch(provider: p, to: to, size: size, ..) => if p == own {
+            Error(Failure("the provider id is this endpoint's own id"))
+        } else {
+            fetch(mut e, clock, mut socket, to, p, size, err)
+        },
+    }
+    drain(mut e, clock, mut socket, err)
+    match outcome {
+        Ok(()) => Ok(()),
+        Error(Failure(text)) => {
+            say(err, text)
+            Error(Exit(status: 1))
+        },
+    }
+}
