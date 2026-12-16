@@ -1,0 +1,149 @@
+// Shared drivers for the laws: a hub endpoint with peers joined over in-memory wires on a
+// virtual clock, and pairs of endpoints over real loopback UDP sockets.
+
+const MS: u64 = 1000000
+
+const SECOND: u64 = 1000000000
+
+/// Virtual time starts here, so no deadline is ever zero.
+const EPOCH: u64 = 1000000000
+
+type Peer {
+    e: iroh.Endpoint,
+    addr: Addr,
+    up: iroh.Wire,
+    down: iroh.Wire,
+    events: List[quic.Event]
+}
+
+type Hub {
+    e: iroh.Endpoint,
+    addr: Addr,
+    events: List[quic.Event],
+    peers: List[Peer],
+    now: u64
+}
+
+fn hub(take e: iroh.Endpoint, port: u16) -> Hub {
+    Hub(e: take e, addr: std.net.localhost(port), events: list.new(), peers: list.new(), now: EPOCH)
+}
+
+/// Join `e` at `port`; returns its index.
+fn join(mut h: Hub, take e: iroh.Endpoint, port: u16) -> u64 {
+    list.push(
+        mut h.peers,
+        Peer(
+            e: take e,
+            addr: std.net.localhost(port),
+            up: iroh.wire(iroh.WIRE_BATCH, 1452),
+            down: iroh.wire(iroh.WIRE_BATCH, 1452),
+            events: list.new(),
+        ),
+    )
+    list.len(h.peers) - 1
+}
+
+fn earliest(a: Option[u64], b: Option[u64]) -> Option[u64] {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(order.min(x, y)),
+        (Some(x), None) => Some(x),
+        (None, y) => y,
+    }
+}
+
+/// One round: run due timers everywhere, then move one batch each way between the hub and
+/// every peer. When nothing moved, the clock jumps to the earliest deadline. Events append
+/// to each endpoint's list for the caller to consume.
+fn round(mut h: Hub) {
+    iroh.tick(mut h.e, h.now, mut h.events)
+    // Peers leave the list while they run, so each is a local whose fields lend apart.
+    let mut out: List[Peer] = list.with_capacity(list.len(h.peers))
+    while let Some(take p) = list.pop(mut h.peers) {
+        list.push(mut out, take p)
+    }
+    let mut moved = 0u64
+    let mut next: Option[u64] = None
+    while let Some(take p) = list.pop(mut out) {
+        let mut p = take p
+        iroh.tick(mut p.e, h.now, mut p.events)
+        let (k, at) = iroh.pass(mut p.up, mut p.e, p.addr, mut h.e, h.addr, h.now, mut h.events)
+        moved += k
+        next = earliest(next, at)
+        let (k2, at2) = iroh.pass(mut p.down, mut h.e, h.addr, mut p.e, p.addr, h.now, mut p.events)
+        moved += k2
+        next = earliest(next, at2)
+        list.push(mut h.peers, take p)
+    }
+    if moved == 0 {
+        h.now = match next {
+            Some(at) if at > h.now => at,
+            _ => h.now + MS,
+        }
+    }
+}
+
+/// Byte i of stream `tag`'s payload: varies with both, so a swapped or shifted stream shows.
+fn pattern(tag: u64, n: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut b, int.narrow((i * 31 + tag * 131 + 7) & 0xff))
+    }
+    take b
+}
+
+fn connected_handle(events: List[quic.Event]) -> Option[quic.ConnectionHandle] {
+    for ev in events {
+        if let Connected(c: c, ..) = ev {
+            return Some(c)
+        }
+    }
+    None
+}
+
+fn closed_reason(events: List[quic.Event], c: quic.ConnectionHandle) -> Option[quic.CloseReason] {
+    for ev in events {
+        if let Closed(h, reason) = ev {
+            if h == c {
+                return Some(clone(reason))
+            }
+        }
+    }
+    None
+}
+
+/// Events of every kind for connection `c`.
+fn count_for(events: List[quic.Event], c: quic.ConnectionHandle) -> u64 {
+    let mut n = 0u64
+    for ev in events {
+        if iroh_handle(ev) == c {
+            n += 1
+        }
+    }
+    n
+}
+
+fn iroh_handle(ev: quic.Event) -> quic.ConnectionHandle {
+    match ev {
+        Connected(c: c, ..) => c,
+        Opened(c: c, ..) => c,
+        Readable(c: c, ..) => c,
+        EarlyDataRejected(c) => c,
+        Writable(c, _) => c,
+        Acked(c, _) => c,
+        Reset(c: c, ..) => c,
+        Stopped(c: c, ..) => c,
+        Datagram(c: c, ..) => c,
+        DatagramRoomChanged(c: c, ..) => c,
+        Closed(c, _) => c,
+    }
+}
+
+/// A UDP socket on loopback (IPv4 or IPv6) and the address it bound.
+fn bind(n: Net, v6: bool) -> (UdpSocket, Addr) waits {
+    let at = if v6 {
+        std.net.localhost_v6(0)
+    } else {
+        std.net.localhost(0)
+    }
+    result.unwrap(host.udp_bind(n, at, net.udp_defaults()))
+}

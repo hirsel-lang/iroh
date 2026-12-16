@@ -1,0 +1,183 @@
+// Identity and admission: which keys may take which role, and what an unadmitted or revoked
+// connection can still reach.
+
+const ALPN: String = "hirsel/admission-law/1"
+
+fn key(r: Random, uses: String) -> (Secret, Bytes) {
+    let mut public: Bytes = list.with_capacity(32)
+    let k = result.unwrap(secret.sign_key(Ed25519, r, uses, mut public))
+    (take k, take public)
+}
+
+/// bug: A key's uses do not bound its roles: a serve-only key dials, a sign-only key
+/// accepts, or a key is paired with another key's public bytes.
+/// oracle: TLS-5 uses: `tls_serve` serves, `sign(ed25519)` signs the client proof.
+@test
+fn key_uses_bound_roles(r: Random) {
+    let (serve_only, serve_public) = key(r, "sign(ed25519) tls_serve")
+    let narrowed = result.unwrap(secret.narrow(serve_only, "tls_serve"))
+    let mut listener = result.unwrap(iroh.from_key(r, ALPN, take narrowed, serve_public))
+    assert(iroh.id(listener) == serve_public)
+    let (_, stranger) = key(r, "sign(ed25519)")
+    result.unwrap(iroh.allow(mut listener, stranger))
+    if let Error(Role) = iroh.dial(mut listener, EPOCH, std.net.localhost(4433), stranger) {} else {
+        fail("a serve-only key dialed")
+    }
+    let (sign_only, sign_public) = key(r, "sign(ed25519)")
+    let mut dialer = result.unwrap(iroh.from_key(r, ALPN, take sign_only, sign_public))
+    if let Error(Role) = iroh.allow(mut dialer, stranger) {} else {
+        fail("a key that cannot serve accepted an inbound grant")
+    }
+    let (both, _) = key(r, "sign(ed25519) tls_serve")
+    if let Error(KeyMismatch) = iroh.from_key(r, ALPN, take both, stranger) {} else {
+        fail("a key was accepted under another key's ID")
+    }
+    let (other, other_public) = key(r, "sign(ed25519) tls_serve")
+    if let Error(InvalidId) = iroh.from_key(r, ALPN, take other, list.slice(other_public, 0, 31)) {} else {
+        fail("a 31-byte ID was accepted")
+    }
+}
+
+/// bug: A dialed handle serves streams, a route or a peer ID before the peer has proven
+/// the named key.
+/// oracle: Nothing has been sent yet, so no proof exists.
+@test
+fn pending_dial_has_no_operations(r: Random) {
+    let mut a = result.unwrap(iroh.create(r, ALPN))
+    let b = result.unwrap(iroh.create(r, ALPN))
+    let c = result.unwrap(iroh.dial(mut a, EPOCH, std.net.localhost(4433), iroh.id(b)))
+    if let Error(NotAdmitted) = iroh.open(mut a, c, true) {} else {
+        fail("a pending dial opened a stream")
+    }
+    let mut out: Bytes = list.with_capacity(16)
+    if let Error(NotAdmitted) = iroh.read(mut a, c, quic.StreamId(0), mut out) {} else {
+        fail("a pending dial read a stream")
+    }
+    if let Error(NotAdmitted) = iroh.send_datagram(mut a, c, b"x") {} else {
+        fail("a pending dial sent a datagram")
+    }
+    assert(iroh.peer(a, c) == None && iroh.route(a, c) == None)
+    assert(iroh.datagram_room(a, c) == 0)
+}
+
+/// A hub that accepts the first two of three peers and dialed by all three.
+fn three_peers(r: Random) -> Hub {
+    let mut h = hub(result.unwrap(iroh.create(r, ALPN)), 4000)
+    for i in 0u64 .. 3 {
+        let p = result.unwrap(iroh.create(r, ALPN))
+        if i < 2 {
+            result.unwrap(iroh.allow(mut h.e, iroh.id(p)))
+        }
+        let _ = join(mut h, take p, int.narrow(4001 + i))
+    }
+    for i in 0u64 .. 3 {
+        let to = h.addr
+        let id = iroh.id(h.e)
+        let _ = result.unwrap(iroh.dial(mut h.peers[i].e, h.now, to, id))
+    }
+    h
+}
+
+/// bug: A refused peer's datagrams or streams reach the hub's application, or one
+/// peer's revocation closes another's connection.
+/// oracle: Grants name peers 0 and 1; peer 2 has none, and only peer 0 is denied later.
+@test
+fn refusal_and_revocation_isolate_peers(r: Random) {
+    let mut h = three_peers(r)
+    let mut sent = false
+    let mut admitted: List[(quic.ConnectionHandle, Bytes)] = list.new()
+    let mut delivered: List[Bytes] = list.new()
+    for _ in 0u64 .. 2000 {
+        round(mut h)
+        for ev in h.events {
+            match ev {
+                Connected(c: c, ..) => {
+                    list.push(mut admitted, (c, option.unwrap(iroh.peer(h.e, c))))
+                },
+                Datagram(c: c, data: data, ..) => {
+                    list.push(mut delivered, clone(quic.payload_bytes(data)))
+                    let _ = c
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut h.events)
+        if !sent {
+            let mut ready = 0u64
+            for i in 0u64 .. 3 {
+                if let Some(_) = connected_handle(h.peers[i].events) {
+                    ready += 1
+                }
+            }
+            if ready == 3 {
+                // Each peer, including the refused one whose own handshake completed, sends
+                // a datagram naming itself.
+                for i in 0u64 .. 3 {
+                    let c = option.unwrap(connected_handle(h.peers[i].events))
+                    let mut d = b"from "
+                    list.push(mut d, int.narrow(48 + i))
+                    let _ = iroh.send_datagram(mut h.peers[i].e, c, take d)
+                }
+                sent = true
+            }
+        }
+        if sent && list.len(delivered) == 2 && iroh.refused(h.e) == 1 {
+            break
+        }
+    }
+    assert(list.len(admitted) == 2)
+    assert(iroh.refused(h.e) == 1)
+    for d in delivered {
+        assert(d == b"from 0" || d == b"from 1")
+    }
+    assert(list.len(delivered) == 2)
+    // Peer 2 learns of its refusal; peers 0 and 1 stay connected.
+    let refused = option.unwrap(connected_handle(h.peers[2].events))
+    match closed_reason(h.peers[2].events, refused) {
+        Some(Application(code: code)) if code == iroh.REFUSED => (),
+        _ => fail("the refused peer saw no REFUSED close"),
+    }
+    let denied_id = iroh.id(h.peers[0].e)
+    let kept = option.unwrap(connected_handle(h.peers[1].events))
+    assert(iroh.deny(mut h.e, denied_id, 7) == 1)
+    assert(!iroh.allowed(h.e, denied_id))
+    for i in 0u64 .. 2 {
+        list.clear(mut h.peers[i].events)
+    }
+    let mut peer0_closed = false
+    for _ in 0u64 .. 200 {
+        round(mut h)
+        for ev in h.peers[0].events {
+            if let Closed(_, Application(code: 7)) = ev {
+                peer0_closed = true
+            }
+        }
+        if peer0_closed {
+            break
+        }
+    }
+    assert(peer0_closed)
+    assert(iroh.connections(h.e) == 1)
+    // Peer 1's connection still carries data to the hub's application.
+    list.clear(mut h.events)
+    let _ = result.unwrap(iroh.send_datagram(mut h.peers[1].e, kept, b"still here"))
+    let mut heard = false
+    for _ in 0u64 .. 50 {
+        round(mut h)
+        for ev in h.events {
+            if let Datagram(data: data, ..) = ev {
+                assert(quic.payload_bytes(data) == b"still here")
+                heard = true
+            }
+        }
+        if heard {
+            break
+        }
+    }
+    assert(heard)
+    for ev in h.peers[1].events {
+        if let Closed(..) = ev {
+            fail("revoking peer 0 closed peer 1")
+        }
+    }
+}

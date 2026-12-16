@@ -1,0 +1,277 @@
+// Content transfer between admitted endpoints over in-memory wires: digest-verified blocks
+// under per-peer read grants, abandoned requests, and many concurrent streams.
+
+const KIB: u64 = 1024
+
+type Job {
+    peer: u64,
+    digest: Bytes,
+    max: u64,
+    f: Option[iroh.Fetch],
+    out: Option[Result[iroh.Fetched, iroh.FetchFailure]]
+}
+
+fn job(peer: u64, d: Bytes, max: u64) -> Job {
+    Job(peer: peer, digest: clone(d), max: max, f: None, out: None)
+}
+
+/// One round, then the block server consumes the hub's events and answers.
+fn block_round(mut h: Hub, mut srv: iroh.BlockServer, b: iroh.Blocks) {
+    round(mut h)
+    let evs = replace(mut h.events, list.new())
+    for ev in evs {
+        iroh.block_event(mut srv, mut h.e, ev)
+    }
+    iroh.block_pump(mut srv, mut h.e, b)
+}
+
+/// Step every unfinished job once its peer is connected. Returns the number unfinished.
+fn step_jobs(mut h: Hub, mut jobs: List[Job]) -> u64 {
+    let mut pending = 0u64
+    for j in 0u64 .. list.len(jobs) {
+        if let Some(_) = jobs[j].out {
+            continue
+        }
+        pending += 1
+        let i = jobs[j].peer
+        let mut f = match replace(mut jobs[j].f, None) {
+            Some(take f) => take f,
+            None => match connected_handle(h.peers[i].events) {
+                Some(c) => iroh.fetch(c, jobs[j].digest, jobs[j].max),
+                None => continue,
+            },
+        }
+        match iroh.fetch_step(mut f, mut h.peers[i].e) {
+            Ok(None) => {
+                jobs[j].f = Some(take f)
+            },
+            Ok(Some(take x)) => {
+                jobs[j].out = Some(Ok(take x))
+            },
+            Error(take err) => {
+                jobs[j].out = Some(Error(take err))
+            },
+        }
+    }
+    pending
+}
+
+fn run_jobs(mut h: Hub, mut srv: iroh.BlockServer, b: iroh.Blocks, mut jobs: List[Job]) {
+    for _ in 0u64 .. 20000 {
+        block_round(mut h, mut srv, b)
+        if step_jobs(mut h, mut jobs) == 0 {
+            return
+        }
+    }
+    fail("fetches did not finish")
+}
+
+fn expect_block(j: Job, want: Bytes) {
+    match j.out {
+        Some(Ok(Block(data))) => assert(data == want),
+        _ => fail("a granted fetch did not return its block"),
+    }
+}
+
+fn expect_denied(j: Job) {
+    if let Some(Ok(Denied)) = j.out {} else {
+        fail("an ungranted fetch was not denied")
+    }
+}
+
+/// A block hub whose peers 0 and 1 are admitted and peer 2 is not.
+fn block_hub(r: Random) -> Hub {
+    let mut h = hub(result.unwrap(iroh.create(r, iroh.BLOCK_ALPN)), 5000)
+    for i in 0u64 .. 3 {
+        let p = result.unwrap(iroh.create(r, iroh.BLOCK_ALPN))
+        if i < 2 {
+            result.unwrap(iroh.allow(mut h.e, iroh.id(p)))
+        }
+        let _ = join(mut h, take p, int.narrow(5001 + i))
+        let to = h.addr
+        let id = iroh.id(h.e)
+        let _ = result.unwrap(iroh.dial(mut h.peers[i].e, h.now, to, id))
+    }
+    h
+}
+
+/// bug: A read grant leaks across peers or blocks, a revoked grant still reads, a denial
+/// reveals whether the block exists, a transfer arrives truncated, reordered or with a
+/// wrong digest, or a refused peer's requests reach the server.
+/// oracle: The blocks are generated here; their SHA-256 comes from std, not the server.
+@test
+fn granted_peer_reads_verified_blocks(r: Random) {
+    let mut h = block_hub(r)
+    let mut b = iroh.blocks(4 * KIB * KIB)
+    let big = pattern(1, 200 * KIB + 13)
+    let a = result.unwrap(iroh.put(mut b, clone(big)))
+    let e = result.unwrap(iroh.put(mut b, list.new()))
+    let other = result.unwrap(iroh.put(mut b, pattern(2, 777)))
+    let absent = iroh.digest(b"never stored")
+    assert(a == iroh.digest(big) && list.len(a) == iroh.DIGEST_BYTES)
+    let p0 = iroh.id(h.peers[0].e)
+    iroh.grant_read(mut b, p0, a)
+    iroh.grant_read(mut b, p0, e)
+    iroh.grant_read(mut b, p0, absent)
+    let mut srv = iroh.block_server()
+    let mut jobs: List[Job] = list.new()
+    list.push(mut jobs, job(0, a, 1 * KIB * KIB))
+    list.push(mut jobs, job(0, e, 0))
+    list.push(mut jobs, job(0, absent, KIB))
+    list.push(mut jobs, job(0, other, KIB))
+    list.push(mut jobs, job(1, a, 1 * KIB * KIB))
+    // Peer 1 has no grant at all; asking for a block that does not exist must look the
+    // same as asking for one that does.
+    list.push(mut jobs, job(1, absent, KIB))
+    run_jobs(mut h, mut srv, b, mut jobs)
+    expect_block(jobs[0], big)
+    expect_block(jobs[1], list.new())
+    if let Some(Ok(Missing)) = jobs[2].out {} else {
+        fail("a granted fetch of an absent block did not report it missing")
+    }
+    expect_denied(jobs[3])
+    expect_denied(jobs[4])
+    expect_denied(jobs[5])
+    assert(iroh.block_counts(srv) == (2, 3, 1, 0, 0))
+    assert(iroh.block_requests(srv) == 0)
+    // Peer 2 was refused: no Connected on the hub, nothing served to it.
+    assert(iroh.refused(h.e) == 1 && iroh.connections(h.e) == 2)
+    // Revocation applies to the next request.
+    iroh.revoke_read(mut b, p0, a)
+    let mut again: List[Job] = list.new()
+    list.push(mut again, job(0, a, 1 * KIB * KIB))
+    run_jobs(mut h, mut srv, b, mut again)
+    expect_denied(again[0])
+}
+
+/// bug: An abandoned request keeps server state or keeps sending, a fetch with a lower
+/// bound than the announced length buffers the block anyway, or the stream after an
+/// abandoned one replays its bytes.
+/// oracle: The 2 MiB block exceeds the 1 MiB stream window, so the server cannot have
+/// finished either response before the client gives it up.
+@test
+fn abandoned_fetches_free_server_state(r: Random) {
+    let mut h = block_hub(r)
+    let mut b = iroh.blocks(4 * KIB * KIB)
+    let big = pattern(3, 2 * KIB * KIB)
+    let small = pattern(4, 4 * KIB + 1)
+    let a = result.unwrap(iroh.put(mut b, clone(big)))
+    let s = result.unwrap(iroh.put(mut b, clone(small)))
+    let p0 = iroh.id(h.peers[0].e)
+    iroh.grant_read(mut b, p0, a)
+    iroh.grant_read(mut b, p0, s)
+    let mut srv = iroh.block_server()
+    // Connect, then send one request and never read its response.
+    let mut c: Option[quic.ConnectionHandle] = None
+    for _ in 0u64 .. 2000 {
+        block_round(mut h, mut srv, b)
+        c = connected_handle(h.peers[0].events)
+        if let Some(_) = c {
+            break
+        }
+    }
+    let mut abandoned = iroh.fetch(option.unwrap(c), a, 4 * KIB * KIB)
+    if let Ok(None) = iroh.fetch_step(mut abandoned, mut h.peers[0].e) {} else {
+        fail("a fetch finished before its request was sent")
+    }
+    for _ in 0u64 .. 2000 {
+        block_round(mut h, mut srv, b)
+        if iroh.block_requests(srv) == 1 {
+            break
+        }
+    }
+    assert(iroh.block_requests(srv) == 1)
+    iroh.fetch_cancel(mut abandoned, mut h.peers[0].e)
+    // A bound below the announced length fails at the header.
+    let mut bounded: List[Job] = list.new()
+    list.push(mut bounded, job(0, a, 64 * KIB))
+    run_jobs(mut h, mut srv, b, mut bounded)
+    match bounded[0].out {
+        Some(Error(TooLong(n))) => assert(n == 2 * KIB * KIB),
+        _ => fail("an over-bound block was not refused at its header"),
+    }
+    for _ in 0u64 .. 2000 {
+        block_round(mut h, mut srv, b)
+        if iroh.block_requests(srv) == 0 {
+            break
+        }
+    }
+    assert(iroh.block_requests(srv) == 0)
+    assert(iroh.block_counts(srv) == (0, 0, 0, 0, 2))
+    let mut next: List[Job] = list.new()
+    list.push(mut next, job(0, s, 64 * KIB))
+    run_jobs(mut h, mut srv, b, mut next)
+    expect_block(next[0], small)
+    let (found, _, _, _, cancelled) = iroh.block_counts(srv)
+    assert(found == 1 && cancelled == 2)
+}
+
+/// bug: Concurrent streams on one connection interleave, lose, or swap bytes, or the
+/// stream limit or flow-control windows stall below 32 streams in flight.
+/// oracle: Each stream carries a distinct generated pattern; every reply must be its own.
+@test
+fn thirty_two_concurrent_echo_streams(r: Random) {
+    let mut h = hub(result.unwrap(iroh.create(r, iroh.ECHO_ALPN)), 6000)
+    let p = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+    result.unwrap(iroh.allow(mut h.e, iroh.id(p)))
+    let _ = join(mut h, take p, 6001)
+    let to = h.addr
+    let id = iroh.id(h.e)
+    let _ = result.unwrap(iroh.dial(mut h.peers[0].e, h.now, to, id))
+    let mut srv = iroh.echo_server(16 * KIB)
+    let mut c: Option[quic.ConnectionHandle] = None
+    for _ in 0u64 .. 2000 {
+        round(mut h)
+        c = connected_handle(h.peers[0].events)
+        if let Some(_) = c {
+            break
+        }
+    }
+    let conn = option.unwrap(c)
+    let mut calls: List[iroh.EchoCall] = list.new()
+    let mut wants: List[Bytes] = list.new()
+    let mut total = 0u64
+    for tag in 0u64 .. 32 {
+        let msg = pattern(tag, 3000 + tag * 997)
+        total += list.len(msg)
+        list.push(mut wants, clone(msg))
+        list.push(mut calls, iroh.echo_call(conn, take msg))
+    }
+    let mut replies: List[Option[Bytes]] = list.new()
+    for _ in 0u64 .. 32 {
+        list.push(mut replies, None)
+    }
+    let mut done = 0u64
+    for _ in 0u64 .. 20000 {
+        round(mut h)
+        let evs = replace(mut h.events, list.new())
+        for ev in evs {
+            iroh.echo_event(mut srv, ev)
+        }
+        let _ = iroh.echo_pump(mut srv, mut h.e)
+        for k in 0u64 .. 32 {
+            if let Some(_) = replies[k] {
+                continue
+            }
+            match iroh.echo_step(mut calls[k], mut h.peers[0].e) {
+                Ok(Some(take reply)) => {
+                    replies[k] = Some(take reply)
+                    done += 1
+                },
+                Ok(None) => (),
+                Error(_) => fail("an echo stream failed"),
+            }
+        }
+        if done == 32 {
+            break
+        }
+    }
+    assert(done == 32)
+    for k in 0u64 .. 32 {
+        match replies[k] {
+            Some(reply) => assert(reply == wants[k]),
+            None => fail("unreachable"),
+        }
+    }
+    assert(iroh.echo_counts(srv) == (total, 32))
+}

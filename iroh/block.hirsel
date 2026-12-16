@@ -1,0 +1,440 @@
+// Bounded blocks requested by SHA-256 digest under per-peer read grants. Admission lets a
+// peer connect; a read grant lets it read one block. The client opens a bidirectional
+// stream, sends the 32-byte digest and finishes. The server answers one status byte, then
+// for FOUND the block's length as 8 big-endian bytes and the block, and finishes. A peer
+// without a grant for the digest is DENIED whether or not the block exists.
+
+pub const BLOCK_ALPN: String = "hirsel/block/1"
+
+pub const DIGEST_BYTES: u64 = 32
+
+const FOUND: u8 = 0
+
+const DENIED: u8 = 1
+
+const MISSING: u8 = 2
+
+/// Stream code for a request that is not exactly one digest.
+pub const BAD_REQUEST: u64 = 0x10
+
+/// Stream code for a request the client abandoned.
+pub const CANCELLED: u64 = 0x11
+
+/// Stream code for a response whose block left the store while it was being sent.
+pub const GONE: u64 = 0x12
+
+pub type BlockError = TooLarge(u64)
+
+/// Blocks by digest, and which peers may read which of them.
+pub opaque type Blocks {
+    blocks: Map[Bytes, Bytes],
+    reads: Map[Bytes, std.set.Set[Bytes]],
+    max_block: u64
+}
+
+pub fn blocks(max_block: u64) -> Blocks {
+    Blocks(blocks: map.new(), reads: map.new(), max_block: max_block)
+}
+
+/// The SHA-256 digest of `data`.
+pub fn digest(data: Bytes) -> Bytes {
+    let d = std.sha256.hash(data)
+    let mut out: Bytes = list.with_capacity(DIGEST_BYTES)
+    for i in 0u64 .. DIGEST_BYTES {
+        list.push(mut out, d[i])
+    }
+    take out
+}
+
+/// Whether `data` is the block `want` names.
+pub fn verify_block(want: Bytes, data: Bytes) -> bool {
+    digest(data) == want
+}
+
+/// Store a block; returns its digest.
+pub fn put(mut b: Blocks, take data: Bytes) -> Result[Bytes, BlockError] {
+    let n = list.len(data)
+    if n > b.max_block {
+        return Error(TooLarge(n))
+    }
+    let d = digest(data)
+    map.insert(mut b.blocks, clone(d), take data)
+    Ok(take d)
+}
+
+pub fn remove(mut b: Blocks, d: Bytes) -> bool {
+    match map.remove(mut b.blocks, d) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Let `peer` read the block `d` names.
+pub fn grant_read(mut b: Blocks, peer: Bytes, d: Bytes) {
+    let mut reads: std.set.Set[Bytes] = match map.remove(mut b.reads, peer) {
+        Some(take r) => take r,
+        None => std.set.new(),
+    }
+    let _ = std.set.insert(mut reads, clone(d))
+    map.insert(mut b.reads, clone(peer), take reads)
+}
+
+pub fn revoke_read(mut b: Blocks, peer: Bytes, d: Bytes) {
+    if let Some(take reads) = map.remove(mut b.reads, peer) {
+        let mut r = take reads
+        let _ = std.set.remove(mut r, d)
+        if !std.set.is_empty(r) {
+            map.insert(mut b.reads, clone(peer), take r)
+        }
+    }
+}
+
+pub fn may_read(b: Blocks, peer: Bytes, d: Bytes) -> bool {
+    match map.get(b.reads, peer) {
+        Some(s) => std.set.contains(s, d),
+        None => false,
+    }
+}
+
+type Serving {
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    request: Bytes,
+    /// Set once the request is complete: header bytes still to send, then the block.
+    header: Bytes,
+    digest: Option[Bytes],
+    header_sent: u64,
+    sent: u64,
+    answered: bool
+}
+
+/// The server half, over streams the gate has already admitted.
+pub opaque type BlockServer {
+    serving: List[Serving],
+    found: u64,
+    denied: u64,
+    missing: u64,
+    bad: u64,
+    cancelled: u64
+}
+
+pub fn block_server() -> BlockServer {
+    BlockServer(serving: list.new(), found: 0, denied: 0, missing: 0, bad: 0, cancelled: 0)
+}
+
+/// Responses by outcome: (found, denied, missing, bad requests, cancelled).
+pub fn block_counts(s: BlockServer) -> (u64, u64, u64, u64, u64) {
+    (s.found, s.denied, s.missing, s.bad, s.cancelled)
+}
+
+/// Requests in progress: the server's live per-request state.
+pub fn block_requests(s: BlockServer) -> u64 {
+    list.len(s.serving)
+}
+
+/// Track a new request stream; drop state the peer or the connection ended.
+pub fn block_event(mut srv: BlockServer, mut e: Endpoint, ev: quic.Event) {
+    match ev {
+        Opened(c: c, s: s, ..) if bidi(s) => {
+            list.push(
+                mut srv.serving,
+                Serving(
+                    c: c,
+                    s: s,
+                    request: list.with_capacity(DIGEST_BYTES + 1),
+                    header: list.new(),
+                    digest: None,
+                    header_sent: 0,
+                    sent: 0,
+                    answered: false,
+                ),
+            )
+        },
+        Stopped(c: c, s: s, ..) => {
+            if drop_serving(mut srv, Some(s), c) > 0 {
+                srv.cancelled += 1
+                let _ = reset(mut e, c, s, CANCELLED)
+            }
+        },
+        Reset(c: c, s: s, ..) => {
+            if drop_serving(mut srv, Some(s), c) > 0 {
+                srv.cancelled += 1
+                let _ = reset(mut e, c, s, CANCELLED)
+            }
+        },
+        Closed(c, _) => {
+            let _ = drop_serving(mut srv, None, c)
+        },
+        _ => (),
+    }
+}
+
+fn drop_serving(mut srv: BlockServer, s: Option[quic.StreamId], c: quic.ConnectionHandle) -> u64 {
+    let mut dropped = 0u64
+    let mut i = 0u64
+    while i < list.len(srv.serving) {
+        let hit = srv.serving[i].c == c
+            && match s {
+                Some(id) => srv.serving[i].s == id,
+                None => true,
+            }
+        if hit {
+            list.swap(mut srv.serving, i, list.len(srv.serving) - 1)
+            let _ = list.pop(mut srv.serving)
+            dropped += 1
+        } else {
+            i += 1
+        }
+    }
+    dropped
+}
+
+/// Read requests and send responses on every tracked stream.
+pub fn block_pump(mut srv: BlockServer, mut e: Endpoint, b: Blocks) {
+    let mut i = 0u64
+    while i < list.len(srv.serving) {
+        let outcome = serve(mut srv.serving[i], mut e, b)
+        match outcome {
+            Ok(Some(status)) => {
+                if status == FOUND {
+                    srv.found += 1
+                } else if status == DENIED {
+                    srv.denied += 1
+                } else {
+                    srv.missing += 1
+                }
+                list.swap(mut srv.serving, i, list.len(srv.serving) - 1)
+                let _ = list.pop(mut srv.serving)
+            },
+            Ok(None) => {
+                i += 1
+            },
+            Error(code) => {
+                if code == BAD_REQUEST {
+                    srv.bad += 1
+                }
+                let c = srv.serving[i].c
+                let s = srv.serving[i].s
+                list.swap(mut srv.serving, i, list.len(srv.serving) - 1)
+                let _ = list.pop(mut srv.serving)
+                let _ = stop(mut e, c, s, code)
+                let _ = reset(mut e, c, s, code)
+            },
+        }
+    }
+}
+
+/// Advance one request. Ok(Some(status)) once its response is fully queued with FIN;
+/// Error(code) when the stream must be abandoned with `code`.
+fn serve(mut x: Serving, mut e: Endpoint, b: Blocks) -> Result[Option[u8], u64] {
+    if !x.answered {
+        let fin = match read(mut e, x.c, x.s, mut x.request) {
+            Ok(fin) => fin,
+            Error(_) => return Error(CANCELLED),
+        }
+        if list.len(x.request) > DIGEST_BYTES {
+            return Error(BAD_REQUEST)
+        }
+        if !fin {
+            return Ok(None)
+        }
+        if list.len(x.request) != DIGEST_BYTES {
+            return Error(BAD_REQUEST)
+        }
+        let Some(who) = peer(e, x.c) else {
+            return Error(CANCELLED)
+        }
+        if !may_read(b, who, x.request) {
+            list.push(mut x.header, DENIED)
+        } else {
+            match map.get(b.blocks, x.request) {
+                Some(data) => {
+                    list.push(mut x.header, FOUND)
+                    list.put_word_be(mut x.header, list.len(data))
+                    x.digest = Some(clone(x.request))
+                },
+                None => list.push(mut x.header, MISSING),
+            }
+        }
+        x.answered = true
+    }
+    let n = list.len(x.header)
+    let data_len = match x.digest {
+        Some(d) => match map.get(b.blocks, d) {
+            Some(data) => list.len(data),
+            None => return Error(GONE),
+        },
+        None => 0,
+    }
+    if x.header_sent < n {
+        let last = data_len == 0
+        let k = match write(mut e, x.c, x.s, list.slice(x.header, x.header_sent, n), last) {
+            Ok(k) => k,
+            Error(_) => return Error(CANCELLED),
+        }
+        x.header_sent += k
+        if x.header_sent < n {
+            return Ok(None)
+        }
+        if last {
+            return Ok(Some(x.header[0]))
+        }
+    }
+    let Some(d) = x.digest else {
+        return Ok(Some(x.header[0]))
+    }
+    let Some(data) = map.get(b.blocks, d) else {
+        return Error(GONE)
+    }
+    let k = match write(mut e, x.c, x.s, list.slice(data, x.sent, data_len), true) {
+        Ok(k) => k,
+        Error(_) => return Error(CANCELLED),
+    }
+    x.sent += k
+    if x.sent == data_len {
+        return Ok(Some(FOUND))
+    }
+    Ok(None)
+}
+
+/// What a completed fetch found.
+pub type Fetched = Block(Bytes) | Denied | Missing
+
+pub type FetchFailure =
+    Endpoint(Error)
+    /// The announced length is above the fetch's bound.
+    | TooLong(u64)
+    /// The bytes do not match the announced length and digest.
+    | Corrupt
+    /// A status or length the protocol does not define.
+    | Malformed
+    /// The server abandoned the stream with this code.
+    | Abandoned(u64)
+
+/// The client half of one request. `buf` holds the response as it arrives: the status,
+/// then for FOUND the 8-byte length and the block.
+pub opaque type Fetch {
+    c: quic.ConnectionHandle,
+    s: Option[quic.StreamId],
+    digest: Bytes,
+    max: u64,
+    sent: u64,
+    buf: Bytes,
+    length: Option[u64],
+    fin_in: bool
+}
+
+/// Status byte and length field.
+const HEAD: u64 = 9
+
+/// A request for the block `d` names over admitted connection `c`, accepting at most `max`
+/// bytes.
+pub fn fetch(c: quic.ConnectionHandle, d: Bytes, max: u64) -> Fetch {
+    Fetch(
+        c: c,
+        s: None,
+        digest: clone(d),
+        max: max,
+        sent: 0,
+        buf: list.with_capacity(HEAD + 1),
+        length: None,
+        fin_in: false,
+    )
+}
+
+/// The stream carrying this fetch, once opened.
+pub fn fetch_stream(f: Fetch) -> Option[quic.StreamId] {
+    f.s
+}
+
+/// Advance the fetch. Returns what it found once the server's FIN arrives and, for a
+/// block, its length and digest match. Memory stays within the announced length, which
+/// must not exceed the fetch's bound.
+pub fn fetch_step(mut f: Fetch, mut e: Endpoint) -> Result[Option[Fetched], FetchFailure] {
+    let s = match f.s {
+        Some(s) => s,
+        None => {
+            let s = open(mut e, f.c, true) ?=> Endpoint
+            f.s = Some(s)
+            s
+        },
+    }
+    if f.sent < DIGEST_BYTES {
+        let k = write(mut e, f.c, s, list.slice(f.digest, f.sent, DIGEST_BYTES), true) ?=> Endpoint
+        f.sent += k
+    }
+    while !f.fin_in {
+        let before = list.len(f.buf)
+        if list.capacity(f.buf) == before {
+            list.reserve(mut f.buf, HEAD + 1)
+        }
+        f.fin_in = read(mut e, f.c, s, mut f.buf) ?=> |err| reset_cause(err)
+        let n = list.len(f.buf)
+        if n > 0 && f.buf[0] != FOUND {
+            if n > 1 || f.buf[0] > MISSING {
+                return Error(Malformed)
+            }
+        } else if n >= HEAD {
+            let size = match f.length {
+                Some(size) => size,
+                None => {
+                    let size: u64 = list.word_be(f.buf, 1)
+                    if size > f.max {
+                        let _ = stop(mut e, f.c, s, CANCELLED)
+                        return Error(TooLong(size))
+                    }
+                    f.length = Some(size)
+                    list.reserve(mut f.buf, HEAD + size + 1 - n)
+                    size
+                },
+            }
+            if n > HEAD + size {
+                let _ = stop(mut e, f.c, s, CANCELLED)
+                return Error(Corrupt)
+            }
+        }
+        if n == before {
+            break
+        }
+    }
+    if !f.fin_in {
+        return Ok(None)
+    }
+    let n = list.len(f.buf)
+    if n == 0 {
+        return Error(Malformed)
+    }
+    if f.buf[0] == DENIED {
+        return Ok(Some(Denied))
+    }
+    if f.buf[0] == MISSING {
+        return Ok(Some(Missing))
+    }
+    let Some(size) = f.length else {
+        return Error(Malformed)
+    }
+    if n != HEAD + size {
+        return Error(Corrupt)
+    }
+    let mut data = replace(mut f.buf, list.new())
+    list.copy_within(mut data, HEAD, 0, size)
+    list.truncate(mut data, size)
+    if !verify_block(f.digest, data) {
+        return Error(Corrupt)
+    }
+    Ok(Some(Block(take data)))
+}
+
+fn reset_cause(err: Error) -> FetchFailure {
+    match err {
+        Quic(StreamReset(code)) => Abandoned(code),
+        _ => Endpoint(err),
+    }
+}
+
+/// Abandon the fetch: the server stops sending and frees its request.
+pub fn fetch_cancel(mut f: Fetch, mut e: Endpoint) {
+    if let Some(s) = f.s {
+        let _ = stop(mut e, f.c, s, CANCELLED)
+    }
+}

@@ -1,0 +1,192 @@
+// The echo protocol of iroh's echo example: the client opens one bidirectional stream,
+// sends its message and finishes; the server returns every byte as it arrives and finishes
+// after the client's FIN.
+
+pub const ECHO_ALPN: String = "iroh-example/echo/0"
+
+type Echoing {
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    pending: Bytes,
+    sent: u64,
+    fin_in: bool
+}
+
+/// The server half, over streams the gate has already admitted.
+pub opaque type EchoServer {
+    streams: List[Echoing],
+    /// Bytes read per stream before they are written back: the server's per-stream memory.
+    chunk: u64,
+    echoed: u64,
+    finished: u64
+}
+
+pub fn echo_server(chunk: u64) -> EchoServer {
+    EchoServer(streams: list.new(), chunk: order.max(chunk, 1), echoed: 0, finished: 0)
+}
+
+/// Bytes echoed and streams finished so far.
+pub fn echo_counts(s: EchoServer) -> (u64, u64) {
+    (s.echoed, s.finished)
+}
+
+/// Streams being echoed now.
+pub fn echo_streams(s: EchoServer) -> u64 {
+    list.len(s.streams)
+}
+
+fn bidi(s: quic.StreamId) -> bool {
+    let StreamId(id) = s
+    id & 2 == 0
+}
+
+/// Track a peer's new bidirectional stream; forget streams of a reset or ended connection.
+pub fn echo_event(mut srv: EchoServer, ev: quic.Event) {
+    match ev {
+        Opened(c: c, s: s, ..) if bidi(s) => {
+            list.push(
+                mut srv.streams,
+                Echoing(c: c, s: s, pending: list.with_capacity(srv.chunk), sent: 0, fin_in: false),
+            )
+        },
+        Reset(c: c, s: s, ..) => forget(mut srv, Some(s), c),
+        Stopped(c: c, s: s, ..) => forget(mut srv, Some(s), c),
+        Closed(c, _) => forget(mut srv, None, c),
+        _ => (),
+    }
+}
+
+fn forget(mut srv: EchoServer, s: Option[quic.StreamId], c: quic.ConnectionHandle) {
+    let mut i = 0u64
+    while i < list.len(srv.streams) {
+        let hit = srv.streams[i].c == c
+            && match s {
+                Some(id) => srv.streams[i].s == id,
+                None => true,
+            }
+        if hit {
+            list.swap(mut srv.streams, i, list.len(srv.streams) - 1)
+            let _ = list.pop(mut srv.streams)
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Echo what has arrived on every tracked stream. Returns streams finished by this call. A
+/// stream the transport refuses, such as one the peer reset, is dropped.
+pub fn echo_pump(mut srv: EchoServer, mut e: Endpoint) -> u64 {
+    let mut finished = 0u64
+    let mut i = 0u64
+    while i < list.len(srv.streams) {
+        match step(mut srv.streams[i], mut e) {
+            Ok((n, done)) => {
+                srv.echoed += n
+                if done {
+                    finished += 1
+                    list.swap(mut srv.streams, i, list.len(srv.streams) - 1)
+                    let _ = list.pop(mut srv.streams)
+                } else {
+                    i += 1
+                }
+            },
+            Error(_) => {
+                list.swap(mut srv.streams, i, list.len(srv.streams) - 1)
+                let _ = list.pop(mut srv.streams)
+            },
+        }
+    }
+    srv.finished += finished
+    finished
+}
+
+/// Read into `pending` when it is empty, then write it back. Returns the bytes written and
+/// whether the stream has finished both ways.
+fn step(mut x: Echoing, mut e: Endpoint) -> Result[(u64, bool), Error] {
+    let mut written = 0u64
+    while true {
+        if x.sent == list.len(x.pending) {
+            list.clear(mut x.pending)
+            x.sent = 0
+            if !x.fin_in {
+                x.fin_in = read(mut e, x.c, x.s, mut x.pending)?
+            }
+        }
+        let n = list.len(x.pending)
+        if n == x.sent && !x.fin_in {
+            return Ok((written, false))
+        }
+        let k = write(mut e, x.c, x.s, list.slice(x.pending, x.sent, n), x.fin_in)?
+        x.sent += k
+        written += k
+        if x.sent < n {
+            return Ok((written, false))
+        }
+        if x.fin_in {
+            return Ok((written, true))
+        }
+    }
+    Ok((written, false))
+}
+
+/// The client half: one message over one stream, and the reply collected up to a bound.
+pub opaque type EchoCall {
+    c: quic.ConnectionHandle,
+    s: Option[quic.StreamId],
+    message: Bytes,
+    sent: u64,
+    fin_out: bool,
+    reply: Bytes,
+    limit: u64,
+    fin_in: bool
+}
+
+pub fn echo_call(c: quic.ConnectionHandle, take message: Bytes) -> EchoCall {
+    let limit = list.len(message)
+    EchoCall(
+        c: c,
+        s: None,
+        message: take message,
+        sent: 0,
+        fin_out: false,
+        reply: list.with_capacity(limit + 1),
+        limit: limit,
+        fin_in: false,
+    )
+}
+
+pub type EchoFailure = Endpoint(Error) | Overlong
+
+/// Advance the call. Returns the reply once the server's FIN has arrived. A reply longer
+/// than the message stops the stream and fails the call.
+pub fn echo_step(mut call: EchoCall, mut e: Endpoint) -> Result[Option[Bytes], EchoFailure] {
+    let s = match call.s {
+        Some(s) => s,
+        None => {
+            let s = open(mut e, call.c, true) ?=> Endpoint
+            call.s = Some(s)
+            s
+        },
+    }
+    let n = list.len(call.message)
+    if !call.fin_out {
+        let k = write(mut e, call.c, s, list.slice(call.message, call.sent, n), true) ?=> Endpoint
+        call.sent += k
+        call.fin_out = call.sent == n
+    }
+    while !call.fin_in {
+        let before = list.len(call.reply)
+        call.fin_in = read(mut e, call.c, s, mut call.reply) ?=> Endpoint
+        if list.len(call.reply) > call.limit {
+            let _ = stop(mut e, call.c, s, 0)
+            return Error(Overlong)
+        }
+        if list.len(call.reply) == before {
+            break
+        }
+    }
+    if call.fin_in {
+        return Ok(Some(clone(call.reply)))
+    }
+    Ok(None)
+}

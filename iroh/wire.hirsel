@@ -1,0 +1,68 @@
+// A bounded in-memory datagram path from one endpoint to another, for simulations and for
+// relays that carry datagrams outside a UDP socket. One pass moves at most one transmit
+// batch, through buffers the wire keeps and reuses.
+
+/// Datagrams one pass stages at most.
+pub const WIRE_BATCH: u64 = 64
+
+pub opaque type Wire {
+    out: Bytes,
+    tx: List[quic.Output],
+    /// Datagrams a pass hands over at most; the rest stay queued in the sender.
+    room: u64,
+    moved: u64,
+    bytes: u64
+}
+
+/// A wire passing up to `room` datagrams per pass, 1 through WIRE_BATCH, of at most
+/// `max_mtu` bytes each.
+pub fn wire(room: u64, max_mtu: u16) -> Wire {
+    let n = order.max(1u64, order.min(room, WIRE_BATCH))
+    Wire(
+        out: list.with_capacity(n * int.widen(max_mtu)),
+        tx: list.with_capacity(n),
+        room: n,
+        moved: 0,
+        bytes: 0,
+    )
+}
+
+/// Datagrams and bytes this wire has carried.
+pub fn carried(w: Wire) -> (u64, u64) {
+    (w.moved, w.bytes)
+}
+
+/// Move one batch that `from`, reachable at `from_addr`, has for `to` at `now`, appending
+/// `to`'s admitted events. Returns the datagrams moved and `from`'s next deadline. Datagrams
+/// addressed elsewhere are not taken and stay queued.
+pub fn pass(
+    mut w: Wire,
+    mut from: Endpoint,
+    from_addr: Addr,
+    mut to: Endpoint,
+    to_addr: Addr,
+    now: u64,
+    mut events: List[quic.Event],
+) -> (u64, Option[u64]) {
+    list.clear(mut w.out)
+    list.clear(mut w.tx)
+    let next = transmit(mut from, now, mut w.out, mut w.tx)
+    let mut k = 0u64
+    let mut i = 0u64
+    while i < list.len(w.tx) && k < w.room {
+        let Transmit(to: dest, at: at, len: len, ecn: ecn, ..) = w.tx[i] else {
+            i += 1
+            continue
+        }
+        if dest != to_addr {
+            break
+        }
+        deliver(mut to, now, from_addr, ecn, mut w.out, at, len, mut events)
+        w.bytes += len
+        k += 1
+        i += 1
+    }
+    committed(mut from, now, k)
+    w.moved += k
+    (k, next)
+}

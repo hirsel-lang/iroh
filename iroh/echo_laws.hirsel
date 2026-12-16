@@ -1,0 +1,208 @@
+// The upstream echo exchange between two Hirsel endpoints over real loopback UDP, and the
+// refusals that must stop it before any application delivery.
+
+const MESSAGE: String = "Hello, world!"
+
+/// One side of a socket pair: its endpoint, socket and the events its drives appended.
+type Side {
+    e: iroh.Endpoint,
+    sock: UdpSocket,
+    addr: Addr,
+    events: List[quic.Event]
+}
+
+fn side(n: Net, r: Random, v6: bool) -> Side waits {
+    let (sock, addr) = bind(n, v6)
+    Side(
+        e: result.unwrap(iroh.create(r, iroh.ECHO_ALPN)),
+        sock: take sock,
+        addr: addr,
+        events: list.new(),
+    )
+}
+
+/// Drive both sides once, each waiting at most a millisecond for input.
+fn drive_both(mut a: Side, mut b: Side, clock: Clock) waits {
+    let now = host.mono_ns(clock)
+    result.unwrap(iroh.drive(mut a.e, clock, mut a.sock, mut a.events, now + MS))
+    let now = host.mono_ns(clock)
+    result.unwrap(iroh.drive(mut b.e, clock, mut b.sock, mut b.events, now + MS))
+}
+
+/// The echo exchange on loopback: the message comes back byte for byte after both FINs,
+/// both ends see the other's proven ID, and the client's close reaches the server.
+fn echo_round_trip(n: Net, clock: Clock, r: Random, v6: bool) waits {
+    let mut server = side(n, r, v6)
+    let mut client = side(n, r, v6)
+    result.unwrap(iroh.allow(mut server.e, iroh.id(client.e)))
+    let c = result
+        .unwrap(iroh.dial(mut client.e, host.mono_ns(clock), server.addr, iroh.id(server.e)))
+    let mut echo = iroh.echo_server(4096)
+    let mut call: Option[iroh.EchoCall] = None
+    let mut reply: Option[Bytes] = None
+    let mut server_conn: Option[quic.ConnectionHandle] = None
+    let deadline = host.mono_ns(clock) + 10 * SECOND
+    while host.mono_ns(clock) < deadline {
+        drive_both(mut client, mut server, clock)
+        for ev in server.events {
+            if let Connected(c: h, alpn: alpn) = ev {
+                assert(alpn == iroh.ECHO_ALPN)
+                assert(iroh.peer(server.e, h) == Some(iroh.id(client.e)))
+                assert(iroh.inbound(server.e, h) == Some(true))
+                server_conn = Some(h)
+            }
+            iroh.echo_event(mut echo, ev)
+        }
+        list.clear(mut server.events)
+        let _ = iroh.echo_pump(mut echo, mut server.e)
+        for ev in client.events {
+            if let Connected(c: h, ..) = ev {
+                assert(h == c)
+                assert(iroh.peer(client.e, c) == Some(iroh.id(server.e)))
+                assert(iroh.inbound(client.e, c) == Some(false))
+                call = Some(iroh.echo_call(c, clone(string.as_bytes(MESSAGE))))
+            }
+            if let Closed(..) = ev {
+                fail("the client's connection closed before its echo")
+            }
+        }
+        list.clear(mut client.events)
+        if let Some(mut x) = call {
+            if let Some(got) = result.unwrap(iroh.echo_step(mut x, mut client.e)) {
+                reply = Some(take got)
+                break
+            }
+        }
+    }
+    let Some(got) = reply else {
+        fail("no echo before the deadline")
+    }
+    if got != string.as_bytes(MESSAGE) {
+        fail("the echo differs from the message")
+    }
+    // The server finished its side only after the client's FIN: one stream, every byte.
+    let (echoed, finished) = iroh.echo_counts(echo)
+    assert(echoed == list.len(string.as_bytes(MESSAGE)) && finished == 1)
+    let Some(h) = server_conn else {
+        fail("the server never admitted the client")
+    }
+    iroh.close(mut client.e, c, 0)
+    if let Error(NotAdmitted) = iroh.open(mut client.e, c, true) {} else {
+        fail("a closed handle still opened a stream")
+    }
+    let mut seen: Option[quic.CloseReason] = None
+    let deadline = host.mono_ns(clock) + 5 * SECOND
+    while host.mono_ns(clock) < deadline {
+        drive_both(mut client, mut server, clock)
+        if let Some(reason) = closed_reason(server.events, h) {
+            seen = Some(reason)
+            break
+        }
+        list.clear(mut server.events)
+    }
+    match seen {
+        Some(Application(code: 0)) => (),
+        _ => fail("the server did not see the client's close with code 0"),
+    }
+    assert(iroh.connections(server.e) == 0 && iroh.connections(client.e) == 0)
+    assert(iroh.refused(server.e) == 0)
+}
+
+/// bug: The endpoint cannot carry the upstream echo, or loses, reorders or omits a FIN.
+/// oracle: The client's own message; iroh's echo example (one stream, both sides FIN).
+@test
+fn echo_over_ipv4_loopback(n: Net, clock: Clock, r: Random) waits {
+    echo_round_trip(n, clock, r, false)
+}
+
+/// bug: The same exchange fails on an IPv6 path.
+/// oracle: As above, over ::1.
+@test
+fn echo_over_ipv6_loopback(n: Net, clock: Clock, r: Random) waits {
+    echo_round_trip(n, clock, r, true)
+}
+
+/// bug: A peer with a valid key but no grant reaches the application: Connected, a stream,
+/// its bytes or an echo.
+/// oracle: The grant set is empty, so the server must refuse after proof and deliver nothing.
+@test
+fn ungranted_peer_gets_no_delivery(n: Net, clock: Clock, r: Random) waits {
+    let mut server = side(n, r, false)
+    let mut client = side(n, r, false)
+    let c = result
+        .unwrap(iroh.dial(mut client.e, host.mono_ns(clock), server.addr, iroh.id(server.e)))
+    let mut echo = iroh.echo_server(4096)
+    let mut call: Option[iroh.EchoCall] = None
+    let mut ended: Option[quic.CloseReason] = None
+    let deadline = host.mono_ns(clock) + 10 * SECOND
+    while host.mono_ns(clock) < deadline {
+        drive_both(mut client, mut server, clock)
+        if list.len(server.events) != 0 {
+            fail("a refused peer's connection produced server events")
+        }
+        let _ = iroh.echo_pump(mut echo, mut server.e)
+        for ev in client.events {
+            if let Connected(..) = ev {
+                // The client's own proof of the server succeeds; it sends before the refusal.
+                call = Some(iroh.echo_call(c, clone(string.as_bytes(MESSAGE))))
+            }
+        }
+        if let Some(reason) = closed_reason(client.events, c) {
+            ended = Some(reason)
+            break
+        }
+        list.clear(mut client.events)
+        if let Some(mut x) = call {
+            match iroh.echo_step(mut x, mut client.e) {
+                Ok(Some(_)) => fail("a refused peer received an echo"),
+                _ => (),
+            }
+        }
+    }
+    match ended {
+        Some(Application(code: code)) if code == iroh.REFUSED => (),
+        _ => fail("the client did not see the server's refusal"),
+    }
+    assert(iroh.refused(server.e) == 1)
+    assert(iroh.connections(server.e) == 0)
+    let (echoed, finished) = iroh.echo_counts(echo)
+    assert(echoed == 0 && finished == 0 && iroh.echo_streams(echo) == 0)
+}
+
+/// bug: A dial completes to a server whose key is not the one named, or the wrong server
+/// learns anything past the handshake.
+/// oracle: The dial names a third endpoint's ID; the server proves its own.
+@test
+fn dial_to_wrong_key_never_connects(n: Net, clock: Clock, r: Random) waits {
+    let mut server = side(n, r, false)
+    let mut client = side(n, r, false)
+    let other = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+    result.unwrap(iroh.allow(mut server.e, iroh.id(client.e)))
+    let c = result.unwrap(iroh.dial(mut client.e, host.mono_ns(clock), server.addr, iroh.id(other)))
+    let mut ended = false
+    let deadline = host.mono_ns(clock) + 10 * SECOND
+    while host.mono_ns(clock) < deadline {
+        drive_both(mut client, mut server, clock)
+        for ev in client.events {
+            match ev {
+                Connected(..) => fail("a dial connected to a key it did not name"),
+                Closed(h, _) if h == c => {
+                    ended = true
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut client.events)
+        for ev in server.events {
+            if let Connected(..) = ev {
+                fail("the server admitted a client that refused its key")
+            }
+        }
+        list.clear(mut server.events)
+        if ended {
+            break
+        }
+    }
+    assert(ended)
+    assert(iroh.connections(client.e) == 0 && iroh.connections(server.e) == 0)
+}

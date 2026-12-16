@@ -1,0 +1,111 @@
+// The admission gate between the transport's events and the application's. A connection's
+// events pass only once its Connected has been admitted: the proven key is the one a dial
+// named, or one `allow` granted. A refused connection is closed with REFUSED and none of its
+// events, route or payload reach the application.
+
+type Verdict = Pass | Withhold | Replace(quic.Event)
+
+fn event_handle(ev: quic.Event) -> quic.ConnectionHandle {
+    match ev {
+        Connected(c: c, ..) => c,
+        Opened(c: c, ..) => c,
+        Readable(c: c, ..) => c,
+        EarlyDataRejected(c) => c,
+        Writable(c, _) => c,
+        Acked(c, _) => c,
+        Reset(c: c, ..) => c,
+        Stopped(c: c, ..) => c,
+        Datagram(c: c, ..) => c,
+        DatagramRoomChanged(c: c, ..) => c,
+        Closed(c, _) => c,
+    }
+}
+
+fn is_connected(ev: quic.Event) -> bool {
+    match ev {
+        Connected(..) => true,
+        _ => false,
+    }
+}
+
+fn is_closed(ev: quic.Event) -> bool {
+    match ev {
+        Closed(..) => true,
+        _ => false,
+    }
+}
+
+/// Filter `events[from ..]` in place, keeping the order of what passes.
+fn gate(mut q: quic.Endpoint, mut a: Admission, mut events: List[quic.Event], from: u64) {
+    let n = list.len(events)
+    let mut kept = from
+    for i in from .. n {
+        let c = event_handle(events[i])
+        let verdict = if is_connected(events[i]) {
+            admit(mut q, mut a, c)
+        } else if is_closed(events[i]) {
+            ended(mut a, c)
+        } else if let Some(_) = map.get(a.admitted, c) {
+            Pass
+        } else {
+            Withhold
+        }
+        match verdict {
+            Pass => {
+                if kept != i {
+                    list.swap(mut events, kept, i)
+                }
+                kept += 1
+            },
+            Withhold => {
+                a.withheld += 1
+            },
+            Replace(take ev) => {
+                let _ = list.set(mut events, i, take ev)
+                if kept != i {
+                    list.swap(mut events, kept, i)
+                }
+                kept += 1
+            },
+        }
+    }
+    list.truncate(mut events, kept)
+}
+
+/// Decide a completed handshake. A dial passes when the proven key is the one it named;
+/// an accepted connection passes when its proven key holds a grant. A refused dial ends
+/// for the application as Closed with Refused(Pin), since it already holds the handle.
+fn admit(mut q: quic.Endpoint, mut a: Admission, c: quic.ConnectionHandle) -> Verdict {
+    let expected = map.remove(mut a.dialed, c)
+    let dialed = match expected {
+        Some(_) => true,
+        None => false,
+    }
+    if let Some(take key) = quic.peer_raw_key(q, c) {
+        let pass = match expected {
+            Some(want) => key == want,
+            None => std.set.contains(a.grants, key),
+        }
+        if pass {
+            map.insert(mut a.admitted, c, Admitted(peer: take key, inbound: !dialed))
+            return Pass
+        }
+    }
+    a.refused += 1
+    quic.close(mut q, c, REFUSED, b"")
+    if dialed {
+        return Replace(Closed(c, Refused(Pin)))
+    }
+    Withhold
+}
+
+/// A connection ended. The application hears of it when it was admitted or dialed.
+fn ended(mut a: Admission, c: quic.ConnectionHandle) -> Verdict {
+    if let Some(_) = map.remove(mut a.admitted, c) {
+        return Pass
+    }
+    if let Some(_) = map.remove(mut a.dialed, c) {
+        return Pass
+    }
+    Withhold
+}

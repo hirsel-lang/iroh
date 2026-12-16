@@ -1,0 +1,495 @@
+// An endpoint named by its Ed25519 public key. One QUIC endpoint serves and dials one ALPN
+// under raw-key TLS (RFC 7250) with mutual proof. The application sees a connection only
+// once the peer has proven its key and is admitted: as the key a dial named, or as a key
+// `allow` granted for inbound connections.
+
+/// Bytes in an endpoint ID: the RFC 8032 encoding of an Ed25519 public key.
+pub const ID_BYTES: u64 = 32
+
+/// The application close code sent to a peer that proved a key this endpoint does not admit.
+/// The close carries no reason text.
+pub const REFUSED: u64 = 0x1d
+
+pub type Error =
+    Quic(quic.QuicError)
+    | Net(NetError)
+    | Key(KeyError)
+    | Secret(SecretError)
+    /// An endpoint ID that is not 32 bytes.
+    | InvalidId
+    /// The public bytes given with a key are not that key's public half.
+    | KeyMismatch
+    /// The key lacks the use the operation needs: `tls_serve` to accept, `sign(ed25519)` to dial.
+    | Role
+    /// The handle names no connection this endpoint has admitted to the application.
+    | NotAdmitted
+
+/// Transport sizing shared by dialed and accepted connections.
+pub type Settings {
+    /// Connections at once, dialed and accepted together.
+    connections: u32,
+    /// Accepted connections whose handshake has not completed.
+    unvalidated: u32,
+    max_mtu: u16,
+    max_idle_ms: u32,
+    /// Connection receive window. Each connection reserves this much receive backing.
+    window: u64,
+    stream_window: u64,
+    max_streams_bidi: u64,
+    max_streams_uni: u64,
+    /// Largest DATAGRAM frame accepted from the peer; zero disables datagrams.
+    max_datagram_frame: u16,
+    /// Datagram payload bytes one drive or receive call may deliver as events.
+    datagram_bytes: u32,
+    /// Stream and datagram bytes queued for sending per connection.
+    send_bytes: u64
+}
+
+/// Room for concurrent workloads: 64 bidirectional streams with 1 MiB stream windows in a
+/// 4 MiB connection window, which the peer's reads slide forward.
+pub fn defaults() -> Settings {
+    Settings(
+        connections: 64,
+        unvalidated: 32,
+        max_mtu: 1452,
+        max_idle_ms: 30000,
+        window: 4194304,
+        stream_window: 1048576,
+        max_streams_bidi: 64,
+        max_streams_uni: 16,
+        max_datagram_frame: 1452,
+        datagram_bytes: 1048576,
+        send_bytes: 1048576,
+    )
+}
+
+/// Inbound grants and live admissions, apart from the transport that proves keys.
+type Admission {
+    grants: std.set.Set[Bytes],
+    /// Dials not yet connected, with the key each named.
+    dialed: Map[quic.ConnectionHandle, Bytes],
+    admitted: Map[quic.ConnectionHandle, Admitted],
+    /// Events dropped for connections never admitted.
+    withheld: u64,
+    /// Connections closed because their proven key was not admitted.
+    refused: u64
+}
+
+type Admitted {
+    peer: Bytes,
+    inbound: bool
+}
+
+pub opaque type Endpoint {
+    q: quic.Endpoint,
+    random: Random,
+    alpn: String,
+    id: Bytes,
+    /// `sign(ed25519)` only: client CertificateVerify. None for a key that only serves.
+    dial_key: Option[Secret],
+    serves: bool,
+    transport: quic.TransportConfig,
+    admission: Admission
+}
+
+/// A fresh identity that both dials and accepts `alpn`, admitting no inbound peer yet.
+pub fn create(r: Random, alpn: String) -> Result[Endpoint, Error] {
+    create_with(r, alpn, defaults())
+}
+
+pub fn create_with(r: Random, alpn: String, take s: Settings) -> Result[Endpoint, Error] {
+    let mut public: Bytes = list.with_capacity(ID_BYTES)
+    let key = secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut public) ?=> Key
+    from_key_with(r, alpn, take key, public, take s)
+}
+
+/// An endpoint for an existing protected key. `public` is the key's public half. A key that
+/// signs must match it; a key that only serves (`tls_serve`) cannot show it, so its holder
+/// vouches for it. The key's uses fix the roles: `tls_serve` accepts, `sign(ed25519)` dials.
+pub fn from_key(r: Random, alpn: String, take key: Secret, public: Bytes) -> Result[Endpoint, Error] {
+    from_key_with(r, alpn, take key, public, defaults())
+}
+
+pub fn from_key_with(
+    r: Random,
+    alpn: String,
+    take key: Secret,
+    public: Bytes,
+    take s: Settings,
+) -> Result[Endpoint, Error] {
+    if list.len(public) != ID_BYTES {
+        return Error(InvalidId)
+    }
+    let dial_key: Option[Secret] = match secret.narrow(key, "sign(ed25519)") {
+        Ok(k) => Some(take k),
+        Error(_) => None,
+    }
+    if let Some(k) = dial_key {
+        let mut shown: Bytes = list.with_capacity(ID_BYTES)
+        let _ = secret.public_key(k, Ed25519, mut shown) ?=> Key
+        if shown != public {
+            return Error(KeyMismatch)
+        }
+    }
+    let serve_key: Option[Secret] = match secret.narrow(key, "tls_serve") {
+        Ok(k) => Some(take k),
+        Error(_) => None,
+    }
+    let dials = match dial_key {
+        Some(_) => true,
+        None => false,
+    }
+    let serves = match serve_key {
+        Some(_) => true,
+        None => false,
+    }
+    if !dials && !serves {
+        return Error(Role)
+    }
+    let t = transport(alpn, s)
+    let mut profiles: List[quic.ListenerProfile] = list.with_capacity(1)
+    if serves {
+        list.push(mut profiles, quic.ListenerProfile(identity: None, transport: clone(t)))
+    }
+    let mut q = quic.endpoint(r, endpoint_config(r, s)?, take profiles) ?=> Quic
+    if let Some(take k) = take serve_key {
+        quic.listen_raw(mut q, alpn, public, take k) ?=> Quic
+    }
+    Ok(Endpoint(
+        q: take q,
+        random: r,
+        alpn: string.from(alpn),
+        id: clone(public),
+        dial_key: take dial_key,
+        serves: serves,
+        transport: take t,
+        admission: Admission(
+            grants: std.set.new(),
+            dialed: map.new(),
+            admitted: map.new(),
+            withheld: 0,
+            refused: 0,
+        ),
+    ))
+}
+
+fn transport(alpn: String, s: Settings) -> quic.TransportConfig {
+    let mut protocols: List[String] = list.with_capacity(1)
+    list.push(mut protocols, string.from(alpn))
+    quic.TransportConfig(
+        max_idle_ms: s.max_idle_ms,
+        initial_max_data: s.window,
+        initial_max_stream_data: s.stream_window,
+        max_streams_bidi: s.max_streams_bidi,
+        max_streams_uni: s.max_streams_uni,
+        max_datagram_frame: s.max_datagram_frame,
+        send_bytes: s.send_bytes,
+        flow: quic.flow_defaults(),
+        alpn: take protocols,
+        client_pins: None,
+    )
+}
+
+fn seal(take b: Bytes, uses: String) -> Result[Secret, Error] {
+    match secret.seal(take b, uses) {
+        Ok(take s) => Ok(take s),
+        Error((err, _)) => Error(Secret(err)),
+    }
+}
+
+fn endpoint_config(r: Random, s: Settings) -> Result[quic.EndpointConfig, Error] {
+    let mut reset: Bytes = list.with_capacity(32)
+    host.random(r, mut reset)
+    let mut token: Bytes = list.with_capacity(32)
+    host.random(r, mut token)
+    Ok(quic.EndpointConfig(
+        member: 0,
+        members: 1,
+        cid: quic.cid_defaults(),
+        max_mtu: s.max_mtu,
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
+        reset_key: seal(take reset, "mac")?,
+        token_key: seal(take token, "kdf")?,
+        limits: quic.EndpointLimits(
+            connections: s.connections,
+            unvalidated: s.unvalidated,
+            datagram_bytes: s.datagram_bytes,
+        ),
+    ))
+}
+
+/// This endpoint's ID: its 32-byte Ed25519 public key.
+pub fn id(e: Endpoint) -> Bytes {
+    clone(e.id)
+}
+
+pub fn alpn(e: Endpoint) -> String {
+    string.from(e.alpn)
+}
+
+/// Grant `peer` inbound connections. Takes effect for handshakes completing after the call.
+pub fn allow(mut e: Endpoint, peer: Bytes) -> Result[(), Error] {
+    if list.len(peer) != ID_BYTES {
+        return Error(InvalidId)
+    }
+    if !e.serves {
+        return Error(Role)
+    }
+    let _ = std.set.insert(mut e.admission.grants, clone(peer))
+    Ok(())
+}
+
+/// Withdraw `peer`'s inbound grant and close its admitted inbound connections with
+/// `code`. Returns how many closed. Connections this endpoint dialed stay open.
+pub fn deny(mut e: Endpoint, peer: Bytes, code: u64) -> u64 {
+    let _ = std.set.remove(mut e.admission.grants, peer)
+    let mut gone: List[quic.ConnectionHandle] = list.new()
+    for (c, a) in e.admission.admitted {
+        if a.inbound && a.peer == peer {
+            list.push(mut gone, clone(c))
+        }
+    }
+    for c in gone {
+        let _ = map.remove(mut e.admission.admitted, c)
+        quic.close(mut e.q, c, code, b"")
+    }
+    list.len(gone)
+}
+
+pub fn allowed(e: Endpoint, peer: Bytes) -> bool {
+    std.set.contains(e.admission.grants, peer)
+}
+
+/// Dial `peer` at `to`. The handshake proves `peer`'s key and this endpoint's; the handle
+/// reaches the application as Connected only then. Until it does, the handle serves only
+/// `close`, and a failed dial ends with Closed.
+pub fn dial(
+    mut e: Endpoint,
+    now: u64,
+    to: Addr,
+    peer: Bytes,
+) -> Result[quic.ConnectionHandle, Error] {
+    if list.len(peer) != ID_BYTES {
+        return Error(InvalidId)
+    }
+    let key = match e.dial_key {
+        Some(k) => secret.share(k),
+        None => return Error(Role),
+    }
+    let own = clone(e.id)
+    let t = clone(e.transport)
+    let c = quic.connect_raw(mut e.q, now, to, peer, own, take key, take t) ?=> Quic
+    map.insert(mut e.admission.dialed, c, clone(peer))
+    Ok(c)
+}
+
+/// The proven ID of an admitted connection's peer.
+pub fn peer(e: Endpoint, c: quic.ConnectionHandle) -> Option[Bytes] {
+    match map.get(e.admission.admitted, c) {
+        Some(a) => Some(clone(a.peer)),
+        None => None,
+    }
+}
+
+/// The current remote address of an admitted connection.
+pub fn route(e: Endpoint, c: quic.ConnectionHandle) -> Option[Addr] {
+    if !is_admitted(e, c) {
+        return None
+    }
+    quic.peer_addr(e.q, c)
+}
+
+/// Whether the peer of admitted connection `c` dialed this endpoint.
+pub fn inbound(e: Endpoint, c: quic.ConnectionHandle) -> Option[bool] {
+    match map.get(e.admission.admitted, c) {
+        Some(a) => Some(a.inbound),
+        None => None,
+    }
+}
+
+/// Connections currently admitted to the application.
+pub fn connections(e: Endpoint) -> u64 {
+    map.len(e.admission.admitted)
+}
+
+/// Events dropped because their connection was never admitted.
+pub fn withheld(e: Endpoint) -> u64 {
+    e.admission.withheld
+}
+
+/// Connections closed with REFUSED after their peer proved a key not admitted.
+pub fn refused(e: Endpoint) -> u64 {
+    e.admission.refused
+}
+
+/// Datagrams the transport dropped for `reason`.
+pub fn drops(e: Endpoint, reason: quic.DropReason) -> u64 {
+    quic.drop_count(e.q, reason)
+}
+
+fn is_admitted(e: Endpoint, c: quic.ConnectionHandle) -> bool {
+    match map.get(e.admission.admitted, c) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn admitted(e: Endpoint, c: quic.ConnectionHandle) -> Result[(), Error] {
+    if is_admitted(e, c) {
+        Ok(())
+    } else {
+        Error(NotAdmitted)
+    }
+}
+
+/// One round over a real socket: due timers, one send batch, then one receive batch
+/// waiting until the endpoint's next deadline or `until`. Appends admitted events only.
+pub fn drive(
+    mut e: Endpoint,
+    clock: Clock,
+    mut sock: UdpSocket,
+    mut events: List[quic.Event],
+    until: u64,
+) -> Result[(), Error] waits {
+    let from = list.len(events)
+    let driven = quic.drive(mut e.q, clock, mut sock, mut events, until)
+    gate(mut e.q, mut e.admission, mut events, from)
+    driven ?=> Net
+    Ok(())
+}
+
+pub fn open(mut e: Endpoint, c: quic.ConnectionHandle, bidi: bool) -> Result[quic.StreamId, Error] {
+    admitted(e, c)?
+    Ok(quic.open(mut e.q, c, bidi) ?=> Quic)
+}
+
+/// Queue a prefix of `data`, ending the stream when all of it fits and `fin` is set.
+/// Returns how many bytes were queued; the send budget bounds it.
+pub fn write(
+    mut e: Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    data: Bytes,
+    fin: bool,
+) -> Result[u64, Error] {
+    admitted(e, c)?
+    Ok(quic.write(mut e.q, c, s, data, fin) ?=> Quic)
+}
+
+/// Append the stream's contiguous received bytes to `out`, up to its spare capacity.
+/// True once the final byte has been read.
+pub fn read(
+    mut e: Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    mut out: Bytes,
+) -> Result[bool, Error] {
+    admitted(e, c)?
+    Ok(quic.read(mut e.q, c, s, mut out) ?=> Quic)
+}
+
+/// Abandon sending on `s` with `code`.
+pub fn reset(
+    mut e: Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    code: u64,
+) -> Result[(), Error] {
+    admitted(e, c)?
+    quic.reset(mut e.q, c, s, code, 0) ?=> Quic
+    Ok(())
+}
+
+/// Ask the peer to stop sending on `s` with `code`.
+pub fn stop(
+    mut e: Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    code: u64,
+) -> Result[(), Error] {
+    admitted(e, c)?
+    quic.stop(mut e.q, c, s, code) ?=> Quic
+    Ok(())
+}
+
+/// Queue one unreliable datagram. Delivery is never reported.
+pub fn send_datagram(
+    mut e: Endpoint,
+    c: quic.ConnectionHandle,
+    take data: Bytes,
+) -> Result[(), Error] {
+    admitted(e, c)?
+    quic
+        .send_datagram(
+        mut e.q,
+        c,
+        quic.framed_from(quic.payload_whole(shared.new(take data))),
+        quic.Priority(urgency: 3, then_high: 0, order: 0, then: 0),
+        quic.DatagramTag(owner: 0, tag: 0),
+    ) ?=> Quic
+    Ok(())
+}
+
+/// The largest datagram payload the admitted connection can send now.
+pub fn datagram_room(e: Endpoint, c: quic.ConnectionHandle) -> u64 {
+    if !is_admitted(e, c) {
+        return 0
+    }
+    quic.max_datagram_payload(e.q, c)
+}
+
+/// Close an admitted connection or cancel a pending dial with application `code`. The
+/// handle is free at once; the close leaves on the next send.
+pub fn close(mut e: Endpoint, c: quic.ConnectionHandle, code: u64) {
+    let known = match map.remove(mut e.admission.admitted, c) {
+        Some(_) => true,
+        None => match map.remove(mut e.admission.dialed, c) {
+            Some(_) => true,
+            None => false,
+        },
+    }
+    if known {
+        quic.close(mut e.q, c, code, b"")
+    }
+}
+
+// In-memory datagram driving for simulations and relays. The caller moves the bytes:
+// `transmit` stages a batch, `committed` reports how many of its datagrams left in order,
+// `deliver` hands one received datagram in and `tick` runs due timers.
+
+/// Stage the next batch into the spare capacity of `out`, one Transmit per datagram in
+/// `tx`. Returns the endpoint's next deadline. Follow every call with `committed`.
+pub fn transmit(mut e: Endpoint, now: u64, mut out: Bytes, mut tx: List[quic.Output]) -> Option[u64] {
+    quic.poll(mut e.q, mut out, mut tx, now)
+}
+
+/// `k` datagrams of the last `transmit`, a prefix in order, left at `now`. The rest are
+/// staged again by the next `transmit`.
+pub fn committed(mut e: Endpoint, now: u64, k: u64) {
+    quic.committed(mut e.q, now, k)
+}
+
+/// Receive the datagram `buf[at .. at + len]` from `from`. Appends admitted events only.
+pub fn deliver(
+    mut e: Endpoint,
+    now: u64,
+    from: Addr,
+    ecn: u8,
+    mut buf: Bytes,
+    at: u64,
+    len: u64,
+    mut events: List[quic.Event],
+) {
+    let start = list.len(events)
+    quic.receive_datagram(mut e.q, mut events, now, from, ecn, mut buf, at, len)
+    gate(mut e.q, mut e.admission, mut events, start)
+}
+
+/// Run the timers due at `now`. Appends admitted events only.
+pub fn tick(mut e: Endpoint, now: u64, mut events: List[quic.Event]) {
+    let start = list.len(events)
+    quic.timeout(mut e.q, mut events, now)
+    gate(mut e.q, mut e.admission, mut events, start)
+}
