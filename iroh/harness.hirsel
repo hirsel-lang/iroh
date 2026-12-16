@@ -138,12 +138,14 @@ fn iroh_handle(ev: quic.Event) -> quic.ConnectionHandle {
     }
 }
 
-/// A UDP socket on loopback (IPv4 or IPv6) and the address it bound.
+/// A UDP socket on loopback (IPv4 or IPv6), its slots sized for the default `max_mtu`, and
+/// the address it bound.
 fn bind(n: Net, v6: bool) -> (UdpSocket, Addr) waits {
     let at = if v6 {
         std.net.localhost_v6(0)
     } else {
         std.net.localhost(0)
     }
-    result.unwrap(host.udp_bind(n, at, net.udp_defaults()))
+    result
+        .unwrap(host.udp_bind(n, at, iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu)))
 }

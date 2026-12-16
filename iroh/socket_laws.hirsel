@@ -1,0 +1,152 @@
+// Receive slots sized by `iroh.udp_options`: the arithmetic at the ends of the `u16` range,
+// and whole datagrams over real loopback UDP where the default slot cuts them.
+
+const CUSTOM_SLOTS: u32 = 16
+
+fn custom(slot_bytes: u32) -> UdpOptions {
+    UdpOptions(
+        slots: CUSTOM_SLOTS,
+        slot_bytes,
+        recv_bytes: 262144,
+        send_bytes: 131072,
+        busy_poll_us: 50,
+        stamps: None,
+    )
+}
+
+fn slot_of(take o: UdpOptions) -> u64 {
+    let UdpOptions(slot_bytes, ..) = take o
+    int.widen(slot_bytes)
+}
+
+fn slot_for(max_mtu: u16) -> u64 {
+    slot_of(iroh.udp_options(net.udp_defaults(), max_mtu))
+}
+
+/// bug: the slot is computed in 16 bits and wraps near 65,535, is rounded down or off by
+/// one, or drops the caller's other options.
+/// oracle: the std net spec's slot rules (a multiple of 8 from 1,536 to 65,792, payload room
+/// `slot_bytes - 256`) and hand-derived sizes: 1,452 + 256 = 1,708, rounded up to 1,712.
+@test
+fn slots_fit_every_u16_mtu_and_keep_caller_options() {
+    for m in 0u64 .. 65536 {
+        let slot = slot_for(int.narrow(m))
+        if slot % 8 != 0 || slot < 1536 || slot > 65792 || slot - 256 < m {
+            fail("max_mtu \(m) got slot \(slot)")
+        }
+        // The smallest such slot: one step down is too small or below the minimum.
+        if slot > 1536 && slot - 8 - 256 >= m {
+            fail("max_mtu \(m) got slot \(slot), larger than needed")
+        }
+    }
+    assert(slot_for(1200) == 1536)
+    assert(slot_for(1280) == 1536)
+    assert(slot_for(1281) == 1544)
+    assert(slot_for(1452) == 1712)
+    assert(slot_for(65507) == 65768)
+    assert(slot_for(65527) == 65784)
+    assert(slot_for(65535) == 65792)
+    let UdpOptions(
+        slots,
+        slot_bytes,
+        recv_bytes,
+        send_bytes,
+        busy_poll_us,
+        ..,
+    ) = iroh.udp_options(custom(1536), 1452)
+    assert(slots == CUSTOM_SLOTS && slot_bytes == 1712)
+    assert(recv_bytes == 262144 && send_bytes == 131072 && busy_poll_us == 50)
+    // A larger explicit room is the caller's choice and stays.
+    assert(slot_of(iroh.udp_options(custom(2048), 1452)) == 2048)
+    assert(slot_of(iroh.udp_options(custom(65792), 1200)) == 65792)
+}
+
+fn counting(len: u64) -> Bytes {
+    let mut d: Bytes = list.with_capacity(len)
+    for i in 0u64 .. len {
+        list.push(mut d, int.narrow(i % 251))
+    }
+    take d
+}
+
+fn bound(n: Net, take opts: UdpOptions) -> (UdpSocket, Addr) waits {
+    result.unwrap(host.udp_bind(n, std.net.localhost(0), take opts))
+}
+
+/// Sends one `len`-byte datagram from `from` to `to` and receives it on `at`: its
+/// reported length, whether it was cut, and the bytes that reached the buffer.
+fn carry(
+    mut from: UdpSocket,
+    to: Addr,
+    mut at: UdpSocket,
+    clock: Clock,
+    len: u64,
+) -> (u64, bool, Bytes) waits {
+    let data = counting(len)
+    let tx: List[UdpTx] = [UdpTx(to, at: 0, len: len, ecn: 0, dscp: 0)]
+    if result.unwrap(host.udp_send(mut from, data, tx, Never)) != 1 {
+        fail("the \(len)-byte datagram did not leave")
+    }
+    let mut buf: Bytes = list.with_capacity(65536)
+    let mut packets: List[UdpPacket] = list.with_capacity(4)
+    let deadline = host.mono_ns(clock) + 1000000000
+    while list.len(packets) == 0 {
+        if host.mono_ns(clock) >= deadline {
+            fail("the \(len)-byte datagram never arrived")
+        }
+        match host.udp_recv(mut at, mut buf, mut packets, At(clock, deadline)) {
+            Ok(_) => (),
+            Error(TimedOut) => (),
+            Error(_) => fail("receive failed"),
+        }
+    }
+    if list.len(packets) != 1 {
+        fail("one send arrived as \(list.len(packets)) datagrams")
+    }
+    let UdpPacket(at: start, len: got, truncated, ..) = packets[0]
+    (got, truncated, clone(list.slice(buf, start, list.len(buf))))
+}
+
+/// bug: an endpoint's socket keeps the 1,536-byte default slot, so every datagram over
+/// 1,280 bytes, every path MTU probe toward 1,452 included, is cut before QUIC sees it.
+/// oracle: the sent bytes. The default-slot socket is the control: it must cut the same
+/// 1,281- and 1,452-byte datagrams to its 1,280-byte room, or this law proves nothing.
+@test
+fn datagrams_up_to_max_mtu_arrive_whole(n: Net, clock: Clock) waits {
+    let (sender_sock, _) = bound(n, net.udp_defaults())
+    let mut sender = take sender_sock
+    let (sized_sock, sized_at) = bound(n, iroh.udp_options(net.udp_defaults(), 1452))
+    let mut sized = take sized_sock
+    let (plain_sock, plain_at) = bound(n, net.udp_defaults())
+    let mut plain = take plain_sock
+    for len in [1200u64, 1280u64, 1281u64, 1452u64] {
+        let (got, cut, body) = carry(mut sender, sized_at, mut sized, clock, len)
+        if got != len || cut || body != counting(len) {
+            fail("a \(len)-byte datagram arrived as \(list.len(body)) of \(got) bytes, cut: \(cut)")
+        }
+    }
+    let (got, cut, body) = carry(mut sender, plain_at, mut plain, clock, 1280)
+    assert(got == 1280 && !cut && body == counting(1280))
+    for len in [1281u64, 1452u64] {
+        let (got, cut, body) = carry(mut sender, plain_at, mut plain, clock, len)
+        if got != len || !cut || list.len(body) != 1280 {
+            fail(
+                "the default slot passed a \(len)-byte datagram as \(list.len(body)) bytes, cut: \(cut)",
+            )
+        }
+    }
+}
+
+/// bug: the largest IPv4 datagram overflows the computed slot or the slot bound.
+/// oracle: the sent bytes; 65,507 is the IPv4 payload maximum.
+@test
+fn largest_ipv4_datagram_arrives_whole(n: Net, clock: Clock) waits {
+    let (sender_sock, _) = bound(n, net.udp_defaults())
+    let mut sender = take sender_sock
+    let (sized_sock, sized_at) = bound(n, iroh.udp_options(net.udp_defaults(), 65507))
+    let mut sized = take sized_sock
+    let (got, cut, body) = carry(mut sender, sized_at, mut sized, clock, 65507)
+    if got != 65507 || cut || body != counting(65507) {
+        fail("the 65,507-byte datagram arrived as \(list.len(body)) of \(got) bytes, cut: \(cut)")
+    }
+}

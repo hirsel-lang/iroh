@@ -87,7 +87,7 @@ fn words(a: Args) -> List[String] {
 }
 
 fn bind(n: Net, at: Addr) -> Result[(UdpSocket, Addr), Failure] waits {
-    match host.udp_bind(n, at, net.udp_defaults()) {
+    match host.udp_bind(n, at, iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu)) {
         Ok((take socket, bound)) => Ok((take socket, bound)),
         Error(e) => {
             let mut line = string.from("cannot bind UDP: ")

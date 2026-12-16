@@ -1,0 +1,35 @@
+// UDP socket options sized for the endpoint's largest datagram. The host truncates any
+// datagram longer than one receive slot's payload room, `slot_bytes` less a 256-byte
+// header, before QUIC sees it, so a slot smaller than `max_mtu` would cut every path MTU
+// probe above it and pin the connection to the smallest packet size.
+
+/// Bytes of each receive slot the host keeps for its own header.
+const SLOT_HEADER_BYTES: u64 = 256
+
+/// The smallest `slot_bytes` the host accepts.
+const SLOT_MIN_BYTES: u64 = 1536
+
+/// `base` with receive slots that hold a whole `max_mtu`-byte datagram: the smallest
+/// multiple of 8 that is at least `max_mtu` plus the slot header and at least 1,536. A
+/// larger `base.slot_bytes` is kept, and every other option is `base`'s. Every `u16` fits:
+/// 65,535 needs 65,792 bytes, the host's largest slot.
+pub fn udp_options(take base: UdpOptions, max_mtu: u16) -> UdpOptions {
+    let UdpOptions(
+        slots,
+        slot_bytes,
+        recv_bytes,
+        send_bytes,
+        busy_poll_us,
+        stamps: take stamps,
+    ) = take base
+    let need: u64 = int.widen(max_mtu) + SLOT_HEADER_BYTES
+    let fit = order.max((need + 7) / 8 * 8, SLOT_MIN_BYTES)
+    UdpOptions(
+        slots,
+        slot_bytes: order.max(slot_bytes, int.narrow(fit)),
+        recv_bytes,
+        send_bytes,
+        busy_poll_us,
+        stamps: take stamps,
+    )
+}

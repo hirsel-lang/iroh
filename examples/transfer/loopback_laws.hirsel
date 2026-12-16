@@ -13,7 +13,8 @@ type Side {
 }
 
 fn side(n: Net, r: Random) -> Side waits {
-    let (sock, addr) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    let (sock, addr) = result
+        .unwrap(host.udp_bind(n, std.net.localhost(0), iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu)))
     Side(
         e: result.unwrap(iroh.create(r, transfer.ALPN)),
         sock: take sock,

@@ -4,7 +4,7 @@ Create one endpoint per identity and application protocol. Use `create` for a fr
 
 A listener calls `allow` for each peer it accepts. A dialer supplies the expected ID and an explicit address to `dial`. Calling `dial` with the local ID returns `InvalidId` even if the caller supplied a different address. The returned handle for a successful dial is pending until `Connected`. Use `peer` on an admitted handle to read the identity. Withdrawing admission with `deny` also closes that peer’s accepted inbound connections.
 
-Drive the endpoint with a UDP socket and a monotonic deadline. Consume the appended events in order. A successful write can accept only part of its input, so retain the unsent suffix. Continue driving after requesting a close to let pending packets leave. See the [echo program](../examples/peer/main.hirsel) and [two-endpoint tests](../tests/direct/direct_laws.hirsel).
+Drive the endpoint with a UDP socket and a monotonic deadline. Bind that socket with `udp_options(base, max_mtu)` and the endpoint's `max_mtu`, so each receive slot holds a whole datagram of that size; the default 1,536-byte slot cuts anything over 1,280 bytes, path MTU probes included. Consume the appended events in order. A successful write can accept only part of its input, so retain the unsent suffix. Continue driving after requesting a close to let pending packets leave. See the [echo program](../examples/peer/main.hirsel) and [two-endpoint tests](../tests/direct/direct_laws.hirsel).
 
 ## Idle connections
 

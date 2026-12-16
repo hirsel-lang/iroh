@@ -25,13 +25,16 @@ pub fn bind_local(network: Net) -> (UdpSocket, Addr) waits {
         .unwrap(host.udp_bind(
         network,
         std.net.localhost(0),
-        UdpOptions(
-            slots: 64,
-            slot_bytes: 2048,
-            recv_bytes: 0,
-            send_bytes: 0,
-            busy_poll_us: 0,
-            stamps: None,
+        iroh.udp_options(
+            UdpOptions(
+                slots: 64,
+                slot_bytes: 2048,
+                recv_bytes: 0,
+                send_bytes: 0,
+                busy_poll_us: 0,
+                stamps: None,
+            ),
+            iroh.defaults().max_mtu,
         ),
     ))
 }

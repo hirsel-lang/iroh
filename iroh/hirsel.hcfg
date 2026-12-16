@@ -11,6 +11,7 @@ pkg_v1.Package(
         ("wire.hirsel", "iroh"),
         ("echo.hirsel", "iroh"),
         ("block.hirsel", "iroh"),
+        ("socket.hirsel", "iroh"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
@@ -30,6 +31,7 @@ pkg_v1.Package(
             ("admission_laws.hirsel", "laws"),
             ("echo_laws.hirsel", "laws"),
             ("block_laws.hirsel", "laws"),
+            ("socket_laws.hirsel", "laws"),
         ],
         root_limit: Some(268435456),
         grants: [

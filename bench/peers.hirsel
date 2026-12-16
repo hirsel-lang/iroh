@@ -133,7 +133,7 @@ pub type Outcome: send {
 /// task has ended or been cancelled.
 pub fn run(tasks: Tasks, n: Net, clock: Clock, r: Random, take plan: Run) -> Result[Outcome, Failure] waits {
     let deadline = host.mono_ns(clock) + plan.limit_ns
-    let (take server_sock, server_at) = bind(n, plan.v6)?
+    let (take server_sock, server_at) = bind(n, plan.v6, plan.max_mtu)?
     let (ids_tx, ids_rx): (Sender[Option[List[Bytes]]], Receiver[Option[List[Bytes]]]) = channel.new(1)
     let (ready_tx, ready_rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
     let (stop_tx, stop_rx): (Sender[()], Receiver[()]) = channel.new(1)
@@ -159,7 +159,7 @@ pub fn run(tasks: Tasks, n: Net, clock: Clock, r: Random, take plan: Run) -> Res
     let mut clients: List[Task[Result[ClientResult, Failure]]] = list.with_capacity(plan.clients)
     let mut failure: Option[Failure] = None
     for i in 0u64 .. plan.clients {
-        let (take sock, _) = match bind(n, plan.v6) {
+        let (take sock, _) = match bind(n, plan.v6, plan.max_mtu) {
             Ok(take bound) => take bound,
             Error(f) => {
                 failure = Some(f)
@@ -343,13 +343,14 @@ fn unset(f: Option[Failure]) -> bool noalloc {
     }
 }
 
-fn bind(n: Net, v6: bool) -> Result[(UdpSocket, Addr), Failure] waits {
+/// A loopback UDP socket whose slots hold a whole `max_mtu`-byte datagram.
+fn bind(n: Net, v6: bool, max_mtu: u16) -> Result[(UdpSocket, Addr), Failure] waits {
     let at = if v6 {
         std.net.localhost_v6(0)
     } else {
         std.net.localhost(0)
     }
-    match host.udp_bind(n, at, net.udp_defaults()) {
+    match host.udp_bind(n, at, iroh.udp_options(net.udp_defaults(), max_mtu)) {
         Ok(take bound) => Ok(take bound),
         Error(_) => Error(Endpoint("cannot bind a loopback UDP socket")),
     }
