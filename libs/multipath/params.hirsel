@@ -1,0 +1,281 @@
+pub fn empty_params() -> ExtensionParams noalloc {
+    ExtensionParams(initial_max_path_id: None, max_remote_nat_traversal_addresses: None)
+}
+
+/// Converts a maximum concurrent path count to the wire initial_max_path_id parameter.
+/// Zero disables multipath; one permits path 0 only.
+pub fn initial_max_path_id_from_max_paths(max_concurrent_paths: u32) -> Option[u32] noalloc {
+    if max_concurrent_paths == 0 {
+        None
+    } else {
+        Some(max_concurrent_paths - 1)
+    }
+}
+
+/// Builds extension parameters from concurrent path and NAT traversal address counts.
+/// Zero disables the corresponding parameter without enabling the other.
+pub fn config_params(
+    max_concurrent_paths: u32,
+    max_remote_nat_addresses: u8,
+) -> ExtensionParams noalloc {
+    let nat = if max_remote_nat_addresses == 0 {
+        None
+    } else {
+        Some(max_remote_nat_addresses)
+    }
+    ExtensionParams(
+        initial_max_path_id: initial_max_path_id_from_max_paths(max_concurrent_paths),
+        max_remote_nat_traversal_addresses: nat,
+    )
+}
+
+pub fn is_extension_parameter_id(id: u64) -> bool noalloc {
+    id == TP_INITIAL_MAX_PATH_ID || id == TP_N0_NAT_TRAVERSAL
+}
+
+pub fn validate_params(params: ExtensionParams) -> Result[(), WireError] noalloc {
+    if let Some(n) = params.max_remote_nat_traversal_addresses {
+        if n == 0 {
+            return Error(IllegalParameterValue(TP_N0_NAT_TRAVERSAL))
+        }
+    }
+    Ok(())
+}
+
+/// Checks local extension parameters against the local connection ID length before sending.
+pub fn validate_local_offer(
+    params: ExtensionParams,
+    local_cid_len: u64,
+) -> Result[(), WireError] noalloc {
+    validate_params(params)?
+    if params.initial_max_path_id != None && local_cid_len == 0 {
+        return Error(ZeroLengthCidWithMultipath)
+    }
+    Ok(())
+}
+
+pub fn parameters_encoded_len(params: ExtensionParams) -> Result[u64, WireError] noalloc {
+    validate_params(params)?
+    let mut total = 0u64
+    if let Some(id) = params.initial_max_path_id {
+        let val_len = path_id_len(id)
+        total += varint_len(TP_INITIAL_MAX_PATH_ID) + varint_len(val_len) + val_len
+    }
+    if let Some(_) = params.max_remote_nat_traversal_addresses {
+        total += varint_len(TP_N0_NAT_TRAVERSAL) + 1 + 1
+    }
+    Ok(total)
+}
+
+/// Appends encoded multipath and n0 NAT traversal transport parameter TLVs.
+/// On error, out is left at its entry length.
+pub fn encode_parameters(mut out: Bytes, params: ExtensionParams) -> Result[u64, WireError] {
+    let total = parameters_encoded_len(params)?
+    if total == 0 {
+        return Ok(0)
+    }
+    let mark = list.len(out)
+    if let Error(e) = reserve_bytes(mut out, total) {
+        list.truncate(mut out, mark)
+        return Error(e)
+    }
+    if let Some(id) = params.initial_max_path_id {
+        let val_len = path_id_len(id)
+        put_varint_unchecked(mut out, TP_INITIAL_MAX_PATH_ID)
+        put_varint_unchecked(mut out, val_len)
+        put_varint_unchecked(mut out, int.widen(id))
+    }
+    if let Some(max_addrs) = params.max_remote_nat_traversal_addresses {
+        put_varint_unchecked(mut out, TP_N0_NAT_TRAVERSAL)
+        list.push(mut out, 1u8)
+        list.push(mut out, max_addrs)
+    }
+    Ok(total)
+}
+
+/// Parses a single transport parameter value slice [at..end] into params when id is known.
+/// Returns Ok(true) if handled, Ok(false) if id is not a multipath or NAT traversal parameter.
+pub fn decode_parameter_value(
+    mut params: ExtensionParams,
+    id: u64,
+    input: Bytes,
+    at: u64,
+    end: u64,
+) -> Result[bool, WireError] noalloc {
+    if at > end || end > list.len(input) {
+        return Error(Bounds)
+    }
+    if id == TP_INITIAL_MAX_PATH_ID {
+        if params.initial_max_path_id != None {
+            return Error(DuplicateParameter(id))
+        }
+        let mut sub = std.cursor.over(input, at, end) ?=> |_| Bounds
+        let value_len = end - at
+        let raw = std.cursor.quic_varint(mut sub) ?=> |_| MalformedParameter(id)
+        if std.cursor.remaining(sub) != 0 {
+            return Error(MalformedParameter(id))
+        }
+        if raw > int.widen(MAX_PATH_ID) {
+            return Error(IllegalParameterValue(id))
+        }
+        if value_len != varint_len(raw) {
+            return Error(MalformedParameter(id))
+        }
+        params.initial_max_path_id = Some(int.narrow(raw))
+        return Ok(true)
+    }
+    if id == TP_N0_NAT_TRAVERSAL {
+        if params.max_remote_nat_traversal_addresses != None {
+            return Error(DuplicateParameter(id))
+        }
+        if end - at != 1 {
+            return Error(MalformedParameter(id))
+        }
+        let v = input[at]
+        if v == 0 {
+            return Error(IllegalParameterValue(id))
+        }
+        params.max_remote_nat_traversal_addresses = Some(v)
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+/// Decodes a QUIC transport parameter TLV block [at..end], rejecting duplicates including unknown IDs.
+pub fn decode_parameters(input: Bytes, at: u64, end: u64) -> Result[DecodedParams, WireError] {
+    if at > end || end > list.len(input) {
+        return Error(Bounds)
+    }
+    let mut c = std.cursor.over(input, at, end) ?=> |_| Bounds
+    let mut params = empty_params()
+    let mut seen: Map[u64, bool] = map.new()
+    let mut unknown_count = 0u64
+    let mut pos = at
+    while std.cursor.remaining(c) > 0 {
+        let before_id = std.cursor.remaining(c)
+        let id = std.cursor.quic_varint(mut c) ?=> |_| MalformedParameter(0)
+        pos += before_id - std.cursor.remaining(c)
+        if let Some(_) = map.get(seen, id) {
+            return Error(DuplicateParameter(id))
+        }
+        let before_len = std.cursor.remaining(c)
+        let len = std.cursor.quic_varint(mut c) ?=> |_| MalformedParameter(id)
+        pos += before_len - std.cursor.remaining(c)
+        if len > std.cursor.remaining(c) {
+            return Error(MalformedParameter(id))
+        }
+        let _ = std.cursor.take_bytes(mut c, len) ?=> |_| MalformedParameter(id)
+        let value_start = pos
+        let value_end = pos + len
+        pos = value_end
+        map.insert(mut seen, id, true)
+        let handled = decode_parameter_value(mut params, id, input, value_start, value_end)?
+        if !handled {
+            unknown_count += 1
+        }
+    }
+    Ok(DecodedParams(params: params, unknown_count: unknown_count, consumed: end - at))
+}
+
+/// Evaluates multipath and n0 NAT traversal negotiation from local and peer parameters.
+pub fn negotiate(
+    role: Role,
+    local: ExtensionParams,
+    remote: ExtensionParams,
+    local_cid_len: u64,
+    remote_cid_len: u64,
+) -> Result[NegotiatedExtensions, WireError] noalloc {
+    validate_params(local)?
+    validate_params(remote)?
+    if remote.initial_max_path_id != None && (local_cid_len == 0 || remote_cid_len == 0) {
+        return Error(ZeroLengthCidWithMultipath)
+    }
+    let multipath = match (local.initial_max_path_id, remote.initial_max_path_id) {
+        (Some(local_max), Some(remote_max)) => {
+            let initial_max = if local_max < remote_max {
+                local_max
+            } else {
+                remote_max
+            }
+            Some(MultipathNegotiated(
+                local_max_path_id: local_max,
+                remote_max_path_id: remote_max,
+                initial_max_path_id: initial_max,
+            ))
+        },
+        _ => None,
+    }
+    let nat_traversal = if multipath != None {
+        match (
+            local.max_remote_nat_traversal_addresses,
+            remote.max_remote_nat_traversal_addresses,
+        ) {
+            (
+                Some(local_max_remote),
+                Some(remote_max_remote),
+            ) => Some(NatTraversalNegotiated(
+                max_remote_addresses: local_max_remote,
+                max_local_addresses: remote_max_remote,
+            )),
+            _ => None,
+        }
+    } else {
+        None
+    }
+    Ok(NegotiatedExtensions(role: role, multipath: multipath, nat_traversal: nat_traversal))
+}
+
+pub fn is_multipath_negotiated(state: NegotiatedExtensions) -> bool noalloc {
+    state.multipath != None
+}
+
+pub fn is_nat_traversal_negotiated(state: NegotiatedExtensions) -> bool noalloc {
+    state.nat_traversal != None
+}
+
+/// Validates 0-RTT resumption parameter compatibility.
+pub fn validate_resumption(
+    cached: ExtensionParams,
+    current: ExtensionParams,
+) -> Result[(), WireError] noalloc {
+    validate_params(cached)?
+    validate_params(current)?
+    if cached.max_remote_nat_traversal_addresses != current.max_remote_nat_traversal_addresses {
+        return Error(ResumptionMismatch)
+    }
+    Ok(())
+}
+
+/// Applies a received MAX_PATH_ID frame monotonically; returns true if the peer limit increased.
+pub fn apply_remote_max_path_id(
+    mut state: NegotiatedExtensions,
+    path_id: u32,
+) -> Result[bool, WireError] noalloc {
+    let Some(mp0) = state.multipath else {
+        return Error(NotNegotiated(FRAME_MAX_PATH_ID))
+    }
+    let mut mp = mp0
+    if path_id > mp.remote_max_path_id {
+        mp.remote_max_path_id = path_id
+        state.multipath = Some(mp)
+        return Ok(true)
+    }
+    Ok(false)
+}
+
+/// Records a monotonically increased locally advertised MAX_PATH_ID limit.
+pub fn advance_local_max_path_id(
+    mut state: NegotiatedExtensions,
+    path_id: u32,
+) -> Result[bool, WireError] noalloc {
+    let Some(mp0) = state.multipath else {
+        return Error(NotNegotiated(FRAME_MAX_PATH_ID))
+    }
+    let mut mp = mp0
+    if path_id > mp.local_max_path_id {
+        mp.local_max_path_id = path_id
+        state.multipath = Some(mp)
+        return Ok(true)
+    }
+    Ok(false)
+}

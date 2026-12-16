@@ -1,0 +1,1203 @@
+fn assert_wire(frame: multipath.ExtensionFrame, expected: Bytes) {
+    let expected_len = list.len(expected)
+    let computed_len = result.unwrap(multipath.frame_encoded_len(frame))
+    if computed_len != expected_len {
+        fail("frame_encoded_len mismatch")
+    }
+    let mut out: Bytes = list.new()
+    let written = result.unwrap(multipath.encode_frame(mut out, frame))
+    if written != expected_len || out != expected {
+        fail("encode_frame literal wire mismatch")
+    }
+    let decoded = result.unwrap(multipath.decode_frame(expected, 0, expected_len))
+    if decoded.consumed != expected_len || decoded.frame != frame {
+        fail("decode_frame literal wire mismatch")
+    }
+}
+
+fn assert_all_prefixes_fail(wire: Bytes, expected_ft: u64) {
+    let n = list.len(wire)
+    let mut prefix_len = 0u64
+    while prefix_len < n {
+        match multipath.decode_frame(wire, 0, prefix_len) {
+            Error(Truncated) => {
+                if multipath.transport_error_code(Truncated)
+                    != Some(multipath.ERR_FRAME_ENCODING_ERROR) {
+                    fail("Truncated error code mismatch")
+                }
+            },
+            Error(FrameEncodingError(ft)) => {
+                if ft != expected_ft {
+                    fail("truncated body attributed wrong frame type")
+                }
+                if multipath.transport_error_code(FrameEncodingError(ft))
+                    != Some(multipath.ERR_FRAME_ENCODING_ERROR) {
+                    fail("FrameEncodingError code mismatch")
+                }
+            },
+            _ => fail("truncated frame prefix was not rejected"),
+        }
+        prefix_len += 1
+    }
+}
+
+fn sample_ack_ranges() -> List[multipath.AckRange] {
+    let mut ranges: List[multipath.AckRange] = list.new()
+    list.push(mut ranges, multipath.AckRange(smallest: 14, largest: 14))
+    list.push(mut ranges, multipath.AckRange(smallest: 10, largest: 11))
+    list.push(mut ranges, multipath.AckRange(smallest: 5, largest: 5))
+    list.push(mut ranges, multipath.AckRange(smallest: 1, largest: 3))
+    take ranges
+}
+
+fn sample_new_cid(path_id: u32) -> multipath.PathNewCidFields {
+    multipath.PathNewCidFields(
+        path_id: path_id,
+        sequence: 31,
+        retire_prior_to: 13,
+        cid: b"\xab\xab\xab\xab\xab\xab\xab\xab",
+        reset_token: b"\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd",
+    )
+}
+
+@test
+fn literal_frame_vectors_and_truncations() -> Result[(), ()] {
+    let path_ack = multipath
+        .PathAck(multipath.PathAckFields(
+        path_id: multipath.MAX_PATH_ID,
+        delay: 42,
+        ranges: sample_ack_ranges(),
+        ecn: None,
+    ))
+    let path_ack_wire =
+        b"\x3e\xc0\x00\x00\x00\xff\xff\xff\xff\x0e\x2a\x03\x00\x01\x01\x03\x00\x00\x02"
+    assert_wire(path_ack, path_ack_wire)
+    assert_all_prefixes_fail(path_ack_wire, multipath.FRAME_PATH_ACK)
+
+    let path_ack_ecn = multipath
+        .PathAck(multipath.PathAckFields(
+        path_id: multipath.MAX_PATH_ID,
+        delay: 42,
+        ranges: sample_ack_ranges(),
+        ecn: Some(multipath.EcnCounts(ect0: 42, ect1: 24, ce: 12)),
+    ))
+    let path_ack_ecn_wire =
+        b"\x3f\xc0\x00\x00\x00\xff\xff\xff\xff\x0e\x2a\x03\x00\x01\x01\x03\x00\x00\x02\x2a\x18\x0c"
+    assert_wire(path_ack_ecn, path_ack_ecn_wire)
+    assert_all_prefixes_fail(path_ack_ecn_wire, multipath.FRAME_PATH_ACK_ECN)
+
+    let abandon = multipath.PathAbandon(path_id: 42, error_code: multipath.ERR_NO_ERROR)
+    let abandon_wire = b"\x7e\x75\x2a\x00"
+    assert_wire(abandon, abandon_wire)
+    assert_all_prefixes_fail(abandon_wire, multipath.FRAME_PATH_ABANDON)
+
+    let abandon_poor = multipath.PathAbandon(
+        path_id: 7,
+        error_code: multipath.ERR_PATH_UNSTABLE_OR_POOR,
+    )
+    assert_wire(abandon_poor, b"\x7e\x75\x07\x7e\x76")
+
+    let backup = multipath.PathStatusBackup(path_id: 42, status_seq_no: 73)
+    let backup_wire = b"\x7e\x76\x2a\x40\x49"
+    assert_wire(backup, backup_wire)
+    assert_all_prefixes_fail(backup_wire, multipath.FRAME_PATH_STATUS_BACKUP)
+
+    let available = multipath.PathStatusAvailable(path_id: 42, status_seq_no: 73)
+    let available_wire = b"\x7e\x77\x2a\x40\x49"
+    assert_wire(available, available_wire)
+    assert_all_prefixes_fail(available_wire, multipath.FRAME_PATH_STATUS_AVAILABLE)
+
+    let new_cid_frame = multipath.PathNewConnectionId(sample_new_cid(22))
+    let new_cid_wire =
+        b"\x7e\x78\x16\x1f\x0d\x08\xab\xab\xab\xab\xab\xab\xab\xab\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd"
+    assert_wire(new_cid_frame, new_cid_wire)
+    assert_all_prefixes_fail(new_cid_wire, multipath.FRAME_PATH_NEW_CONNECTION_ID)
+
+    let mut direct_cid: Bytes = list.new()
+    let direct_len = result
+        .unwrap(multipath.write_path_new_cid(
+        mut direct_cid,
+        22,
+        31,
+        13,
+        b"\xab\xab\xab\xab\xab\xab\xab\xab",
+        b"\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd\xcd",
+    ))
+    if direct_len != list.len(new_cid_wire) || direct_cid != new_cid_wire {
+        fail("write_path_new_cid mismatch")
+    }
+
+    let retire_cid = multipath.PathRetireConnectionId(path_id: 22, sequence: 31)
+    let retire_wire = b"\x7e\x79\x16\x1f"
+    assert_wire(retire_cid, retire_wire)
+    assert_all_prefixes_fail(retire_wire, multipath.FRAME_PATH_RETIRE_CONNECTION_ID)
+
+    let max_path = multipath.MaxPathId(max_path_id: 7)
+    let max_path_wire = b"\x7e\x7a\x07"
+    assert_wire(max_path, max_path_wire)
+    assert_all_prefixes_fail(max_path_wire, multipath.FRAME_MAX_PATH_ID)
+
+    let paths_blocked = multipath.PathsBlocked(max_path_id: 22)
+    let paths_blocked_wire = b"\x7e\x7b\x16"
+    assert_wire(paths_blocked, paths_blocked_wire)
+    assert_all_prefixes_fail(paths_blocked_wire, multipath.FRAME_PATHS_BLOCKED)
+
+    let cids_blocked = multipath.PathCidsBlocked(path_id: 23, next_seq: 32)
+    let cids_blocked_wire = b"\x7e\x7c\x17\x20"
+    assert_wire(cids_blocked, cids_blocked_wire)
+    assert_all_prefixes_fail(cids_blocked_wire, multipath.FRAME_PATH_CIDS_BLOCKED)
+
+    let add_v4 = multipath.AddAddress(seq_no: 42, addr: Addr(ip: V4(127, 0, 0, 1), port: 4242))
+    let add_v4_wire = b"\x80\x3d\x7f\x90\x2a\x7f\x00\x00\x01\x10\x92"
+    assert_wire(add_v4, add_v4_wire)
+    assert_all_prefixes_fail(add_v4_wire, multipath.FRAME_ADD_IPV4_ADDRESS)
+
+    let add_v6 = multipath.AddAddress(
+        seq_no: 1,
+        addr: Addr(ip: V6(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1), port: 4433),
+    )
+    let add_v6_wire =
+        b"\x80\x3d\x7f\x91\x01\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x11\x51"
+    assert_wire(add_v6, add_v6_wire)
+    assert_all_prefixes_fail(add_v6_wire, multipath.FRAME_ADD_IPV6_ADDRESS)
+
+    // IPv4-mapped IPv6 address must round-trip losslessly as IPv6 on the wire.
+    let add_v4_mapped = multipath.AddAddress(
+        seq_no: 2,
+        addr: Addr(ip: V6(0, 0, 0, 0, 0, 0xffff, 0x0102, 0x0304), port: 51820),
+    )
+    let add_v4_mapped_wire =
+        b"\x80\x3d\x7f\x91\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x01\x02\x03\x04\xca\x6c"
+    assert_wire(add_v4_mapped, add_v4_mapped_wire)
+
+    let reach_v4 = multipath.ReachOut(round: 1, addr: Addr(ip: V4(192, 0, 2, 10), port: 51820))
+    let reach_v4_wire = b"\x80\x3d\x7f\x92\x01\xc0\x00\x02\x0a\xca\x6c"
+    assert_wire(reach_v4, reach_v4_wire)
+    assert_all_prefixes_fail(reach_v4_wire, multipath.FRAME_REACH_OUT_IPV4)
+
+    let reach_v6 = multipath.ReachOut(
+        round: 42,
+        addr: Addr(ip: V6(0, 0, 0, 0, 0, 0, 0, 1), port: 4242),
+    )
+    let reach_v6_wire =
+        b"\x80\x3d\x7f\x93\x2a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x10\x92"
+    assert_wire(reach_v6, reach_v6_wire)
+    assert_all_prefixes_fail(reach_v6_wire, multipath.FRAME_REACH_OUT_IPV6)
+
+    let remove_addr = multipath.RemoveAddress(seq_no: 10)
+    let remove_wire = b"\x80\x3d\x7f\x94\x0a"
+    assert_wire(remove_addr, remove_wire)
+    assert_all_prefixes_fail(remove_wire, multipath.FRAME_REMOVE_ADDRESS)
+
+    Ok(())
+}
+
+@test
+fn max_size_bounds_and_packet_streaming() -> Result[(), ()] {
+    let max_v = multipath.MAX_VARINT
+    let max_p = multipath.MAX_PATH_ID
+    let cid20 = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14"
+    let tok16 = b"\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f"
+
+    if result
+        .unwrap(multipath
+        .frame_encoded_len(multipath.PathAbandon(path_id: max_p, error_code: max_v)))
+        != multipath.SIZE_BOUND_PATH_ABANDON {
+        fail("SIZE_BOUND_PATH_ABANDON mismatch")
+    }
+    if result
+        .unwrap(multipath
+        .frame_encoded_len(multipath.PathStatusBackup(path_id: max_p, status_seq_no: max_v)))
+        != multipath.SIZE_BOUND_PATH_STATUS {
+        fail("SIZE_BOUND_PATH_STATUS mismatch")
+    }
+    if result
+        .unwrap(multipath
+        .frame_encoded_len(multipath
+        .PathNewConnectionId(multipath.PathNewCidFields(
+        path_id: max_p,
+        sequence: max_v,
+        retire_prior_to: max_v,
+        cid: cid20,
+        reset_token: clone(tok16),
+    ))))
+        != multipath.SIZE_BOUND_PATH_NEW_CID {
+        fail("SIZE_BOUND_PATH_NEW_CID mismatch")
+    }
+    if result
+        .unwrap(multipath
+        .frame_encoded_len(multipath.PathRetireConnectionId(path_id: max_p, sequence: max_v)))
+        != multipath.SIZE_BOUND_PATH_RETIRE_CID {
+        fail("SIZE_BOUND_PATH_RETIRE_CID mismatch")
+    }
+    if result.unwrap(multipath.frame_encoded_len(multipath.MaxPathId(max_path_id: max_p)))
+        != multipath.SIZE_BOUND_MAX_PATH_ID {
+        fail("SIZE_BOUND_MAX_PATH_ID mismatch")
+    }
+    if result.unwrap(multipath.frame_encoded_len(multipath.PathsBlocked(max_path_id: max_p)))
+        != multipath.SIZE_BOUND_PATHS_BLOCKED {
+        fail("SIZE_BOUND_PATHS_BLOCKED mismatch")
+    }
+    if result
+        .unwrap(multipath
+        .frame_encoded_len(multipath.PathCidsBlocked(path_id: max_p, next_seq: max_v)))
+        != multipath.SIZE_BOUND_PATH_CIDS_BLOCKED {
+        fail("SIZE_BOUND_PATH_CIDS_BLOCKED mismatch")
+    }
+    if result
+        .unwrap(multipath
+        .frame_encoded_len(multipath.AddAddress(
+        seq_no: max_v,
+        addr: Addr(ip: V6(0xffff, 0, 0, 0, 0, 0, 0, 1), port: 65535),
+    )))
+        != multipath.SIZE_BOUND_ADD_ADDRESS {
+        fail("SIZE_BOUND_ADD_ADDRESS mismatch")
+    }
+    if result
+        .unwrap(multipath
+        .frame_encoded_len(multipath.ReachOut(
+        round: max_v,
+        addr: Addr(ip: V6(0xffff, 0, 0, 0, 0, 0, 0, 1), port: 65535),
+    )))
+        != multipath.SIZE_BOUND_REACH_OUT {
+        fail("SIZE_BOUND_REACH_OUT mismatch")
+    }
+    if result.unwrap(multipath.frame_encoded_len(multipath.RemoveAddress(seq_no: max_v)))
+        != multipath.SIZE_BOUND_REMOVE_ADDRESS {
+        fail("SIZE_BOUND_REMOVE_ADDRESS mismatch")
+    }
+
+    // Multi-frame packet with leading and trailing guard bytes for QUIC slice parsing.
+    let mut pkt: Bytes = list.new()
+    list.push(mut pkt, 0xaa)
+    let start = list.len(pkt)
+    let f0 = multipath.PathsBlocked(max_path_id: 22)
+    let f1 = multipath.PathCidsBlocked(path_id: 23, next_seq: 32)
+    let f2 = multipath
+        .PathAck(multipath.PathAckFields(
+        path_id: 3,
+        delay: 15,
+        ranges: sample_ack_ranges(),
+        ecn: Some(multipath.EcnCounts(ect0: 1, ect1: 2, ce: 3)),
+    ))
+    let f3 = multipath
+        .PathNewConnectionId(multipath.PathNewCidFields(
+        path_id: 1,
+        sequence: 0,
+        retire_prior_to: 0,
+        cid: b"\x99",
+        reset_token: tok16,
+    ))
+    let f4 = multipath.AddAddress(seq_no: 0, addr: Addr(ip: V4(10, 0, 0, 1), port: 0))
+    let _ = result.unwrap(multipath.encode_frame(mut pkt, f0))
+    let _ = result.unwrap(multipath.encode_frame(mut pkt, f1))
+    let _ = result.unwrap(multipath.encode_frame(mut pkt, f2))
+    let _ = result.unwrap(multipath.encode_frame(mut pkt, f3))
+    let _ = result.unwrap(multipath.encode_frame(mut pkt, f4))
+    let end = list.len(pkt)
+    list.push(mut pkt, 0xbb)
+
+    let mut at = start
+    let mut scratch: List[multipath.AckRange] = list.new()
+
+    let (pt0, plen0) = result.unwrap(multipath.peek_frame_type(pkt, at, end))
+    if pt0 != multipath.FRAME_PATHS_BLOCKED || plen0 != 2 {
+        fail("peek_frame_type mismatch")
+    }
+    let d0 = result.unwrap(multipath.decode_frame_into(pkt, at, end, mut scratch))
+    if d0.frame != f0 || d0.consumed != 3 || list.len(scratch) != 0 {
+        fail("multi-frame 0 mismatch")
+    }
+    at += d0.consumed
+
+    let d1 = result.unwrap(multipath.decode_frame_into(pkt, at, end, mut scratch))
+    if d1.frame != f1 || d1.consumed != 4 {
+        fail("multi-frame 1 mismatch")
+    }
+    at += d1.consumed
+
+    let d2 = result.unwrap(multipath.decode_frame_into(pkt, at, end, mut scratch))
+    match d2.frame {
+        PathAck(ack) => {
+            if ack.path_id != 3
+                || ack.delay != 15
+                || list.len(ack.ranges) != 0
+                || scratch != sample_ack_ranges()
+                || ack.ecn != Some(multipath.EcnCounts(ect0: 1, ect1: 2, ce: 3)) {
+                fail("decode_frame_into PathAck mismatch")
+            }
+        },
+        _ => fail("expected PathAck"),
+    }
+    at += d2.consumed
+
+    let d3 = result.unwrap(multipath.decode_frame_into(pkt, at, end, mut scratch))
+    if d3.frame != f3 {
+        fail("multi-frame 3 mismatch")
+    }
+    at += d3.consumed
+
+    let d4 = result.unwrap(multipath.decode_frame_into(pkt, at, end, mut scratch))
+    if d4.frame != f4 || at + d4.consumed != end {
+        fail("multi-frame 4 mismatch")
+    }
+
+    // Verify decode_frame_into rolls back scratch on error.
+    let before_err = list.len(scratch)
+    let bad_ack = b"\x3e\x01\x05\x00\x01\x00\x06\x00"
+    if let Error(
+        FrameEncodingError(0x3e),
+    ) = multipath.decode_frame_into(bad_ack, 0, list.len(bad_ack), mut scratch) {} else {
+        fail("expected gap underflow FrameEncodingError")
+    }
+    if list.len(scratch) != before_err {
+        fail("decode_frame_into did not roll back ack_ranges on error")
+    }
+
+    // Verify write_path_ack_ranges budget check is exact and atomic.
+    let ack_len = result.unwrap(multipath.path_ack_encoded_len(7, 10, sample_ack_ranges(), None))
+    let mut ack_out: Bytes = b"\xee"
+    if let Error(
+        Bounds,
+    ) = multipath.write_path_ack_ranges(
+        mut ack_out,
+        7,
+        10,
+        sample_ack_ranges(),
+        None,
+        ack_len - 1,
+    ) {} else {
+        fail("write_path_ack_ranges accepted over-budget frame")
+    }
+    if ack_out != b"\xee" {
+        fail("write_path_ack_ranges mutated output on Bounds refusal")
+    }
+    let wrote = result
+        .unwrap(multipath.write_path_ack_ranges(
+        mut ack_out,
+        7,
+        10,
+        sample_ack_ranges(),
+        None,
+        ack_len,
+    ))
+    if wrote != ack_len || list.len(ack_out) != 1 + ack_len {
+        fail("write_path_ack_ranges exact budget write failed")
+    }
+
+    // Verify frame classification helpers.
+    if multipath.is_ack_eliciting(f2)
+        || !multipath.is_ack_eliciting(f0)
+        || !multipath.is_ack_eliciting(f4) {
+        fail("is_ack_eliciting mismatch")
+    }
+    if !multipath.is_probing_frame(f3)
+        || multipath.is_probing_frame(f0)
+        || multipath.is_probing_frame(f4) {
+        fail("is_probing_frame mismatch")
+    }
+    if multipath.frame_family(multipath.FRAME_PATH_ACK) != Some(Multipath)
+        || multipath.frame_family(multipath.FRAME_PATH_CIDS_BLOCKED) != Some(Multipath)
+        || multipath.frame_family(multipath.FRAME_ADD_IPV4_ADDRESS) != Some(NatTraversal)
+        || multipath.frame_family(multipath.FRAME_REMOVE_ADDRESS) != Some(NatTraversal)
+        || multipath.frame_family(0x01) != None
+        || multipath.frame_family(0x9f81a6) != None {
+        fail("frame_family mismatch")
+    }
+
+    Ok(())
+}
+
+@test
+fn frame_boundary_violations_and_unknown_handling() -> Result[(), ()] {
+    // Bounds violations on caller slice indices.
+    if let Error(Bounds) = multipath.decode_frame(b"\x7e\x7a\x01", 2, 1) {} else {
+        fail("reversed bounds not refused")
+    }
+    if let Error(Bounds) = multipath.decode_frame(b"\x7e\x7a\x01", 0, 4) {} else {
+        fail("past-end bounds not refused")
+    }
+    if let Error(Bounds) = multipath.peek_frame_type(b"\x3e", 0, 2) {} else {
+        fail("peek_frame_type past-end not refused")
+    }
+
+    // Non-canonical frame type varints must be refused (RFC 9000 §12.4).
+    let non_canon_ack = b"\x40\x3e\x00\x00\x00\x00\x00"
+    if let Error(
+        NonCanonicalFrameType(0x3e),
+    ) = multipath.decode_frame(non_canon_ack, 0, list.len(non_canon_ack)) {} else {
+        fail("non-canonical PATH_ACK frame type accepted")
+    }
+    let non_canon_abandon = b"\x80\x00\x3e\x75\x00\x00"
+    if let Error(
+        NonCanonicalFrameType(0x3e75),
+    ) = multipath.decode_frame(non_canon_abandon, 0, list.len(non_canon_abandon)) {} else {
+        fail("non-canonical PATH_ABANDON frame type accepted")
+    }
+    let non_canon_add = b"\xc0\x00\x00\x00\x00\x3d\x7f\x90\x00\x7f\x00\x00\x01\x00\x50"
+    if let Error(
+        NonCanonicalFrameType(0x3d7f90),
+    ) = multipath.decode_frame(non_canon_add, 0, list.len(non_canon_add)) {} else {
+        fail("non-canonical ADD_ADDRESS frame type accepted")
+    }
+
+    // Non-minimal body varints are legal under RFC 9000 §16 and decode cleanly.
+    let non_min_body = b"\x7e\x75\x40\x2a\x80\x00\x00\x00"
+    let dec_non_min = result.unwrap(multipath.decode_frame(non_min_body, 0, list.len(non_min_body)))
+    if dec_non_min.consumed != 8
+        || dec_non_min.frame != multipath.PathAbandon(path_id: 42, error_code: 0) {
+        fail("non-minimal body varint failed to decode")
+    }
+
+    // Unknown frame types return UnknownFrameType(t) with exact frame attribution.
+    let unknown_frames: List[
+        (Bytes, u64),
+    ] = [
+        (b"\x01", 0x01),
+        (b"\x18\x01\x00\x01\xaa", 0x18),
+        (b"\x7e\x7d\x00", 0x3e7d),
+        (b"\x80\x3d\x7f\x95\x00", 0x3d7f95),
+        (b"\x80\x9f\x81\xa6\x00", 0x9f81a6),
+        (b"\xff\xff\xff\xff\xff\xff\xff\xff", multipath.MAX_VARINT),
+    ]
+    for (wire, expected_id) in unknown_frames {
+        match multipath.decode_frame(wire, 0, list.len(wire)) {
+            Error(UnknownFrameType(got)) => {
+                if got != expected_id
+                    || multipath.error_frame_type(UnknownFrameType(got)) != Some(expected_id)
+                    || multipath.transport_error_code(UnknownFrameType(got))
+                        != Some(multipath.ERR_FRAME_ENCODING_ERROR) {
+                    fail("UnknownFrameType attribution mismatch")
+                }
+            },
+            _ => fail("unknown frame type was not reported as UnknownFrameType"),
+        }
+    }
+
+    // PathId > u32::MAX (0x1_0000_0000 = c0 00 00 01 00 00 00 00) rejected on every PathId frame.
+    let overflow_cases: List[
+        (Bytes, u64),
+    ] = [
+        (b"\x3e\xc0\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00", multipath.FRAME_PATH_ACK),
+        (
+            b"\x3f\xc0\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            multipath.FRAME_PATH_ACK_ECN,
+        ),
+        (b"\x7e\x75\xc0\x00\x00\x01\x00\x00\x00\x00\x00", multipath.FRAME_PATH_ABANDON),
+        (b"\x7e\x76\xc0\x00\x00\x01\x00\x00\x00\x00\x00", multipath.FRAME_PATH_STATUS_BACKUP),
+        (b"\x7e\x77\xc0\x00\x00\x01\x00\x00\x00\x00\x00", multipath.FRAME_PATH_STATUS_AVAILABLE),
+        (
+            b"\x7e\x78\xc0\x00\x00\x01\x00\x00\x00\x00\x01\x00\x01\xaa\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            multipath.FRAME_PATH_NEW_CONNECTION_ID,
+        ),
+        (
+            b"\x7e\x79\xc0\x00\x00\x01\x00\x00\x00\x00\x00",
+            multipath.FRAME_PATH_RETIRE_CONNECTION_ID,
+        ),
+        (b"\x7e\x7a\xc0\x00\x00\x01\x00\x00\x00\x00", multipath.FRAME_MAX_PATH_ID),
+        (b"\x7e\x7b\xc0\x00\x00\x01\x00\x00\x00\x00", multipath.FRAME_PATHS_BLOCKED),
+        (b"\x7e\x7c\xc0\x00\x00\x01\x00\x00\x00\x00\x00", multipath.FRAME_PATH_CIDS_BLOCKED),
+    ]
+    for (wire, expected_ft) in overflow_cases {
+        match multipath.decode_frame(wire, 0, list.len(wire)) {
+            Error(PathIdOverflow(ft)) => {
+                if ft != expected_ft
+                    || multipath.transport_error_code(PathIdOverflow(ft))
+                        != Some(multipath.ERR_FRAME_ENCODING_ERROR) {
+                    fail("PathIdOverflow attribution mismatch")
+                }
+            },
+            _ => fail("PathId > u32::MAX was not rejected with PathIdOverflow"),
+        }
+    }
+
+    // PATH_NEW_CONNECTION_ID semantic rejections: retire_prior_to > sequence, cid_len == 0, cid_len == 21.
+    let bad_retire =
+        b"\x7e\x78\x01\x05\x06\x01\xaa\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    if let Error(
+        FrameEncodingError(0x3e78),
+    ) = multipath.decode_frame(bad_retire, 0, list.len(bad_retire)) {} else {
+        fail("retire_prior_to > sequence accepted")
+    }
+    let zero_cid =
+        b"\x7e\x78\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    if let Error(
+        FrameEncodingError(0x3e78),
+    ) = multipath.decode_frame(zero_cid, 0, list.len(zero_cid)) {} else {
+        fail("zero-length CID accepted in PATH_NEW_CONNECTION_ID")
+    }
+    let cid21 =
+        b"\x7e\x78\x01\x01\x00\x15\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    if let Error(
+        FrameEncodingError(0x3e78),
+    ) = multipath.decode_frame(cid21, 0, list.len(cid21)) {} else {
+        fail("21-byte CID accepted in PATH_NEW_CONNECTION_ID")
+    }
+
+    // Adversarial huge ACK range count must fail without allocating.
+    let huge_ack_count = b"\x3e\x00\x3f\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00"
+    let mut empty_scratch: List[multipath.AckRange] = list.new()
+    let bounded_res = bound bytes 0 {
+        multipath.decode_frame_into(huge_ack_count, 0, list.len(huge_ack_count), mut empty_scratch)
+    }
+    match bounded_res {
+        Ok(Error(FrameEncodingError(0x3e))) => (),
+        _ => fail("adversarial ACK range count allocated or bypassed check"),
+    }
+
+    // first_ack_range > largest must fail.
+    let bad_first = b"\x3e\x00\x05\x00\x00\x06"
+    if let Error(
+        FrameEncodingError(0x3e),
+    ) = multipath.decode_frame(bad_first, 0, list.len(bad_first)) {} else {
+        fail("first_ack_range > largest accepted")
+    }
+
+    // Encode-side rejections must preserve existing output bytes atomically.
+    let mut guard: Bytes = b"\xde\xad"
+    if let Error(
+        VarintOverflow,
+    ) = multipath.encode_frame(
+        mut guard,
+        multipath.PathAbandon(path_id: 0, error_code: multipath.MAX_VARINT + 1),
+    ) {} else {
+        fail("VarintOverflow not caught on PathAbandon")
+    }
+    if let Error(
+        VarintOverflow,
+    ) = multipath.encode_frame(
+        mut guard,
+        multipath.RemoveAddress(seq_no: multipath.MAX_VARINT + 1),
+    ) {} else {
+        fail("VarintOverflow not caught on RemoveAddress")
+    }
+    let empty_ranges: List[multipath.AckRange] = list.new()
+    if let Error(
+        InvalidValue,
+    ) = multipath.encode_frame(
+        mut guard,
+        multipath
+            .PathAck(multipath.PathAckFields(
+            path_id: 0,
+            delay: 0,
+            ranges: empty_ranges,
+            ecn: None,
+        )),
+    ) {} else {
+        fail("empty PathAck ranges accepted on encode")
+    }
+    let mut adjacent_ranges: List[multipath.AckRange] = list.new()
+    list.push(mut adjacent_ranges, multipath.AckRange(smallest: 5, largest: 6))
+    list.push(mut adjacent_ranges, multipath.AckRange(smallest: 3, largest: 4))
+    if let Error(
+        InvalidValue,
+    ) = multipath.encode_frame(
+        mut guard,
+        multipath
+            .PathAck(multipath.PathAckFields(
+            path_id: 0,
+            delay: 0,
+            ranges: take adjacent_ranges,
+            ecn: None,
+        )),
+    ) {} else {
+        fail("adjacent unmerged PathAck ranges accepted on encode")
+    }
+    if let Error(
+        InvalidValue,
+    ) = multipath.write_path_new_cid(
+        mut guard,
+        0,
+        5,
+        6,
+        b"\x01",
+        b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+    ) {} else {
+        fail("retire_prior_to > sequence accepted on encode")
+    }
+    if let Error(
+        InvalidValue,
+    ) = multipath.write_path_new_cid(mut guard, 0, 1, 0, b"\x01", b"\x00\x00\x00") {} else {
+        fail("short reset token accepted on encode")
+    }
+    if guard != b"\xde\xad" {
+        fail("failed encodes mutated output buffer")
+    }
+
+    // Capacity refusal returns NoCapacity without panicking and leaves output buffer intact.
+    let cap_frame = multipath.PathNewConnectionId(sample_new_cid(1))
+    let cap_res = bound bytes 4 {
+        multipath.encode_frame(mut guard, cap_frame)
+    }
+    match cap_res {
+        Ok(Error(NoCapacity(_))) => (),
+        _ => fail("encode_frame did not return NoCapacity inside 4-byte budget"),
+    }
+    if guard != b"\xde\xad" {
+        fail("capacity failure left partial bytes in output")
+    }
+
+    // Zero-allocation decode check for fixed frames and pre-reserved PathAck scratch.
+    let zero_alloc_abandon = b"\x7e\x75\x2a\x00"
+    let zero_alloc_add = b"\x80\x3d\x7f\x90\x2a\x7f\x00\x00\x01\x10\x92"
+    let zero_alloc_ack = b"\x3e\x01\x05\x0a\x00\x02"
+    let mut prereserved: List[multipath.AckRange] = list.with_capacity(4)
+    let za = bound bytes 0 {
+        let d_ab = result
+            .unwrap(multipath.decode_frame_into(
+            zero_alloc_abandon,
+            0,
+            list.len(zero_alloc_abandon),
+            mut prereserved,
+        ))
+        let d_ad = result
+            .unwrap(multipath.decode_frame_into(
+            zero_alloc_add,
+            0,
+            list.len(zero_alloc_add),
+            mut prereserved,
+        ))
+        let d_ak = result
+            .unwrap(multipath.decode_frame_into(
+            zero_alloc_ack,
+            0,
+            list.len(zero_alloc_ack),
+            mut prereserved,
+        ))
+        d_ab.consumed + d_ad.consumed + d_ak.consumed
+    }
+    if result.unwrap(za) != 21 || list.len(prereserved) != 1 {
+        fail("zero-allocation decode_frame_into failed")
+    }
+
+    Ok(())
+}
+
+@test
+fn transport_parameter_vectors_and_errors() -> Result[(), ()] {
+    // Stock defaults: max_concurrent_multipath_paths = 8 (initial_max_path_id = 7), NAT = 32.
+    let stock = multipath.config_params(8, 32)
+    if stock.initial_max_path_id != Some(7)
+        || stock.max_remote_nat_traversal_addresses != Some(32) {
+        fail("config_params stock conversion mismatch")
+    }
+    let stock_wire = b"\x3e\x01\x07\xc0\x00\x3d\x7f\x91\x12\x04\x01\x01\x20"
+    let mut encoded: Bytes = list.new()
+    let wrote = result.unwrap(multipath.encode_parameters(mut encoded, stock))
+    if wrote != 13 || encoded != stock_wire {
+        fail("stock transport parameter encoding mismatch")
+    }
+    let dec_stock = result.unwrap(multipath.decode_parameters(stock_wire, 0, list.len(stock_wire)))
+    if dec_stock.params != stock || dec_stock.unknown_count != 0 || dec_stock.consumed != 13 {
+        fail("stock transport parameter decode mismatch")
+    }
+
+    // Max boundaries: PathId::MAX (0xffff_ffff) and NonZeroU8::MAX (255 raw byte, not varint).
+    let max_params = multipath.ExtensionParams(
+        initial_max_path_id: Some(multipath.MAX_PATH_ID),
+        max_remote_nat_traversal_addresses: Some(255),
+    )
+    let max_wire =
+        b"\x3e\x08\xc0\x00\x00\x00\xff\xff\xff\xff\xc0\x00\x3d\x7f\x91\x12\x04\x01\x01\xff"
+    let mut max_out: Bytes = list.new()
+    let max_wrote = result.unwrap(multipath.encode_parameters(mut max_out, max_params))
+    if max_wrote != 20 || max_out != max_wire {
+        fail("max transport parameter encoding mismatch")
+    }
+    let dec_max = result.unwrap(multipath.decode_parameters(max_wire, 0, list.len(max_wire)))
+    if dec_max.params != max_params || dec_max.unknown_count != 0 {
+        fail("max transport parameter decode mismatch")
+    }
+
+    // max_concurrent_multipath_paths = 1 maps to initial_max_path_id = 0.
+    let single_mp = multipath.config_params(1, 0)
+    let mut single_out: Bytes = list.new()
+    let _ = result.unwrap(multipath.encode_parameters(mut single_out, single_mp))
+    if single_out != b"\x3e\x01\x00" {
+        fail("initial_max_path_id=0 encoding mismatch")
+    }
+
+    // Mixed block with GREASE (0x1b = 27), ACK frequency (0xFF04DE1B), QAD (0x9f81a176), DATAGRAM (0x20).
+    let mut mixed: Bytes = list.new()
+    list.append(mut mixed, b"\x1b\x03\xaa\xbb\xcc")
+    list.append(mut mixed, b"\x20\x02\x44\xb0")
+    list.append(mut mixed, b"\x3e\x01\x07")
+    list.append(mut mixed, b"\xc0\x00\x00\x00\xff\x04\xde\x1b\x02\x47\xd0")
+    list.append(mut mixed, b"\xc0\x00\x3d\x7f\x91\x12\x04\x01\x01\x05")
+    list.append(mut mixed, b"\xc0\x00\x00\x00\x9f\x81\xa1\x76\x01\x00")
+    let dec_mixed = result.unwrap(multipath.decode_parameters(mixed, 0, list.len(mixed)))
+    if dec_mixed.params
+        != multipath.ExtensionParams(
+            initial_max_path_id: Some(7),
+            max_remote_nat_traversal_addresses: Some(5),
+        )
+        || dec_mixed.unknown_count != 4
+        || dec_mixed.consumed != list.len(mixed) {
+        fail("mixed TP block decode mismatch")
+    }
+
+    // Single-parameter TLV API for direct QUIC transport_parameters integration.
+    let mut single_state = multipath.empty_params()
+    if !result
+        .unwrap(multipath.decode_parameter_value(
+        mut single_state,
+        multipath.TP_INITIAL_MAX_PATH_ID,
+        b"\x07",
+        0,
+        1,
+    )) {
+        fail("decode_parameter_value did not claim 0x3e")
+    }
+    if result.unwrap(multipath.decode_parameter_value(mut single_state, 0x1b, b"\xaa", 0, 1)) {
+        fail("decode_parameter_value claimed unknown ID")
+    }
+    if let Error(
+        DuplicateParameter(0x3e),
+    ) = multipath.decode_parameter_value(
+        mut single_state,
+        multipath.TP_INITIAL_MAX_PATH_ID,
+        b"\x07",
+        0,
+        1,
+    ) {} else {
+        fail("decode_parameter_value accepted duplicate 0x3e")
+    }
+
+    // Invalid parameter encodings:
+    // 1. N0NatTraversal = 0 -> IllegalParameterValue
+    let nat_zero = b"\xc0\x00\x3d\x7f\x91\x12\x04\x01\x01\x00"
+    if let Error(
+        IllegalParameterValue(0x3d7f91120401),
+    ) = multipath.decode_parameters(nat_zero, 0, list.len(nat_zero)) {} else {
+        fail("N0NatTraversal=0 was not rejected with IllegalParameterValue")
+    }
+    // 2. N0NatTraversal length != 1 -> MalformedParameter
+    let nat_len0 = b"\xc0\x00\x3d\x7f\x91\x12\x04\x01\x00"
+    if let Error(
+        MalformedParameter(0x3d7f91120401),
+    ) = multipath.decode_parameters(nat_len0, 0, list.len(nat_len0)) {} else {
+        fail("N0NatTraversal len=0 not rejected")
+    }
+    let nat_len2 = b"\xc0\x00\x3d\x7f\x91\x12\x04\x01\x02\x40\x20"
+    if let Error(
+        MalformedParameter(0x3d7f91120401),
+    ) = multipath.decode_parameters(nat_len2, 0, list.len(nat_len2)) {} else {
+        fail("N0NatTraversal len=2 not rejected")
+    }
+    // 3. InitialMaxPathId non-minimal varint (len != varint_len) -> MalformedParameter
+    let mp_non_min = b"\x3e\x02\x40\x07"
+    if let Error(
+        MalformedParameter(0x3e),
+    ) = multipath.decode_parameters(mp_non_min, 0, list.len(mp_non_min)) {} else {
+        fail("non-minimal InitialMaxPathId not rejected")
+    }
+    // 4. InitialMaxPathId trailing byte -> MalformedParameter
+    let mp_trailing = b"\x3e\x02\x07\x00"
+    if let Error(
+        MalformedParameter(0x3e),
+    ) = multipath.decode_parameters(mp_trailing, 0, list.len(mp_trailing)) {} else {
+        fail("trailing byte in InitialMaxPathId not rejected")
+    }
+    // 5. InitialMaxPathId > u32::MAX (2^32) -> IllegalParameterValue
+    let mp_overflow = b"\x3e\x08\xc0\x00\x00\x01\x00\x00\x00\x00"
+    if let Error(
+        IllegalParameterValue(0x3e),
+    ) = multipath.decode_parameters(mp_overflow, 0, list.len(mp_overflow)) {} else {
+        fail("InitialMaxPathId=2^32 not rejected")
+    }
+    // 6. Duplicates (known and unknown IDs) -> DuplicateParameter
+    let dup_mp = b"\x3e\x01\x01\x3e\x01\x02"
+    if let Error(
+        DuplicateParameter(0x3e),
+    ) = multipath.decode_parameters(dup_mp, 0, list.len(dup_mp)) {} else {
+        fail("duplicate 0x3e not rejected")
+    }
+    let dup_nat =
+        b"\xc0\x00\x3d\x7f\x91\x12\x04\x01\x01\x01\xc0\x00\x3d\x7f\x91\x12\x04\x01\x01\x02"
+    if let Error(
+        DuplicateParameter(0x3d7f91120401),
+    ) = multipath.decode_parameters(dup_nat, 0, list.len(dup_nat)) {} else {
+        fail("duplicate N0NatTraversal not rejected")
+    }
+    let dup_unknown = b"\x1b\x00\x1b\x01\xff"
+    if let Error(
+        DuplicateParameter(0x1b),
+    ) = multipath.decode_parameters(dup_unknown, 0, list.len(dup_unknown)) {} else {
+        fail("duplicate unknown TP not rejected")
+    }
+    // 7. Encode-side refusal of Some(0) NAT traversal leaves output untouched.
+    let mut out_guard: Bytes = b"\x01"
+    if let Error(
+        IllegalParameterValue(0x3d7f91120401),
+    ) = multipath.encode_parameters(
+        mut out_guard,
+        multipath.ExtensionParams(
+            initial_max_path_id: Some(7),
+            max_remote_nat_traversal_addresses: Some(0),
+        ),
+    ) {} else {
+        fail("encode_parameters accepted Some(0) NAT traversal")
+    }
+    if out_guard != b"\x01" {
+        fail("encode_parameters mutated output on error")
+    }
+    // All parameter errors map to TRANSPORT_PARAMETER_ERROR (0x08).
+    if multipath.transport_error_code(MalformedParameter(0x3e))
+        != Some(multipath.ERR_TRANSPORT_PARAMETER_ERROR)
+        || multipath.transport_error_code(DuplicateParameter(0x3e))
+            != Some(multipath.ERR_TRANSPORT_PARAMETER_ERROR)
+        || multipath.transport_error_code(IllegalParameterValue(0x3d7f91120401))
+            != Some(multipath.ERR_TRANSPORT_PARAMETER_ERROR) {
+        fail("parameter error code mapping mismatch")
+    }
+
+    Ok(())
+}
+
+@test
+fn negotiation_matrix_and_resumption() -> Result[(), ()] {
+    let mp_opts: List[Option[u32]] = [None, Some(7)]
+    let nat_opts: List[Option[u8]] = [None, Some(32)]
+    let roles: List[multipath.Role] = [Client, Server]
+
+    // Exhaustive 2^4 * 2 = 32-cell negotiation matrix with non-zero CIDs.
+    for role in roles {
+        for l_mp in mp_opts {
+            for r_mp in mp_opts {
+                for l_nat in nat_opts {
+                    for r_nat in nat_opts {
+                        let local = multipath.ExtensionParams(
+                            initial_max_path_id: l_mp,
+                            max_remote_nat_traversal_addresses: l_nat,
+                        )
+                        let remote = multipath.ExtensionParams(
+                            initial_max_path_id: r_mp,
+                            max_remote_nat_traversal_addresses: r_nat,
+                        )
+                        let neg = result.unwrap(multipath.negotiate(role, local, remote, 8, 8))
+                        let expect_mp = l_mp != None && r_mp != None
+                        let expect_nat = expect_mp && l_nat != None && r_nat != None
+                        if multipath.is_multipath_negotiated(neg) != expect_mp {
+                            fail("negotiation matrix multipath mismatch")
+                        }
+                        if multipath.is_nat_traversal_negotiated(neg) != expect_nat {
+                            fail("negotiation matrix NAT traversal mismatch")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Asymmetric limits and perspective swap.
+    let local_asym = multipath.ExtensionParams(
+        initial_max_path_id: Some(7),
+        max_remote_nat_traversal_addresses: Some(32),
+    )
+    let remote_asym = multipath.ExtensionParams(
+        initial_max_path_id: Some(3),
+        max_remote_nat_traversal_addresses: Some(8),
+    )
+    let neg_asym = result.unwrap(multipath.negotiate(Client, local_asym, remote_asym, 8, 8))
+    if neg_asym.multipath
+        != Some(multipath.MultipathNegotiated(
+            local_max_path_id: 7,
+            remote_max_path_id: 3,
+            initial_max_path_id: 3,
+        ))
+        || neg_asym.nat_traversal
+            != Some(multipath.NatTraversalNegotiated(
+                max_remote_addresses: 32,
+                max_local_addresses: 8,
+            )) {
+        fail("asymmetric negotiation values mismatch")
+    }
+
+    // Non-zero CID rule: remote offering 0x3e with zero-length local or remote CID is PROTOCOL_VIOLATION.
+    if let Error(
+        ZeroLengthCidWithMultipath,
+    ) = multipath.negotiate(Server, local_asym, remote_asym, 0, 8) {} else {
+        fail("local zero-length CID with remote 0x3e was not rejected")
+    }
+    if let Error(
+        ZeroLengthCidWithMultipath,
+    ) = multipath.negotiate(Server, local_asym, remote_asym, 8, 0) {} else {
+        fail("remote zero-length CID with remote 0x3e was not rejected")
+    }
+    if let Error(
+        ZeroLengthCidWithMultipath,
+    ) = multipath.negotiate(Server, multipath.empty_params(), remote_asym, 8, 0) {} else {
+        fail("remote 0x3e with zero-length remote CID must fail even when local omits 0x3e")
+    }
+    if multipath.transport_error_code(ZeroLengthCidWithMultipath)
+        != Some(multipath.ERR_PROTOCOL_VIOLATION) {
+        fail("ZeroLengthCidWithMultipath error code mismatch")
+    }
+
+    // Omitting remote 0x3e permits zero-length remote CID (single-path fallback).
+    let fallback = result
+        .unwrap(multipath.negotiate(Client, local_asym, multipath.empty_params(), 8, 0))
+    if multipath.is_multipath_negotiated(fallback)
+        || multipath.is_nat_traversal_negotiated(fallback) {
+        fail("single-path fallback unexpectedly enabled extensions")
+    }
+
+    // Local offer check refuses advertising 0x3e with zero-length local CID.
+    if let Error(
+        ZeroLengthCidWithMultipath,
+    ) = multipath.validate_local_offer(local_asym, 0) {} else {
+        fail("validate_local_offer permitted 0x3e with zero-length local CID")
+    }
+    result.unwrap(multipath.validate_local_offer(multipath.empty_params(), 0))
+    result.unwrap(multipath.validate_local_offer(local_asym, 8))
+
+    // Resumption compatibility (noq requires exact match on NAT traversal, not initial_max_path_id).
+    result
+        .unwrap(multipath.validate_resumption(
+        multipath.ExtensionParams(
+            initial_max_path_id: Some(7),
+            max_remote_nat_traversal_addresses: Some(32),
+        ),
+        multipath.ExtensionParams(
+            initial_max_path_id: Some(3),
+            max_remote_nat_traversal_addresses: Some(32),
+        ),
+    ))
+    result.unwrap(multipath.validate_resumption(multipath.empty_params(), multipath.empty_params()))
+    if let Error(
+        ResumptionMismatch,
+    ) = multipath.validate_resumption(
+        multipath.config_params(8, 32),
+        multipath.config_params(8, 16),
+    ) {} else {
+        fail("resumption NAT limit change not rejected")
+    }
+    if let Error(
+        ResumptionMismatch,
+    ) = multipath.validate_resumption(
+        multipath.config_params(8, 32),
+        multipath.config_params(8, 0),
+    ) {} else {
+        fail("resumption NAT removal not rejected")
+    }
+    if multipath.transport_error_code(ResumptionMismatch)
+        != Some(multipath.ERR_PROTOCOL_VIOLATION) {
+        fail("ResumptionMismatch error code mismatch")
+    }
+
+    Ok(())
+}
+
+@test
+fn role_space_negotiation_and_limit_validation() -> Result[(), ()] {
+    let mp_only_params = multipath.config_params(4, 0)
+    let full_params = multipath.config_params(4, 16)
+
+    let none_client = result
+        .unwrap(multipath.negotiate(
+        Client,
+        multipath.empty_params(),
+        multipath.empty_params(),
+        8,
+        8,
+    ))
+    let mp_client = result.unwrap(multipath.negotiate(Client, mp_only_params, mp_only_params, 8, 8))
+    let mut full_client = result.unwrap(multipath.negotiate(Client, full_params, full_params, 8, 8))
+    let full_server = result.unwrap(multipath.negotiate(Server, full_params, full_params, 8, 8))
+
+    let mp_frames: List[
+        multipath.ExtensionFrame,
+    ] = [
+        multipath
+            .PathAck(multipath.PathAckFields(
+            path_id: 0,
+            delay: 1,
+            ranges: sample_ack_ranges(),
+            ecn: None,
+        )),
+        multipath.PathAbandon(path_id: 1, error_code: 0),
+        multipath.PathStatusBackup(path_id: 1, status_seq_no: 1),
+        multipath.PathStatusAvailable(path_id: 1, status_seq_no: 2),
+        multipath.PathNewConnectionId(sample_new_cid(3)),
+        multipath.PathRetireConnectionId(path_id: 1, sequence: 0),
+        multipath.MaxPathId(max_path_id: 5),
+        multipath.PathsBlocked(max_path_id: 3),
+        multipath.PathCidsBlocked(path_id: 3, next_seq: 1),
+    ]
+    let server_to_client_nat: List[
+        multipath.ExtensionFrame,
+    ] = [
+        multipath.AddAddress(seq_no: 1, addr: Addr(ip: V4(127, 0, 0, 1), port: 4242)),
+        multipath.AddAddress(seq_no: 2, addr: Addr(ip: V6(0, 0, 0, 0, 0, 0, 0, 1), port: 4242)),
+        multipath.RemoveAddress(seq_no: 1),
+    ]
+    let client_to_server_nat: List[
+        multipath.ExtensionFrame,
+    ] = [
+        multipath.ReachOut(round: 1, addr: Addr(ip: V4(192, 0, 2, 1), port: 5000)),
+        multipath.ReachOut(
+            round: 1,
+            addr: Addr(ip: V6(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2), port: 5000),
+        ),
+    ]
+    let bad_spaces: List[multipath.PacketSpace] = [Initial, Handshake, ZeroRtt]
+
+    // Every multipath frame: rejected in non-1-RTT, rejected when unnegotiated, accepted in 1-RTT when negotiated.
+    for f in mp_frames {
+        let ft = multipath.frame_type(f)
+        for sp in bad_spaces {
+            if let Error(
+                WrongPacketSpace(got),
+            ) = multipath.validate_recv_frame(full_client, sp, f) {
+                if got != ft {
+                    fail("WrongPacketSpace frame attribution mismatch")
+                }
+            } else {
+                fail("multipath frame allowed outside 1-RTT on recv")
+            }
+            if let Error(
+                WrongPacketSpace(_),
+            ) = multipath.validate_send_frame(full_client, sp, f) {} else {
+                fail("multipath frame allowed outside 1-RTT on send")
+            }
+        }
+        if let Error(NotNegotiated(got)) = multipath.validate_recv_frame(none_client, OneRtt, f) {
+            if got != ft {
+                fail("NotNegotiated frame attribution mismatch")
+            }
+        } else {
+            fail("multipath frame allowed when unnegotiated")
+        }
+        if let Error(
+            NotNegotiated(_),
+        ) = multipath.validate_send_frame(none_client, OneRtt, f) {} else {
+            fail("multipath frame allowed to send when unnegotiated")
+        }
+        result.unwrap(multipath.validate_recv_frame(mp_client, OneRtt, f))
+        result.unwrap(multipath.validate_send_frame(mp_client, OneRtt, f))
+        result.unwrap(multipath.validate_recv_frame(full_server, OneRtt, f))
+    }
+
+    // Server -> Client NAT frames (ADD_ADDRESS, REMOVE_ADDRESS).
+    for f in server_to_client_nat {
+        let ft = multipath.frame_type(f)
+        for sp in bad_spaces {
+            if let Error(
+                WrongPacketSpace(_),
+            ) = multipath.validate_recv_frame(full_client, sp, f) {} else {
+                fail("ADD/REMOVE_ADDRESS allowed outside 1-RTT")
+            }
+        }
+        if let Error(NotNegotiated(got)) = multipath.validate_recv_frame(mp_client, OneRtt, f) {
+            if got != ft {
+                fail("NAT frame NotNegotiated attribution mismatch")
+            }
+        } else {
+            fail("ADD/REMOVE_ADDRESS allowed when only multipath negotiated")
+        }
+        result.unwrap(multipath.validate_recv_frame(full_client, OneRtt, f))
+        result.unwrap(multipath.validate_send_frame(full_server, OneRtt, f))
+        if let Error(WrongRole(got)) = multipath.validate_recv_frame(full_server, OneRtt, f) {
+            if got != ft
+                || multipath.transport_error_code(WrongRole(got))
+                    != Some(multipath.ERR_PROTOCOL_VIOLATION) {
+                fail("WrongRole attribution mismatch")
+            }
+        } else {
+            fail("server accepted ADD/REMOVE_ADDRESS from client")
+        }
+        if let Error(WrongRole(_)) = multipath.validate_send_frame(full_client, OneRtt, f) {} else {
+            fail("client allowed to send ADD/REMOVE_ADDRESS")
+        }
+    }
+
+    // Client -> Server NAT frames (REACH_OUT).
+    for f in client_to_server_nat {
+        let ft = multipath.frame_type(f)
+        for sp in bad_spaces {
+            if let Error(
+                WrongPacketSpace(_),
+            ) = multipath.validate_recv_frame(full_server, sp, f) {} else {
+                fail("REACH_OUT allowed outside 1-RTT")
+            }
+        }
+        if let Error(
+            NotNegotiated(_),
+        ) = multipath.validate_recv_frame(mp_client, OneRtt, f) {} else {
+            fail("REACH_OUT allowed when NAT not negotiated")
+        }
+        result.unwrap(multipath.validate_recv_frame(full_server, OneRtt, f))
+        result.unwrap(multipath.validate_send_frame(full_client, OneRtt, f))
+        if let Error(WrongRole(got)) = multipath.validate_recv_frame(full_client, OneRtt, f) {
+            if got != ft {
+                fail("REACH_OUT WrongRole attribution mismatch")
+            }
+        } else {
+            fail("client accepted REACH_OUT from server")
+        }
+        if let Error(WrongRole(_)) = multipath.validate_send_frame(full_server, OneRtt, f) {} else {
+            fail("server allowed to send REACH_OUT")
+        }
+    }
+
+    // Path ID limit enforcement and monotonic MAX_PATH_ID updates (initial local_max_path_id = 3).
+    let over_cid = multipath.PathNewConnectionId(sample_new_cid(4))
+    let over_blocked = multipath.PathsBlocked(max_path_id: 4)
+    let over_cids_blocked = multipath.PathCidsBlocked(path_id: 4, next_seq: 1)
+    if let Error(
+        PathIdLimitExceeded(frame_type: 0x3e78, path_id: 4, limit: 3),
+    ) = multipath.validate_recv_frame(full_client, OneRtt, over_cid) {} else {
+        fail("PATH_NEW_CONNECTION_ID over local_max_path_id not rejected")
+    }
+    if let Error(
+        PathIdLimitExceeded(frame_type: 0x3e7b, path_id: 4, limit: 3),
+    ) = multipath.validate_recv_frame(full_client, OneRtt, over_blocked) {} else {
+        fail("PATHS_BLOCKED over local_max_path_id not rejected")
+    }
+    if let Error(
+        PathIdLimitExceeded(frame_type: 0x3e7c, path_id: 4, limit: 3),
+    ) = multipath.validate_recv_frame(full_client, OneRtt, over_cids_blocked) {} else {
+        fail("PATH_CIDS_BLOCKED over local_max_path_id not rejected")
+    }
+
+    // Advancing local_max_path_id monotonically admits path 4 and refuses decreasing updates.
+    if result.unwrap(multipath.advance_local_max_path_id(mut full_client, 3)) {
+        fail("equal advance_local_max_path_id reported increase")
+    }
+    if !result.unwrap(multipath.advance_local_max_path_id(mut full_client, 5)) {
+        fail("higher advance_local_max_path_id did not increase")
+    }
+    if result.unwrap(multipath.advance_local_max_path_id(mut full_client, 4)) {
+        fail("lower advance_local_max_path_id decreased limit")
+    }
+    result.unwrap(multipath.validate_recv_frame(full_client, OneRtt, over_cid))
+    result.unwrap(multipath.validate_recv_frame(full_client, OneRtt, over_blocked))
+    result.unwrap(multipath.validate_recv_frame(full_client, OneRtt, over_cids_blocked))
+
+    // Remote MAX_PATH_ID monotonic tracking.
+    if !result.unwrap(multipath.apply_remote_max_path_id(mut full_client, 9)) {
+        fail("apply_remote_max_path_id did not increase")
+    }
+    if result.unwrap(multipath.apply_remote_max_path_id(mut full_client, 6)) {
+        fail("stale MAX_PATH_ID decreased remote_max_path_id")
+    }
+    match full_client.multipath {
+        Some(mp) => {
+            if mp.remote_max_path_id != 9 || mp.local_max_path_id != 5 {
+                fail("updated path ID limits mismatch")
+            }
+        },
+        None => fail("multipath state missing"),
+    }
+
+    // PATH_CIDS_BLOCKED next_seq limit check.
+    result.unwrap(multipath.validate_path_cids_blocked_seq(5, 4))
+    result.unwrap(multipath.validate_path_cids_blocked_seq(int.U64_MAX, int.U64_MAX))
+    if let Error(
+        SequenceLimitExceeded(frame_type: 0x3e7c, next_seq: 6, limit: 5),
+    ) = multipath.validate_path_cids_blocked_seq(6, 4) {} else {
+        fail("PATH_CIDS_BLOCKED next_seq > active_max_seq + 1 not rejected")
+    }
+
+    Ok(())
+}

@@ -1,0 +1,775 @@
+pub fn frame_family(t: u64) -> Option[FrameFamily] noalloc {
+    if t == FRAME_PATH_ACK
+        || t == FRAME_PATH_ACK_ECN
+        || (t >= FRAME_PATH_ABANDON && t <= FRAME_PATH_CIDS_BLOCKED) {
+        Some(Multipath)
+    } else if t >= FRAME_ADD_IPV4_ADDRESS && t <= FRAME_REMOVE_ADDRESS {
+        Some(NatTraversal)
+    } else {
+        None
+    }
+}
+
+pub fn is_extension_frame_type(t: u64) -> bool noalloc {
+    frame_family(t) != None
+}
+
+pub fn frame_type(f: ExtensionFrame) -> u64 noalloc {
+    match f {
+        PathAck(ack) => {
+            if ack.ecn == None {
+                FRAME_PATH_ACK
+            } else {
+                FRAME_PATH_ACK_ECN
+            }
+        },
+        PathAbandon(..) => FRAME_PATH_ABANDON,
+        PathStatusBackup(..) => FRAME_PATH_STATUS_BACKUP,
+        PathStatusAvailable(..) => FRAME_PATH_STATUS_AVAILABLE,
+        PathNewConnectionId(_) => FRAME_PATH_NEW_CONNECTION_ID,
+        PathRetireConnectionId(..) => FRAME_PATH_RETIRE_CONNECTION_ID,
+        MaxPathId(..) => FRAME_MAX_PATH_ID,
+        PathsBlocked(..) => FRAME_PATHS_BLOCKED,
+        PathCidsBlocked(..) => FRAME_PATH_CIDS_BLOCKED,
+        AddAddress(addr, ..) => {
+            match addr.ip {
+                V4(_, _, _, _) => FRAME_ADD_IPV4_ADDRESS,
+                V6(_, _, _, _, _, _, _, _) => FRAME_ADD_IPV6_ADDRESS,
+            }
+        },
+        ReachOut(addr, ..) => {
+            match addr.ip {
+                V4(_, _, _, _) => FRAME_REACH_OUT_IPV4,
+                V6(_, _, _, _, _, _, _, _) => FRAME_REACH_OUT_IPV6,
+            }
+        },
+        RemoveAddress(..) => FRAME_REMOVE_ADDRESS,
+    }
+}
+
+pub fn is_ack_eliciting(f: ExtensionFrame) -> bool noalloc {
+    match f {
+        PathAck(_) => false,
+        _ => true,
+    }
+}
+
+pub fn is_probing_frame(f: ExtensionFrame) -> bool noalloc {
+    match f {
+        PathNewConnectionId(_) => true,
+        _ => false,
+    }
+}
+
+/// Peeks the canonical frame type varint at [at..end] and returns (frame_type, type_bytes).
+pub fn peek_frame_type(input: Bytes, at: u64, end: u64) -> Result[(u64, u64), WireError] noalloc {
+    if at > end || end > list.len(input) {
+        return Error(Bounds)
+    }
+    let mut c = std.cursor.over(input, at, end) ?=> |_| Bounds
+    let before = std.cursor.remaining(c)
+    let t = std.cursor.quic_varint(mut c) ?=> |_| Truncated
+    let used = before - std.cursor.remaining(c)
+    if used != varint_len(t) {
+        return Error(NonCanonicalFrameType(t))
+    }
+    Ok((t, used))
+}
+
+fn ip_wire_len(ip: Ip) -> u64 noalloc {
+    match ip {
+        V4(_, _, _, _) => 4,
+        V6(_, _, _, _, _, _, _, _) => 16,
+    }
+}
+
+pub fn path_ack_encoded_len(
+    path_id: u32,
+    delay: u64,
+    ranges: List[AckRange],
+    ecn: Option[EcnCounts],
+) -> Result[u64, WireError] noalloc {
+    let count = list.len(ranges)
+    if count == 0 {
+        return Error(InvalidValue)
+    }
+    let first = ranges[0]
+    if first.smallest > first.largest {
+        return Error(InvalidValue)
+    }
+    if first.largest > MAX_VARINT
+        || delay > MAX_VARINT
+        || count - 1 > MAX_VARINT
+        || first.largest - first.smallest > MAX_VARINT {
+        return Error(VarintOverflow)
+    }
+    let mut total = 1
+        + path_id_len(path_id)
+        + varint_len(first.largest)
+        + varint_len(delay)
+        + varint_len(count - 1)
+        + varint_len(first.largest - first.smallest)
+    let mut previous = first.smallest
+    for i in 1u64 .. count {
+        let r = ranges[i]
+        if r.smallest > r.largest || previous < 2 || r.largest > previous - 2 {
+            return Error(InvalidValue)
+        }
+        let gap = previous - r.largest - 2
+        let span = r.largest - r.smallest
+        if gap > MAX_VARINT || span > MAX_VARINT {
+            return Error(VarintOverflow)
+        }
+        total += varint_len(gap) + varint_len(span)
+        previous = r.smallest
+    }
+    if let Some(e) = ecn {
+        if e.ect0 > MAX_VARINT || e.ect1 > MAX_VARINT || e.ce > MAX_VARINT {
+            return Error(VarintOverflow)
+        }
+        total += varint_len(e.ect0) + varint_len(e.ect1) + varint_len(e.ce)
+    }
+    Ok(total)
+}
+
+fn path_new_cid_encoded_len(
+    path_id: u32,
+    sequence: u64,
+    retire_prior_to: u64,
+    cid_len: u64,
+    reset_token_len: u64,
+) -> Result[u64, WireError] noalloc {
+    if retire_prior_to > sequence
+        || cid_len == 0
+        || cid_len > MAX_CID_LEN
+        || reset_token_len != RESET_TOKEN_LEN {
+        return Error(InvalidValue)
+    }
+    if sequence > MAX_VARINT || retire_prior_to > MAX_VARINT {
+        return Error(VarintOverflow)
+    }
+    Ok(
+        varint_len(FRAME_PATH_NEW_CONNECTION_ID)
+            + path_id_len(path_id)
+            + varint_len(sequence)
+            + varint_len(retire_prior_to)
+            + 1
+            + cid_len
+            + RESET_TOKEN_LEN,
+    )
+}
+
+pub fn frame_encoded_len(f: ExtensionFrame) -> Result[u64, WireError] noalloc {
+    match f {
+        PathAck(ack) => path_ack_encoded_len(ack.path_id, ack.delay, ack.ranges, ack.ecn),
+        PathAbandon(path_id, error_code) => {
+            if error_code > MAX_VARINT {
+                return Error(VarintOverflow)
+            }
+            Ok(varint_len(FRAME_PATH_ABANDON) + path_id_len(path_id) + varint_len(error_code))
+        },
+        PathStatusBackup(path_id, status_seq_no) => {
+            if status_seq_no > MAX_VARINT {
+                return Error(VarintOverflow)
+            }
+            Ok(
+                varint_len(FRAME_PATH_STATUS_BACKUP)
+                    + path_id_len(path_id)
+                    + varint_len(status_seq_no),
+            )
+        },
+        PathStatusAvailable(path_id, status_seq_no) => {
+            if status_seq_no > MAX_VARINT {
+                return Error(VarintOverflow)
+            }
+            Ok(
+                varint_len(FRAME_PATH_STATUS_AVAILABLE)
+                    + path_id_len(path_id)
+                    + varint_len(status_seq_no),
+            )
+        },
+        PathNewConnectionId(
+            n,
+        ) => path_new_cid_encoded_len(
+            n.path_id,
+            n.sequence,
+            n.retire_prior_to,
+            list.len(n.cid),
+            list.len(n.reset_token),
+        ),
+        PathRetireConnectionId(path_id, sequence) => {
+            if sequence > MAX_VARINT {
+                return Error(VarintOverflow)
+            }
+            Ok(
+                varint_len(FRAME_PATH_RETIRE_CONNECTION_ID)
+                    + path_id_len(path_id)
+                    + varint_len(sequence),
+            )
+        },
+        MaxPathId(max_path_id) => Ok(varint_len(FRAME_MAX_PATH_ID) + path_id_len(max_path_id)),
+        PathsBlocked(max_path_id) => Ok(varint_len(FRAME_PATHS_BLOCKED) + path_id_len(max_path_id)),
+        PathCidsBlocked(path_id, next_seq) => {
+            if next_seq > MAX_VARINT {
+                return Error(VarintOverflow)
+            }
+            Ok(varint_len(FRAME_PATH_CIDS_BLOCKED) + path_id_len(path_id) + varint_len(next_seq))
+        },
+        AddAddress(seq_no, addr) => {
+            if seq_no > MAX_VARINT {
+                return Error(VarintOverflow)
+            }
+            Ok(4 + varint_len(seq_no) + ip_wire_len(addr.ip) + 2)
+        },
+        ReachOut(round, addr) => {
+            if round > MAX_VARINT {
+                return Error(VarintOverflow)
+            }
+            Ok(4 + varint_len(round) + ip_wire_len(addr.ip) + 2)
+        },
+        RemoveAddress(seq_no) => {
+            if seq_no > MAX_VARINT {
+                return Error(VarintOverflow)
+            }
+            Ok(4 + varint_len(seq_no))
+        },
+    }
+}
+
+fn put_addr_unchecked(mut out: Bytes, addr: Addr) {
+    match std.net.v4_bits(addr.ip) {
+        Some(bits) => {
+            list.put_word_be(mut out, bits)
+        },
+        None => {
+            let (hi, lo) = option.unwrap(std.net.v6_bits(addr.ip))
+            list.put_word_be(mut out, hi)
+            list.put_word_be(mut out, lo)
+        },
+    }
+    list.put_word_be(mut out, addr.port)
+}
+
+fn put_path_ack_unchecked(
+    mut out: Bytes,
+    path_id: u32,
+    delay: u64,
+    ranges: List[AckRange],
+    ecn: Option[EcnCounts],
+) {
+    let t = if ecn == None {
+        FRAME_PATH_ACK
+    } else {
+        FRAME_PATH_ACK_ECN
+    }
+    let count = list.len(ranges)
+    let first = ranges[0]
+    put_varint_unchecked(mut out, t)
+    put_varint_unchecked(mut out, int.widen(path_id))
+    put_varint_unchecked(mut out, first.largest)
+    put_varint_unchecked(mut out, delay)
+    put_varint_unchecked(mut out, count - 1)
+    put_varint_unchecked(mut out, first.largest - first.smallest)
+    let mut previous = first.smallest
+    for i in 1u64 .. count {
+        let r = ranges[i]
+        put_varint_unchecked(mut out, previous - r.largest - 2)
+        put_varint_unchecked(mut out, r.largest - r.smallest)
+        previous = r.smallest
+    }
+    if let Some(e) = ecn {
+        put_varint_unchecked(mut out, e.ect0)
+        put_varint_unchecked(mut out, e.ect1)
+        put_varint_unchecked(mut out, e.ce)
+    }
+}
+
+/// Appends a multipath or n0 NAT traversal frame and returns the number of bytes written.
+/// On error, out is left at its entry length.
+pub fn encode_frame(mut out: Bytes, f: ExtensionFrame) -> Result[u64, WireError] {
+    let total = frame_encoded_len(f)?
+    let mark = list.len(out)
+    if let Error(e) = reserve_bytes(mut out, total) {
+        list.truncate(mut out, mark)
+        return Error(e)
+    }
+    match f {
+        PathAck(ack) => {
+            put_path_ack_unchecked(mut out, ack.path_id, ack.delay, ack.ranges, ack.ecn)
+        },
+        PathAbandon(path_id, error_code) => {
+            put_varint_unchecked(mut out, FRAME_PATH_ABANDON)
+            put_varint_unchecked(mut out, int.widen(path_id))
+            put_varint_unchecked(mut out, error_code)
+        },
+        PathStatusBackup(path_id, status_seq_no) => {
+            put_varint_unchecked(mut out, FRAME_PATH_STATUS_BACKUP)
+            put_varint_unchecked(mut out, int.widen(path_id))
+            put_varint_unchecked(mut out, status_seq_no)
+        },
+        PathStatusAvailable(path_id, status_seq_no) => {
+            put_varint_unchecked(mut out, FRAME_PATH_STATUS_AVAILABLE)
+            put_varint_unchecked(mut out, int.widen(path_id))
+            put_varint_unchecked(mut out, status_seq_no)
+        },
+        PathNewConnectionId(n) => {
+            put_varint_unchecked(mut out, FRAME_PATH_NEW_CONNECTION_ID)
+            put_varint_unchecked(mut out, int.widen(n.path_id))
+            put_varint_unchecked(mut out, n.sequence)
+            put_varint_unchecked(mut out, n.retire_prior_to)
+            let cid_len: u8 = int.narrow(list.len(n.cid))
+            list.push(mut out, cid_len)
+            list.append(mut out, n.cid)
+            list.append(mut out, n.reset_token)
+        },
+        PathRetireConnectionId(path_id, sequence) => {
+            put_varint_unchecked(mut out, FRAME_PATH_RETIRE_CONNECTION_ID)
+            put_varint_unchecked(mut out, int.widen(path_id))
+            put_varint_unchecked(mut out, sequence)
+        },
+        MaxPathId(max_path_id) => {
+            put_varint_unchecked(mut out, FRAME_MAX_PATH_ID)
+            put_varint_unchecked(mut out, int.widen(max_path_id))
+        },
+        PathsBlocked(max_path_id) => {
+            put_varint_unchecked(mut out, FRAME_PATHS_BLOCKED)
+            put_varint_unchecked(mut out, int.widen(max_path_id))
+        },
+        PathCidsBlocked(path_id, next_seq) => {
+            put_varint_unchecked(mut out, FRAME_PATH_CIDS_BLOCKED)
+            put_varint_unchecked(mut out, int.widen(path_id))
+            put_varint_unchecked(mut out, next_seq)
+        },
+        AddAddress(seq_no, addr) => {
+            put_varint_unchecked(mut out, frame_type(AddAddress(seq_no: seq_no, addr: addr)))
+            put_varint_unchecked(mut out, seq_no)
+            put_addr_unchecked(mut out, addr)
+        },
+        ReachOut(round, addr) => {
+            put_varint_unchecked(mut out, frame_type(ReachOut(round: round, addr: addr)))
+            put_varint_unchecked(mut out, round)
+            put_addr_unchecked(mut out, addr)
+        },
+        RemoveAddress(seq_no) => {
+            put_varint_unchecked(mut out, FRAME_REMOVE_ADDRESS)
+            put_varint_unchecked(mut out, seq_no)
+        },
+    }
+    Ok(total)
+}
+
+/// Writes a PATH_ACK or PATH_ACK_ECN frame directly, refusing before writing if it exceeds max_bytes.
+pub fn write_path_ack_ranges(
+    mut out: Bytes,
+    path_id: u32,
+    delay: u64,
+    ranges: List[AckRange],
+    ecn: Option[EcnCounts],
+    max_bytes: u64,
+) -> Result[u64, WireError] {
+    let needed = path_ack_encoded_len(path_id, delay, ranges, ecn)?
+    if needed > max_bytes {
+        return Error(Bounds)
+    }
+    let mark = list.len(out)
+    if let Error(e) = reserve_bytes(mut out, needed) {
+        list.truncate(mut out, mark)
+        return Error(e)
+    }
+    put_path_ack_unchecked(mut out, path_id, delay, ranges, ecn)
+    Ok(needed)
+}
+
+/// Writes a PATH_NEW_CONNECTION_ID frame directly from separate cid and reset_token buffers.
+pub fn write_path_new_cid(
+    mut out: Bytes,
+    path_id: u32,
+    sequence: u64,
+    retire_prior_to: u64,
+    cid: Bytes,
+    reset_token: Bytes,
+) -> Result[u64, WireError] {
+    let needed = path_new_cid_encoded_len(
+        path_id,
+        sequence,
+        retire_prior_to,
+        list.len(cid),
+        list.len(reset_token),
+    )?
+    let mark = list.len(out)
+    if let Error(e) = reserve_bytes(mut out, needed) {
+        list.truncate(mut out, mark)
+        return Error(e)
+    }
+    put_varint_unchecked(mut out, FRAME_PATH_NEW_CONNECTION_ID)
+    put_varint_unchecked(mut out, int.widen(path_id))
+    put_varint_unchecked(mut out, sequence)
+    put_varint_unchecked(mut out, retire_prior_to)
+    let cid_len: u8 = int.narrow(list.len(cid))
+    list.push(mut out, cid_len)
+    list.append(mut out, cid)
+    list.append(mut out, reset_token)
+    Ok(needed)
+}
+
+fn take_addr(mut c: std.cursor.Cursor, is_ipv6: bool, ft: u64) -> Result[Addr, WireError] noalloc {
+    let ip = if is_ipv6 {
+        let hi: u64 = std.cursor.take_be(mut c) ?=> |_| FrameEncodingError(ft)
+        let lo: u64 = std.cursor.take_be(mut c) ?=> |_| FrameEncodingError(ft)
+        std.net.from_v6_bits(hi, lo)
+    } else {
+        let bits: u32 = std.cursor.take_be(mut c) ?=> |_| FrameEncodingError(ft)
+        std.net.from_v4_bits(bits)
+    }
+    let port: u16 = std.cursor.take_be(mut c) ?=> |_| FrameEncodingError(ft)
+    Ok(Addr(ip: ip, port: port))
+}
+
+fn read_path_ack_into(
+    mut c: std.cursor.Cursor,
+    has_ecn: bool,
+    ft: u64,
+    mut ranges: List[AckRange],
+) -> Result[PathAckFields, WireError] {
+    let path_id = take_path_id(mut c, ft)?
+    let mut largest = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(ft)
+    let delay = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(ft)
+    let count = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(ft)
+    let first = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(ft)
+    if first > largest || count > std.cursor.remaining(c) / 2 {
+        return Error(FrameEncodingError(ft))
+    }
+    if let Error(e) = list.try_reserve(mut ranges, count + 1) {
+        return Error(NoCapacity(e))
+    }
+    let mut smallest = largest - first
+    list.push(mut ranges, AckRange(smallest: smallest, largest: largest))
+    for _ in 0u64 .. count {
+        let gap = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(ft)
+        let span = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(ft)
+        if smallest < 2 || gap > smallest - 2 {
+            return Error(FrameEncodingError(ft))
+        }
+        largest = smallest - gap - 2
+        if span > largest {
+            return Error(FrameEncodingError(ft))
+        }
+        smallest = largest - span
+        list.push(mut ranges, AckRange(smallest: smallest, largest: largest))
+    }
+    let ecn = if has_ecn {
+        let ect0 = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(ft)
+        let ect1 = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(ft)
+        let ce = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(ft)
+        Some(EcnCounts(ect0: ect0, ect1: ect1, ce: ce))
+    } else {
+        None
+    }
+    Ok(PathAckFields(path_id: path_id, delay: delay, ranges: list.new(), ecn: ecn))
+}
+
+fn read_path_new_cid(mut c: std.cursor.Cursor) -> Result[ExtensionFrame, WireError] {
+    let ft = FRAME_PATH_NEW_CONNECTION_ID
+    let path_id = take_path_id(mut c, ft)?
+    let sequence = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(ft)
+    let retire_prior_to = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(ft)
+    if retire_prior_to > sequence {
+        return Error(FrameEncodingError(ft))
+    }
+    let cid_len_byte: u8 = std.cursor.take_be(mut c) ?=> |_| FrameEncodingError(ft)
+    let cid_len: u64 = int.widen(cid_len_byte)
+    if cid_len == 0 || cid_len > MAX_CID_LEN {
+        return Error(FrameEncodingError(ft))
+    }
+    let cid = {
+        let cid_view = std.cursor.take_bytes(mut c, cid_len) ?=> |_| FrameEncodingError(ft)
+        copy_view(cid_view)?
+    }
+    let reset_token = {
+        let token_view = std.cursor.take_bytes(mut c, RESET_TOKEN_LEN)
+            ?=> |_| FrameEncodingError(ft)
+        copy_view(token_view)?
+    }
+    Ok(PathNewConnectionId(PathNewCidFields(
+        path_id: path_id,
+        sequence: sequence,
+        retire_prior_to: retire_prior_to,
+        cid: take cid,
+        reset_token: take reset_token,
+    )))
+}
+
+fn decode_body(
+    mut c: std.cursor.Cursor,
+    t: u64,
+    into_ranges: bool,
+    mut ack_ranges: List[AckRange],
+) -> Result[ExtensionFrame, WireError] {
+    match t {
+        0x3e => {
+            if into_ranges {
+                Ok(PathAck(read_path_ack_into(mut c, false, t, mut ack_ranges)?))
+            } else {
+                let mut owned_ranges: List[AckRange] = list.new()
+                let mut ack = read_path_ack_into(mut c, false, t, mut owned_ranges)?
+                ack.ranges = take owned_ranges
+                Ok(PathAck(take ack))
+            }
+        },
+        0x3f => {
+            if into_ranges {
+                Ok(PathAck(read_path_ack_into(mut c, true, t, mut ack_ranges)?))
+            } else {
+                let mut owned_ranges: List[AckRange] = list.new()
+                let mut ack = read_path_ack_into(mut c, true, t, mut owned_ranges)?
+                ack.ranges = take owned_ranges
+                Ok(PathAck(take ack))
+            }
+        },
+        0x3e75 => {
+            let path_id = take_path_id(mut c, t)?
+            let error_code = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(t)
+            Ok(PathAbandon(path_id: path_id, error_code: error_code))
+        },
+        0x3e76 => {
+            let path_id = take_path_id(mut c, t)?
+            let status_seq_no = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(t)
+            Ok(PathStatusBackup(path_id: path_id, status_seq_no: status_seq_no))
+        },
+        0x3e77 => {
+            let path_id = take_path_id(mut c, t)?
+            let status_seq_no = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(t)
+            Ok(PathStatusAvailable(path_id: path_id, status_seq_no: status_seq_no))
+        },
+        0x3e78 => read_path_new_cid(mut c),
+        0x3e79 => {
+            let path_id = take_path_id(mut c, t)?
+            let sequence = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(t)
+            Ok(PathRetireConnectionId(path_id: path_id, sequence: sequence))
+        },
+        0x3e7a => {
+            let max_path_id = take_path_id(mut c, t)?
+            Ok(MaxPathId(max_path_id: max_path_id))
+        },
+        0x3e7b => {
+            let max_path_id = take_path_id(mut c, t)?
+            Ok(PathsBlocked(max_path_id: max_path_id))
+        },
+        0x3e7c => {
+            let path_id = take_path_id(mut c, t)?
+            let next_seq = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(t)
+            Ok(PathCidsBlocked(path_id: path_id, next_seq: next_seq))
+        },
+        0x3d7f90 => {
+            let seq_no = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(t)
+            let addr = take_addr(mut c, false, t)?
+            Ok(AddAddress(seq_no: seq_no, addr: addr))
+        },
+        0x3d7f91 => {
+            let seq_no = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(t)
+            let addr = take_addr(mut c, true, t)?
+            Ok(AddAddress(seq_no: seq_no, addr: addr))
+        },
+        0x3d7f92 => {
+            let round = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(t)
+            let addr = take_addr(mut c, false, t)?
+            Ok(ReachOut(round: round, addr: addr))
+        },
+        0x3d7f93 => {
+            let round = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(t)
+            let addr = take_addr(mut c, true, t)?
+            Ok(ReachOut(round: round, addr: addr))
+        },
+        0x3d7f94 => {
+            let seq_no = std.cursor.quic_varint(mut c) ?=> |_| FrameEncodingError(t)
+            Ok(RemoveAddress(seq_no: seq_no))
+        },
+        _ => Error(UnknownFrameType(t)),
+    }
+}
+
+fn decode_frame_common(
+    input: Bytes,
+    at: u64,
+    end: u64,
+    into_ranges: bool,
+    mut ack_ranges: List[AckRange],
+) -> Result[DecodedFrame, WireError] {
+    if at > end || end > list.len(input) {
+        return Error(Bounds)
+    }
+    let total = end - at
+    let mut c = std.cursor.over(input, at, end) ?=> |_| Bounds
+    let before = std.cursor.remaining(c)
+    let t = std.cursor.quic_varint(mut c) ?=> |_| Truncated
+    let used = before - std.cursor.remaining(c)
+    if used != varint_len(t) {
+        return Error(NonCanonicalFrameType(t))
+    }
+    if !is_extension_frame_type(t) {
+        return Error(UnknownFrameType(t))
+    }
+    let mark = list.len(ack_ranges)
+    match decode_body(mut c, t, into_ranges, mut ack_ranges) {
+        Ok(take frame) => {
+            let consumed = total - std.cursor.remaining(c)
+            Ok(DecodedFrame(frame: take frame, consumed: consumed))
+        },
+        Error(e) => {
+            list.truncate(mut ack_ranges, mark)
+            Error(e)
+        },
+    }
+}
+
+/// Decodes one multipath or n0 NAT traversal frame at [at..end] and returns the consumed byte count.
+pub fn decode_frame(input: Bytes, at: u64, end: u64) -> Result[DecodedFrame, WireError] {
+    let mut scratch: List[AckRange] = list.new()
+    decode_frame_common(input, at, end, false, mut scratch)
+}
+
+/// Decodes one frame at [at..end], appending PathAck ranges into ack_ranges without allocating
+/// a new ranges list on PathAck. On error, ack_ranges is truncated back to its entry length.
+pub fn decode_frame_into(
+    input: Bytes,
+    at: u64,
+    end: u64,
+    mut ack_ranges: List[AckRange],
+) -> Result[DecodedFrame, WireError] {
+    decode_frame_common(input, at, end, true, mut ack_ranges)
+}
+
+/// Validates a received extension frame against packet space, negotiation state, role, and local path limits.
+pub fn validate_recv_frame(
+    state: NegotiatedExtensions,
+    space: PacketSpace,
+    f: ExtensionFrame,
+) -> Result[(), WireError] noalloc {
+    let ft = frame_type(f)
+    if space != OneRtt {
+        return Error(WrongPacketSpace(ft))
+    }
+    match f {
+        PathAck(_)
+            | PathAbandon(..)
+            | PathStatusBackup(..)
+            | PathStatusAvailable(..)
+            | PathRetireConnectionId(..)
+            | MaxPathId(..) => {
+            if state.multipath == None {
+                return Error(NotNegotiated(ft))
+            }
+            Ok(())
+        },
+        PathNewConnectionId(n) => {
+            let Some(mp) = state.multipath else {
+                return Error(NotNegotiated(ft))
+            }
+            if n.path_id > mp.local_max_path_id {
+                return Error(PathIdLimitExceeded(
+                    frame_type: ft,
+                    path_id: n.path_id,
+                    limit: mp.local_max_path_id,
+                ))
+            }
+            Ok(())
+        },
+        PathsBlocked(max_path_id) => {
+            let Some(mp) = state.multipath else {
+                return Error(NotNegotiated(ft))
+            }
+            if max_path_id > mp.local_max_path_id {
+                return Error(PathIdLimitExceeded(
+                    frame_type: ft,
+                    path_id: max_path_id,
+                    limit: mp.local_max_path_id,
+                ))
+            }
+            Ok(())
+        },
+        PathCidsBlocked(path_id, ..) => {
+            let Some(mp) = state.multipath else {
+                return Error(NotNegotiated(ft))
+            }
+            if path_id > mp.local_max_path_id {
+                return Error(PathIdLimitExceeded(
+                    frame_type: ft,
+                    path_id: path_id,
+                    limit: mp.local_max_path_id,
+                ))
+            }
+            Ok(())
+        },
+        AddAddress(..) | RemoveAddress(..) => {
+            if state.nat_traversal == None {
+                return Error(NotNegotiated(ft))
+            }
+            if state.role != Client {
+                return Error(WrongRole(ft))
+            }
+            Ok(())
+        },
+        ReachOut(..) => {
+            if state.nat_traversal == None {
+                return Error(NotNegotiated(ft))
+            }
+            if state.role != Server {
+                return Error(WrongRole(ft))
+            }
+            Ok(())
+        },
+    }
+}
+
+/// Validates an outbound extension frame against packet space, negotiation state, and role.
+pub fn validate_send_frame(
+    state: NegotiatedExtensions,
+    space: PacketSpace,
+    f: ExtensionFrame,
+) -> Result[(), WireError] noalloc {
+    let ft = frame_type(f)
+    if space != OneRtt {
+        return Error(WrongPacketSpace(ft))
+    }
+    match f {
+        AddAddress(..) | RemoveAddress(..) => {
+            if state.nat_traversal == None {
+                return Error(NotNegotiated(ft))
+            }
+            if state.role != Server {
+                return Error(WrongRole(ft))
+            }
+            Ok(())
+        },
+        ReachOut(..) => {
+            if state.nat_traversal == None {
+                return Error(NotNegotiated(ft))
+            }
+            if state.role != Client {
+                return Error(WrongRole(ft))
+            }
+            Ok(())
+        },
+        _ => {
+            if state.multipath == None {
+                return Error(NotNegotiated(ft))
+            }
+            Ok(())
+        },
+    }
+}
+
+/// Validates PATH_CIDS_BLOCKED next_seq against the largest active CID sequence issued for that path.
+pub fn validate_path_cids_blocked_seq(
+    next_seq: u64,
+    active_max_seq: u64,
+) -> Result[(), WireError] noalloc {
+    if active_max_seq < int.U64_MAX && next_seq > active_max_seq + 1 {
+        return Error(SequenceLimitExceeded(
+            frame_type: FRAME_PATH_CIDS_BLOCKED,
+            next_seq: next_seq,
+            limit: active_max_seq + 1,
+        ))
+    }
+    Ok(())
+}

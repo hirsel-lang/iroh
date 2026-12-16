@@ -1,0 +1,24 @@
+pkg_v1.Package(
+    name: "hirsel.ai/multipath",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("QUIC multipath and n0 NAT traversal wire codecs and parameter negotiation."),
+    topics: Some(["quic", "multipath", "nat-traversal", "codec", "networking"]),
+    charge: ChargeV1,
+    sources: [
+        ("types.hirsel", "multipath"),
+        ("params.hirsel", "multipath"),
+        ("frames.hirsel", "multipath"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    tests: Some(Tests(
+        sources: [
+            ("laws.hirsel", "laws"),
+        ],
+        root_limit: Some(16777216),
+        grants: [],
+        runs: [],
+    )),
+)
