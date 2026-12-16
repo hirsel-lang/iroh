@@ -1,0 +1,488 @@
+/// The only WebSocket subprotocol a client offers and accepts.
+pub const PROTOCOL: String = "iroh-relay-v3"
+
+const CONTEXT: String = "iroh-relay handshake v3 challenge signature"
+
+const CHALLENGE_LEN: u64 = 16
+
+const KEY_LEN: u64 = 32
+
+const SIGNATURE_LEN: u64 = 64
+
+const MAX_MESSAGE: u64 = 1048576
+
+const HEX: String = "0123456789abcdef"
+
+const SERVER_CHALLENGE: u64 = 0
+
+const CLIENT_AUTH: u8 = 1
+
+const SERVER_CONFIRMS_AUTH: u64 = 2
+
+const SERVER_DENIES_AUTH: u64 = 3
+
+/// A relay URL resolved for dialing: the canonical form the signature binds and the
+/// `wss` URL of the relay endpoint beneath it.
+pub type Target: send {
+    canonical: String,
+    dial: String
+}
+
+/// An authenticated relay connection. Frames that followed the server's confirmation
+/// are still buffered in `session`.
+pub type Relay: send {
+    session: std.websocket.Session,
+    url: String,
+    endpoint: Bytes
+}
+
+/// `Malformed` carries the frame type when it was readable.
+pub type Error: send =
+    BadUrl
+    | Plaintext
+    | Signing
+    | Socket(std.websocket.Error)
+    | NoCommonVersion
+    | BadVersion
+    | AuthDenied(String)
+    | UnexpectedFrame(u64)
+    | Malformed(Option[u64])
+    | TextMessage
+    | PeerClosed(Bytes)
+
+type Parts {
+    secure: bool,
+    host: String,
+    port: Option[u16],
+    path: String,
+    extra: bool
+}
+
+fn letter(c: u8) -> bool noalloc {
+    c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z'
+}
+
+fn digit(c: u8) -> bool noalloc {
+    c >= b'0' && c <= b'9'
+}
+
+fn hex_digit(c: u8) -> bool noalloc {
+    digit(c) || c >= b'a' && c <= b'f'
+}
+
+fn lower(c: u8) -> u8 noalloc {
+    if c >= b'A' && c <= b'Z' {
+        c + 32
+    } else {
+        c
+    }
+}
+
+fn scheme_is(url: String, s: std.http1.Span, name: Bytes) -> bool noalloc {
+    std.http1.equal_ascii(string.as_bytes(string.slice(url, s.start, s.end)), name)
+}
+
+// A last label of digits must be a dotted quad, and one of the form 0x... is refused,
+// so a host never names an address through a numeric spelling.
+fn domain(raw: String) -> Result[String, Error] {
+    let b = string.as_bytes(raw)
+    let mut end = list.len(b)
+    if end > 0 && b[end - 1] == b'.' {
+        end -= 1
+    }
+    if end == 0 {
+        return Error(BadUrl)
+    }
+    let mut out: Bytes = list.with_capacity(end)
+    let mut label = 0u64
+    for i in 0 .. end {
+        let c = b[i]
+        if c == b'.' {
+            if i == label {
+                return Error(BadUrl)
+            }
+            label = i + 1
+        } else if !(letter(c) || digit(c) || c == b'-' || c == b'_') {
+            return Error(BadUrl)
+        }
+        list.push(mut out, lower(c))
+    }
+    if label == end {
+        return Error(BadUrl)
+    }
+    let mut numeric = true
+    for i in label .. end {
+        numeric = numeric && digit(out[i])
+    }
+    let mut hexadecimal = end - label >= 2 && out[label] == b'0' && out[label + 1] == b'x'
+    for i in label + 2 .. end {
+        hexadecimal = hexadecimal && hex_digit(out[i])
+    }
+    if hexadecimal {
+        return Error(BadUrl)
+    }
+    let Ok(take name) = string.from_utf8(take out) else {
+        return Error(BadUrl)
+    }
+    if numeric {
+        let Ok(V4(_, _, _, _)) = std.net.parse_ip(name) else {
+            return Error(BadUrl)
+        }
+    }
+    Ok(take name)
+}
+
+fn push_group(mut out: String, x: u16) {
+    let v: u64 = int.widen(x)
+    let mut scale = 4096u64
+    let mut started = false
+    while scale > 0 {
+        let d = v / scale % 16
+        if d != 0 || started || scale == 1 {
+            string.push(mut out, string.slice(HEX, d, d + 1))
+            started = true
+        }
+        scale /= 16
+    }
+}
+
+// The WHATWG serialization: lowercase hex without leading zeros, the first longest
+// run of two or more zero groups as "::", and never a dotted tail.
+fn ip6(raw: String) -> Result[String, Error] {
+    let Ok(V6(a, b, c, d, e, f, g, h)) = std.net.parse_ip(raw) else {
+        return Error(BadUrl)
+    }
+    let groups: Inline[u16, 8] = [a, b, c, d, e, f, g, h]
+    let mut run_at = 8u64
+    let mut run_len = 1u64
+    let mut i = 0u64
+    while i < 8 {
+        if groups[i] == 0 {
+            let mut j = i
+            while j < 8 && groups[j] == 0 {
+                j += 1
+            }
+            if j - i > run_len {
+                run_at = i
+                run_len = j - i
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    let mut out = string.from("[")
+    let mut k = 0u64
+    while k < 8 {
+        if k == run_at {
+            string.push(mut out, "::")
+            k += run_len
+        } else {
+            if k != 0 && k != run_at + run_len {
+                string.push(mut out, ":")
+            }
+            push_group(mut out, groups[k])
+            k += 1
+        }
+    }
+    string.push(mut out, "]")
+    Ok(take out)
+}
+
+fn dot_segment(s: Bytes) -> bool noalloc {
+    let n = list.len(s)
+    let mut i = 0u64
+    let mut dots = 0u64
+    while i < n {
+        if s[i] == b'.' {
+            dots += 1
+            i += 1
+        } else if i + 3 <= n && s[i] == b'%' && s[i + 1] == b'2' && lower(s[i + 2]) == b'e' {
+            dots += 1
+            i += 3
+        } else {
+            return false
+        }
+    }
+    dots == 1 || dots == 2
+}
+
+fn path_of(raw: String) -> Result[String, Error] {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    let mut segment = 0u64
+    for i in 0 .. n + 1 {
+        if i == n || b[i] == b'/' {
+            if dot_segment(list.slice(b, segment, i)) {
+                return Error(BadUrl)
+            }
+            segment = i + 1
+        }
+    }
+    if n == 0 {
+        return Ok(string.from("/"))
+    }
+    let mut out = string.from(raw)
+    if b[n - 1] != b'/' {
+        string.push(mut out, "/")
+    }
+    Ok(take out)
+}
+
+fn parts(url: String) -> Result[Parts, Error] {
+    let Ok(u) = std.uri.parse(url) else {
+        return Error(BadUrl)
+    }
+    let Some(scheme) = u.scheme else {
+        return Error(BadUrl)
+    }
+    let secure = if scheme_is(url, scheme, b"https") || scheme_is(url, scheme, b"wss") {
+        true
+    } else if scheme_is(url, scheme, b"http") || scheme_is(url, scheme, b"ws") {
+        false
+    } else {
+        return Error(BadUrl)
+    }
+    let Some(named) = u.host else {
+        return Error(BadUrl)
+    }
+    let host = match named {
+        Name(s) => domain(string.slice(url, s.start, s.end))?,
+        Ip6(s) => ip6(string.slice(url, s.start, s.end))?,
+    }
+    let default: u16 = if secure {
+        443
+    } else {
+        80
+    }
+    let port = match std.uri.port_number(url, u) {
+        Some(p) => if p == default {
+            None
+        } else {
+            Some(p)
+        },
+        None => None,
+    }
+    let path = path_of(string.slice(url, u.path.start, u.path.end))?
+    Ok(Parts(
+        secure,
+        host: take host,
+        port,
+        path: take path,
+        extra: u.userinfo != None || u.query != None || u.fragment != None,
+    ))
+}
+
+fn spell(p: Parts) -> String {
+    let mut out = if p.secure {
+        string.from("https://")
+    } else {
+        string.from("http://")
+    }
+    string.push(mut out, p.host)
+    if let Some(port) = p.port {
+        string.push(mut out, ":\((int.widen(port): u64))")
+    }
+    string.push(mut out, p.path)
+    take out
+}
+
+/// The form a v3 signature binds: scheme `http` or `https` (for `ws` and `wss` too),
+/// the host lowercased without one trailing dot, IPv6 in WHATWG form, the port only
+/// when not the default, and the path ending in "/". Userinfo, query and fragment are
+/// dropped. Refused: other schemes, hosts that are not ASCII DNS labels or a literal
+/// address, numeric hosts other than a dotted quad, and "." or ".." path segments.
+/// Ex: `relay.canonical("wss://Relay.Example.COM.:443")` is `Ok("https://relay.example.com/")`.
+pub fn canonical(url: String) -> Result[String, Error] {
+    let p = parts(url)?
+    Ok(spell(p))
+}
+
+/// Resolves a relay URL for dialing. Fails: `Plaintext` for `http` and `ws`, `BadUrl`
+/// for userinfo, a query, a fragment, port 0 or anything `canonical` refuses.
+/// Ex: `relay.target("https://example.com/prefix")` dials `wss://example.com/prefix/relay`.
+pub fn target(url: String) -> Result[Target, Error] {
+    let p = parts(url)?
+    if p.extra || p.port == Some(0u16) {
+        return Error(BadUrl)
+    }
+    if !p.secure {
+        return Error(Plaintext)
+    }
+    let canonical = spell(p)
+    let mut dial = string.from("wss://")
+    string.push(mut dial, string.slice(canonical, 8, string.byte_len(canonical)))
+    string.push(mut dial, "relay")
+    Ok(Target(canonical: take canonical, dial: take dial))
+}
+
+// A QUIC variable-length frame type and the offset of the body after it.
+fn frame_type(m: Bytes) -> Result[(u64, u64), Error] noalloc {
+    if list.len(m) == 0 {
+        return Error(Malformed(None))
+    }
+    let class = m[0] / 64
+    let width: u64 = if class == 0 {
+        1
+    } else if class == 1 {
+        2
+    } else if class == 2 {
+        4
+    } else {
+        8
+    }
+    if list.len(m) < width {
+        return Error(Malformed(None))
+    }
+    let mut tag: u64 = int.widen(m[0] % 64)
+    for i in 1 .. width {
+        tag = tag * 256 + int.widen(m[i])
+    }
+    Ok((tag, width))
+}
+
+// The body of a denial is a minimal LEB128 length and exactly that much UTF-8.
+fn denial(m: Bytes, at: u64) -> Error {
+    let n = list.len(m)
+    let mut i = at
+    let mut scale = 1u64
+    let mut len = 0u64
+    loop {
+        if i == n || i - at == 9 {
+            return Malformed(Some(SERVER_DENIES_AUTH))
+        }
+        let byte = m[i]
+        i += 1
+        len += int.widen(byte % 128) * scale
+        if byte < 128 {
+            if byte == 0 && i - at > 1 {
+                return Malformed(Some(SERVER_DENIES_AUTH))
+            }
+            break
+        }
+        scale *= 128
+    }
+    if n - i != len {
+        return Malformed(Some(SERVER_DENIES_AUTH))
+    }
+    match string.from_utf8(clone(list.slice(m, i, n))) {
+        Ok(take reason) => AuthDenied(take reason),
+        Error(_) => Malformed(Some(SERVER_DENIES_AUTH)),
+    }
+}
+
+fn read_message(
+    mut session: std.websocket.Session,
+    clock: Clock,
+    random: Random,
+    deadline: u64,
+) -> Result[Bytes, Error] waits {
+    loop {
+        match std.websocket.receive(mut session, clock, random, deadline) {
+            Ok(Binary(take m)) => return Ok(take m),
+            Ok(Pong(_)) => {},
+            Ok(Text(_)) => return Error(TextMessage),
+            Ok(PeerClose(take b)) => return Error(PeerClosed(take b)),
+            Error(take e) => return Error(Socket(take e)),
+        }
+    }
+}
+
+/// Opens an authenticated v3 relay connection to `url` before `deadline`, which bounds
+/// every step. The server certificate is verified under `trust`. Only `iroh-relay-v3`
+/// is offered, and a server that answers 426, selects nothing or selects another
+/// version is refused before anything is signed. The client waits for the server's
+/// challenge and signs BLAKE3 derive_key("iroh-relay handshake v3 challenge signature",
+/// challenge ‖ canonical URL) with the Ed25519 `key`, which must allow `sign(ed25519)`.
+/// Fails: `AuthDenied(reason)` when the server denies the client, and the other
+/// `Error` cases for URL, version, frame and socket refusals.
+/// Ex: `let r = relay.connect(n, c, random, System, "https://relay.example", key, deadline)?`.
+pub fn connect(
+    n: Net,
+    clock: Clock,
+    random: Random,
+    take trust: Trust,
+    url: String,
+    key: Secret,
+    deadline: u64,
+) -> Result[Relay, Error] waits {
+    let Target(canonical: take canonical, dial: take dial) = target(url)?
+    let mut endpoint: Bytes = list.with_capacity(KEY_LEN)
+    if let Error(_) = secret.public_key(key, Ed25519, mut endpoint) {
+        return Error(Signing)
+    }
+    if list.len(endpoint) != KEY_LEN {
+        return Error(Signing)
+    }
+    let mut protocols: List[String] = list.with_capacity(1)
+    list.push(mut protocols, string.from(PROTOCOL))
+    let config = std.websocket.Config(
+        max_payload: MAX_MESSAGE,
+        protocols: take protocols,
+        headers: list.new(),
+    )
+    let (
+        take opened,
+        take selected,
+    ) = match std.websocket.connect(
+        n,
+        Some(take trust),
+        clock,
+        random,
+        dial,
+        take config,
+        deadline,
+    ) {
+        Ok(take pair) => take pair,
+        Error(HttpStatus(426)) => return Error(NoCommonVersion),
+        Error(UnexpectedProtocol) => return Error(BadVersion),
+        Error(take e) => return Error(Socket(take e)),
+    }
+    let mut session = take opened
+    let Some(take chosen) = take selected else {
+        return Error(BadVersion)
+    }
+    if chosen != PROTOCOL {
+        return Error(BadVersion)
+    }
+    let challenge = read_message(mut session, clock, random, deadline)?
+    let (tag, at) = frame_type(challenge)?
+    if tag == SERVER_DENIES_AUTH {
+        return Error(denial(challenge, at))
+    }
+    if tag != SERVER_CHALLENGE {
+        return Error(UnexpectedFrame(tag))
+    }
+    if list.len(challenge) - at != CHALLENGE_LEN {
+        return Error(Malformed(Some(SERVER_CHALLENGE)))
+    }
+    let mut bound: Bytes = list.with_capacity(CHALLENGE_LEN + string.byte_len(canonical))
+    list.append(mut bound, list.slice(challenge, at, list.len(challenge)))
+    list.append(mut bound, string.as_bytes(canonical))
+    let digest = blake3.derive_key(string.as_bytes(CONTEXT), bound)
+    let mut signature: Bytes = list.with_capacity(SIGNATURE_LEN)
+    if let Error(_) = secret.sign(key, Ed25519, random, digest, mut signature) {
+        return Error(Signing)
+    }
+    if list.len(signature) != SIGNATURE_LEN {
+        return Error(Signing)
+    }
+    let mut auth: Bytes = list.with_capacity(2 + KEY_LEN + SIGNATURE_LEN)
+    list.push(mut auth, CLIENT_AUTH)
+    list.append(mut auth, endpoint)
+    list.push(mut auth, 64u8)
+    list.append(mut auth, signature)
+    std.websocket.send(mut session, BinaryFrame, auth, clock, random, deadline) ?=> Socket
+    let verdict = read_message(mut session, clock, random, deadline)?
+    let (tag, at) = frame_type(verdict)?
+    if tag == SERVER_DENIES_AUTH {
+        return Error(denial(verdict, at))
+    }
+    if tag != SERVER_CONFIRMS_AUTH {
+        return Error(UnexpectedFrame(tag))
+    }
+    if at != list.len(verdict) {
+        return Error(Malformed(Some(SERVER_CONFIRMS_AUTH)))
+    }
+    Ok(Relay(session: take session, url: take canonical, endpoint: take endpoint))
+}

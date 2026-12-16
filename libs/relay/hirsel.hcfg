@@ -1,0 +1,35 @@
+pkg_v1.Package(
+    name: "hirsel.ai/relay",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("Relay client opening: verified WebSocket upgrade, iroh-relay-v3 negotiation and URL-bound challenge authentication."),
+    topics: Some(["relay", "websocket", "iroh"]),
+    charge: ChargeV1,
+    sources: [("relay.hirsel", "relay")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        (
+            "blake3",
+            Path(
+                package: "hirsel.ai/blake3",
+                major: 1,
+                path: "../blake3",
+                authority: [],
+            ),
+        ),
+    ],
+    tests: Some(Tests(
+        sources: [
+            ("url_laws.hirsel", "laws"),
+            ("handshake_laws.hirsel", "laws"),
+        ],
+        root_limit: Some(67108864),
+        grants: [
+            Net(Loopback),
+            Net(Tls("127.0.0.1 0-65535 Roots=sha256:53906a94010232965ca60d2a9d442f91dd1e70eab302bc5099f527e0db425d85")),
+            Clock,
+            Tasks,
+        ],
+        runs: [],
+    )),
+)

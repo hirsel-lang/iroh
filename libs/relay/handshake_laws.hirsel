@@ -1,0 +1,687 @@
+// RFC 8032 section 7.1, test 1.
+fn client_key() -> Secret {
+    let seed = match secret.seal(
+        clone(
+            b"\x9d\x61\xb1\x9d\xef\xfd\x5a\x60\xba\x84\x4a\xf4\x92\xec\x2c\xc4\x44\x49\xc5\x69\x7b\x32\x69\x19\x70\x3b\xac\x03\x1c\xae\x7f\x60",
+        ),
+        "seed(ed25519)",
+    ) {
+        Ok(take s) => take s,
+        Error(_) => fail("RFC 8032 seed refused"),
+    }
+    let mut public: Bytes = list.with_capacity(32)
+    match secret.sign_key_from_seed(Ed25519, seed, "sign(ed25519)", mut public) {
+        Ok(take key) => take key,
+        Error(_) => fail("RFC 8032 signing key refused"),
+    }
+}
+
+fn client_public() -> Bytes {
+    clone(
+        b"\xd7\x5a\x98\x01\x82\xb1\x0a\xb7\xd5\x4b\xfe\xd3\xc9\x64\x07\x3a\x0e\xe1\x72\xf3\xda\xa6\x23\x25\xaf\x02\x1a\x68\xf7\x07\x51\x1a",
+    )
+}
+
+fn challenge() -> Bytes {
+    clone(b"0123456789abcdef")
+}
+
+fn relay_frame() -> Bytes {
+    clone(b"\x0c\x01\x02\x03\x04\x05\x06\x07\x08")
+}
+
+fn frame(payload: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(2 + list.len(payload))
+    list.push(mut out, 0x82u8)
+    list.push(mut out, int.narrow(list.len(payload)))
+    list.append(mut out, payload)
+    take out
+}
+
+fn challenge_frame() -> Bytes {
+    let mut body: Bytes = list.with_capacity(17)
+    list.push(mut body, 0u8)
+    list.append(mut body, challenge())
+    frame(body)
+}
+
+fn deny(reason: String) -> Bytes {
+    let mut body: Bytes = list.new()
+    list.push(mut body, 3u8)
+    list.push(mut body, int.narrow(string.byte_len(reason)))
+    list.append(mut body, string.as_bytes(reason))
+    frame(body)
+}
+
+// The CA and leaf std's loopback TLS laws draw from provide.random(6455); the Tls grant
+// pins the SHA-256 of this CA's PEM, so the draw order must not change.
+fn server_identity() -> (List[Bytes], Secret, Bytes) {
+    let v = provide.random(6455)
+    let mut ca_public: Bytes = list.with_capacity(65)
+    let ca_key = result.unwrap(secret.sign_key(P256, v, "sign(p256)", mut ca_public))
+    let issuer = std.x509_build.Issuer(
+        key: take ca_key,
+        public: take ca_public,
+        common_name: string.from("wss law CA"),
+    )
+    let mut ca: Bytes = list.new()
+    result
+        .unwrap(std.x509_build.ca_p256(
+        mut ca,
+        issuer,
+        v,
+        1,
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = list.new()
+    result.unwrap(std.pem.write(mut roots, Certificate, ca, 65536))
+    let mut public: Bytes = list.with_capacity(65)
+    let key = result.unwrap(secret.sign_key(P256, v, "tls_serve sign(p256)", mut public))
+    let mut sans: List[std.x509_build.San] = list.new()
+    list.push(mut sans, Address(V4(127, 0, 0, 1)))
+    list.push(mut sans, Address(V4(127, 0, 0, 2)))
+    let mut leaf: Bytes = list.new()
+    result
+        .unwrap(std.x509_build.leaf_p256(
+        mut leaf,
+        issuer,
+        v,
+        public,
+        2,
+        string.from("loopback"),
+        sans,
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut chain: List[Bytes] = list.new()
+    list.push(mut chain, take leaf)
+    (take chain, take key, take roots)
+}
+
+/// How the fixture relay answers: the opening status, the subprotocol it selects
+/// (empty for none), the frames sent with the 101, the URL path it verifies a login
+/// against, whether it admits a valid login, and the frames it sends after admitting.
+type Opening: send {
+    status: u16,
+    protocol: Bytes,
+    first: Bytes,
+    verify_path: String,
+    admit: bool,
+    after: Bytes
+}
+
+fn opening(protocol: Bytes, take first: Bytes) -> Opening {
+    Opening(
+        status: 101,
+        protocol: clone(protocol),
+        first: take first,
+        verify_path: string.from("/"),
+        admit: true,
+        after: frame(b"\x02"),
+    )
+}
+
+type Peer: send {
+    opening: Opening,
+    listener: Listener,
+    clock: Clock,
+    deadline: u64,
+    chain: List[Bytes],
+    key: Secret,
+    port: u16
+}
+
+/// What the fixture relay saw: the request target, the offered subprotocols, whether
+/// the client sent the TLS-exporter auth header, every binary message after the 101,
+/// whether the first one was a valid login, and why it stopped early.
+type Seen: send {
+    target: Bytes,
+    offered: Bytes,
+    auth_header: bool,
+    messages: List[Bytes],
+    verified: bool,
+    trouble: Option[String]
+}
+
+fn url(port: u16, path: String) -> String {
+    let mut out = string.from("https://127.0.0.1:")
+    string.push(mut out, "\((int.widen(port): u64))")
+    string.push(mut out, path)
+    take out
+}
+
+fn verifies(auth: Bytes, canonical: String) -> bool {
+    if list.len(auth) != 98 || auth[0] != 1 || auth[33] != 64 {
+        return false
+    }
+    let mut bound: Bytes = list.new()
+    list.append(mut bound, challenge())
+    list.append(mut bound, string.as_bytes(canonical))
+    let digest = blake3.derive_key(b"iroh-relay handshake v3 challenge signature", bound)
+    ed25519.verify(clone(list.slice(auth, 1, 33)), digest, clone(list.slice(auth, 34, 98)))
+}
+
+fn received(mut input: ReadHalf, mut buffer: Bytes, until: Until) -> bool waits {
+    list.reserve(mut buffer, list.len(buffer) + 65536)
+    match host.recv_bounded(mut input, mut buffer, 65536, until) {
+        Ok(got) => got != 0,
+        Error(_) => false,
+    }
+}
+
+fn serve(take job: Peer) -> Seen waits {
+    let Peer(
+        opening: take o,
+        listener: take listener,
+        clock,
+        deadline,
+        chain: take chain,
+        key: take key,
+        port,
+    ) = take job
+    let mut seen = Seen(
+        target: list.new(),
+        offered: list.new(),
+        auth_header: false,
+        messages: list.new(),
+        verified: false,
+        trouble: None,
+    )
+    let until = At(clock, deadline)
+    let mut listening = take listener
+    let Ok((take socket, _)) = host.accept(mut listening, until) else {
+        seen.trouble = Some(string.from("no connection"))
+        return take seen
+    }
+    let Ok(take hello) = tls.hello(take socket, until) else {
+        seen.trouble = Some(string.from("no ClientHello"))
+        return take seen
+    }
+    let mut alpn: List[String] = list.new()
+    list.push(mut alpn, string.from("http/1.1"))
+    let Ok((take r, take w, _)) = tls.accept(take hello, chain, key, alpn, until) else {
+        seen.trouble = Some(string.from("TLS refused"))
+        return take seen
+    }
+    let mut input = take r
+    let mut output = take w
+    let mut request: Bytes = list.new()
+    let mut head = std.http1.head()
+    let mut cursor = std.http1.cursor()
+    loop {
+        if !received(mut input, mut request, until) {
+            seen.trouble = Some(string.from("opening ended early"))
+            return take seen
+        }
+        match std.http1.resume(request, mut head, mut cursor) {
+            Complete => break,
+            Partial => {},
+            _ => {
+                seen.trouble = Some(string.from("invalid opening"))
+                return take seen
+            },
+        }
+    }
+    seen.target = clone(list.slice(request, head.target.start, head.target.end))
+    let mut nonce: Bytes = list.new()
+    for i in 0 .. head.count {
+        let field = head.fields[i]
+        let name = list.slice(request, field.name.start, field.name.end)
+        let value = list.slice(request, field.value.start, field.value.end)
+        if std.http1.equal_ascii(name, b"sec-websocket-protocol") {
+            seen.offered = clone(value)
+        } else if std.http1.equal_ascii(name, b"sec-websocket-key") {
+            nonce = clone(value)
+        } else if std.http1.equal_ascii(name, b"x-iroh-relay-client-auth-v1") {
+            seen.auth_header = true
+        }
+    }
+    let mut response: Bytes = list.new()
+    if o.status == 426 {
+        list.append(
+            mut response,
+            b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+    } else {
+        list.append(
+            mut response,
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+        )
+        std.websocket.accept(mut response, nonce)
+        if list.len(o.protocol) != 0 {
+            list.append(mut response, b"\r\nSec-WebSocket-Protocol: ")
+            list.append(mut response, o.protocol)
+        }
+        list.append(mut response, b"\r\n\r\n")
+        list.append(mut response, o.first)
+    }
+    if let Error(_) = std.http.write_wire(mut output, response, b"", clock, deadline) {
+        seen.trouble = Some(string.from("opening reply failed"))
+        return take seen
+    }
+    let mut canonical = string.from("https://127.0.0.1:")
+    string.push(mut canonical, "\((int.widen(port): u64))")
+    string.push(mut canonical, o.verify_path)
+    let mut decoder = std.websocket.decoder(Server, 1048576)
+    let mut buffer: Bytes = list.new()
+    let mut at = 0u64
+    loop {
+        match std.websocket.next(mut decoder, buffer, mut at) {
+            Need => if !received(mut input, mut buffer, until) {
+                break
+            },
+            Message(take m) => {
+                if list.len(seen.messages) == 0 {
+                    seen.verified = verifies(m, canonical)
+                    let reply = if !seen.verified {
+                        deny("signature invalid")
+                    } else if o.admit {
+                        clone(o.after)
+                    } else {
+                        deny("not authorized")
+                    }
+                    if let Error(_) = std.http.write_wire(mut output, reply, b"", clock, deadline) {
+                        seen.trouble = Some(string.from("verdict reply failed"))
+                    }
+                }
+                list.push(mut seen.messages, take m)
+            },
+            Text(_) => {
+                seen.trouble = Some(string.from("text message from client"))
+            },
+            Reject(_) => {
+                seen.trouble = Some(string.from("invalid client frame"))
+                break
+            },
+            Closed(_) => break,
+            Ended => break,
+            _ => {},
+        }
+    }
+    take seen
+}
+
+fn start(n: Net, c: Clock, tasks: Tasks, take o: Opening) -> (Task[Seen], u16, Bytes) waits {
+    let (take chain, take key, take roots) = server_identity()
+    let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+    let job = task.spawn(
+        tasks,
+        bytes 4194304,
+        Peer(
+            opening: take o,
+            listener: take listener,
+            clock: c,
+            deadline: std.clock.deadline_after_ms(host.mono_ns(c), 5000),
+            chain: take chain,
+            key: take key,
+            port: address.port,
+        ),
+        serve,
+    )
+    (take job, address.port, take roots)
+}
+
+fn finish(take job: Task[Seen]) -> Seen waits {
+    match task.join(take job) {
+        Ok(take seen) => take seen,
+        Error(_) => fail("fixture relay did not finish"),
+    }
+}
+
+// Logs in to the fixture relay at `path` under one deadline `ms` away, closes any
+// admitted session at once, and returns the refusal and what the relay saw.
+fn attempt(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take o: Opening,
+    path: String,
+    ms: u64,
+) -> (Option[relay.Error], Seen) waits {
+    let (take job, port, take roots) = start(n, c, tasks, take o)
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), ms)
+    let refusal = match relay.connect(
+        n,
+        c,
+        provide.random(7),
+        Roots(take roots),
+        url(port, path),
+        client_key(),
+        deadline,
+    ) {
+        Ok(take admitted) => {
+            let closing = take admitted
+            None
+        },
+        Error(take e) => Some(take e),
+    }
+    (take refusal, finish(take job))
+}
+
+fn socket_name(e: std.websocket.Error) -> String {
+    match e {
+        Network(Tls(_)) => string.from("Socket(Network(Tls))"),
+        Network(TimedOut) => string.from("Socket(Network(TimedOut))"),
+        Network(Denied) => string.from("Socket(Network(Denied))"),
+        Network(_) => string.from("Socket(Network)"),
+        HttpStatus(_) => string.from("Socket(HttpStatus)"),
+        BadResponse => string.from("Socket(BadResponse)"),
+        MissingTrust => string.from("Socket(MissingTrust)"),
+        InvalidUrl => string.from("Socket(InvalidUrl)"),
+        UnexpectedEof => string.from("Socket(UnexpectedEof)"),
+        _ => string.from("Socket"),
+    }
+}
+
+// The refusal's name, for failure messages.
+fn named(what: String, r: Option[relay.Error]) -> String {
+    let mut out = string.from(what)
+    string.push(mut out, ": ")
+    let name = match r {
+        None => string.from("admitted"),
+        Some(BadUrl) => string.from("BadUrl"),
+        Some(Plaintext) => string.from("Plaintext"),
+        Some(Signing) => string.from("Signing"),
+        Some(Socket(e)) => socket_name(e),
+        Some(NoCommonVersion) => string.from("NoCommonVersion"),
+        Some(BadVersion) => string.from("BadVersion"),
+        Some(AuthDenied(_)) => string.from("AuthDenied"),
+        Some(UnexpectedFrame(_)) => string.from("UnexpectedFrame"),
+        Some(Malformed(_)) => string.from("Malformed"),
+        Some(TextMessage) => string.from("TextMessage"),
+        Some(PeerClosed(_)) => string.from("PeerClosed"),
+    }
+    string.push(mut out, name)
+    take out
+}
+
+fn unsigned(seen: Seen, what: String) {
+    if list.len(seen.messages) != 0 || seen.offered != b"iroh-relay-v3" || seen.trouble != None {
+        fail(string.from(what))
+    }
+}
+
+/// bug: The client dials the wrong endpoint, offers more than v3, sends the TLS-exporter
+/// header std cannot back, signs something other than the challenge bound to the
+/// canonical URL, puts its key or signature in the wrong place, or loses relay frames
+/// the server coalesced with its confirmation.
+/// oracle: iroh-relay handshake.rs (v3 challenge signature, ClientAuth layout
+/// 0x01 ‖ key ‖ 0x40 ‖ signature) and http.rs (the relay path), RFC 8032 test 1 for the
+/// endpoint key, Ed25519 verification against a hand-written canonical URL.
+@test
+fn v3_login_binds_the_canonical_url_and_keeps_later_frames(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut after = frame(b"\x02")
+    list.append(mut after, frame(relay_frame()))
+    let mut o = opening(b"iroh-relay-v3", challenge_frame())
+    o.verify_path = string.from("/prefix/")
+    o.after = take after
+    let (take job, port, take roots) = start(n, c, tasks, take o)
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let random = provide.random(7)
+    let Ok(
+        take admitted,
+    ) = relay.connect(
+        n,
+        c,
+        random,
+        Roots(take roots),
+        url(port, "/prefix"),
+        client_key(),
+        deadline,
+    ) else {
+        fail("v3 login refused")
+    }
+    let mut joined = take admitted
+    if joined.url != url(port, "/prefix/") {
+        fail("relay URL is not the canonical form")
+    }
+    if joined.endpoint != client_public() {
+        fail("endpoint is not the RFC 8032 public key")
+    }
+    let Ok(
+        Binary(take later),
+    ) = std.websocket.receive(mut joined.session, c, random, deadline) else {
+        fail("frame after confirmation lost")
+    }
+    if later != relay_frame() {
+        fail("frame after confirmation changed")
+    }
+    {
+        let closing = take joined
+    }
+    let seen = finish(take job)
+    if seen.trouble != None || seen.target != b"/prefix/relay" || seen.auth_header {
+        fail("wrong opening request")
+    }
+    if seen.offered != b"iroh-relay-v3" {
+        fail("offer is not exactly iroh-relay-v3")
+    }
+    if list.len(seen.messages) != 1 || !seen.verified {
+        fail("login not verified against the canonical URL")
+    }
+    let auth = seen.messages[0]
+    if list.len(auth) != 98
+        || auth[0] != 1
+        || list.slice(auth, 1, 33) != client_public()
+        || auth[33] != 0x40 {
+        fail("ClientAuth wire layout changed")
+    }
+    Ok(())
+}
+
+/// bug: A signature is accepted for a relay URL other than the one signed, so a login
+/// captured by one relay is replayable at another.
+/// oracle: upstream test_challenge_verification_binds_url; the fixture verifies
+/// against /other/ while the client signs /, and denies with upstream's reason text.
+@test
+fn signature_for_another_relay_url_is_denied(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut o = opening(b"iroh-relay-v3", challenge_frame())
+    o.verify_path = string.from("/other/")
+    let (refusal, seen) = attempt(n, c, tasks, take o, "/", 5000)
+    match refusal {
+        Some(AuthDenied(reason)) => if reason != "signature invalid" {
+            fail("wrong denial reason")
+        },
+        _ => fail(named("login for another URL was not denied", refusal)),
+    }
+    if list.len(seen.messages) != 1 || seen.verified {
+        fail("fixture accepted a login for another URL")
+    }
+    Ok(())
+}
+
+/// bug: A server's access denial after a valid signature is reported as success or
+/// loses its reason.
+/// oracle: upstream handshake auth-negative test and ServerDeniesAuth's default reason.
+@test
+fn access_denial_reports_the_server_reason(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let mut o = opening(b"iroh-relay-v3", challenge_frame())
+    o.admit = false
+    let (refusal, seen) = attempt(n, c, tasks, take o, "/", 5000)
+    match refusal {
+        Some(AuthDenied(reason)) => if reason != "not authorized" {
+            fail("wrong denial reason")
+        },
+        _ => fail(named("denied login reported as admitted", refusal)),
+    }
+    if !seen.verified {
+        fail("denial came from a bad signature")
+    }
+    let (
+        early,
+        unsent,
+    ) = attempt(n, c, tasks, opening(b"iroh-relay-v3", deny("not authorized")), "/", 5000)
+    match early {
+        Some(AuthDenied(reason)) => if reason != "not authorized" {
+            fail("wrong early denial reason")
+        },
+        _ => fail(named("denial before the challenge not reported", early)),
+    }
+    unsigned(unsent, "client signed after an early denial")
+    Ok(())
+}
+
+/// bug: A client signs for, or keeps, a relay that negotiated another protocol version
+/// or none, so a downgraded server collects a v3 login.
+/// oracle: upstream client.rs protocol negotiation table and
+/// rejects_downgrade_before_signing; RFC 6455 section 4.1 (an unoffered subprotocol
+/// fails the connection) and section 4.4 (426 when no version is shared).
+@test
+fn version_refusals_come_before_signing(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (
+        downgraded,
+        seen,
+    ) = attempt(n, c, tasks, opening(b"iroh-relay-v2", challenge_frame()), "/", 5000)
+    match downgraded {
+        Some(BadVersion) => {},
+        _ => fail(named("v2 selection not refused", downgraded)),
+    }
+    unsigned(seen, "client signed after a v2 selection")
+    let (unselected, seen) = attempt(n, c, tasks, opening(b"", challenge_frame()), "/", 5000)
+    match unselected {
+        Some(BadVersion) => {},
+        _ => fail(named("missing selection not refused", unselected)),
+    }
+    unsigned(seen, "client signed without a selected version")
+    let mut o = opening(b"", list.new())
+    o.status = 426
+    let (upgrade_required, seen) = attempt(n, c, tasks, take o, "/", 5000)
+    match upgrade_required {
+        Some(NoCommonVersion) => {},
+        _ => fail(named("426 not reported as no common version", upgrade_required)),
+    }
+    unsigned(seen, "client sent frames after 426")
+    Ok(())
+}
+
+/// bug: A relay that upgrades and then stays silent holds the client past its one
+/// deadline.
+/// oracle: BUILD.md (one deadline bounds every step); std.websocket reports
+/// Network(TimedOut) at the deadline.
+@test
+fn one_deadline_bounds_a_silent_relay(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let began = host.mono_ns(c)
+    let (refusal, seen) = attempt(n, c, tasks, opening(b"iroh-relay-v3", list.new()), "/", 400)
+    match refusal {
+        Some(Socket(Network(TimedOut))) => {},
+        _ => fail(named("silent relay did not time out", refusal)),
+    }
+    if host.mono_ns(c) - began >= 4000000000 {
+        fail("client outlived its deadline")
+    }
+    unsigned(seen, "client signed without a challenge")
+    Ok(())
+}
+
+fn refused_frame(n: Net, c: Clock, tasks: Tasks, take first: Bytes) -> (relay.Error, Seen) waits {
+    let (refusal, seen) = attempt(n, c, tasks, opening(b"iroh-relay-v3", take first), "/", 5000)
+    let Some(take e) = take refusal else {
+        fail("invalid handshake frame admitted")
+    }
+    (take e, take seen)
+}
+
+/// bug: A client signs or reports success on a frame sequence the v3 handshake does not
+/// define. Hirsel is stricter than upstream's postcard decoding: trailing body bytes and
+/// non-minimal lengths are refused.
+/// oracle: iroh-relay handshake.rs frame types (ServerChallenge 0, ServerConfirmsAuth 2,
+/// ServerDeniesAuth 3), the 16-byte challenge, and postcard's LEB128 string length.
+@test
+fn strict_handshake_frames(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (e, seen) = refused_frame(n, c, tasks, frame(b"\x02"))
+    match e {
+        UnexpectedFrame(2) => {},
+        _ => fail("confirmation before a challenge accepted"),
+    }
+    unsigned(seen, "signed after an early confirmation")
+    let (e, seen) = refused_frame(n, c, tasks, frame(b"\x000123456789abcde"))
+    match e {
+        Malformed(Some(0)) => {},
+        _ => fail("15-byte challenge accepted"),
+    }
+    unsigned(seen, "signed a short challenge")
+    let (e, seen) = refused_frame(n, c, tasks, frame(b"\x000123456789abcdef!"))
+    match e {
+        Malformed(Some(0)) => {},
+        _ => fail("challenge with a trailing byte accepted"),
+    }
+    unsigned(seen, "signed a long challenge")
+    let (e, seen) = refused_frame(n, c, tasks, clone(b"\x81\x02hi"))
+    match e {
+        TextMessage => {},
+        _ => fail("text message accepted"),
+    }
+    unsigned(seen, "signed after a text message")
+    let (e, seen) = refused_frame(n, c, tasks, frame(b"\x03\x05abcd"))
+    match e {
+        Malformed(Some(3)) => {},
+        _ => fail("short denial reason accepted"),
+    }
+    unsigned(seen, "signed after a malformed denial")
+    let (e, seen) = refused_frame(n, c, tasks, frame(b"\x03\x82\x00ab"))
+    match e {
+        Malformed(Some(3)) => {},
+        _ => fail("non-minimal denial length accepted"),
+    }
+    unsigned(seen, "signed after a non-minimal denial")
+    let (e, _) = refused_frame(n, c, tasks, frame(b""))
+    match e {
+        Malformed(None) => {},
+        _ => fail("empty handshake frame accepted"),
+    }
+    let mut o = opening(b"iroh-relay-v3", challenge_frame())
+    o.after = challenge_frame()
+    let (again, seen) = attempt(n, c, tasks, take o, "/", 5000)
+    match again {
+        Some(UnexpectedFrame(0)) => {},
+        _ => fail(named("second challenge accepted as confirmation", again)),
+    }
+    if !seen.verified {
+        fail("login before the second challenge was not valid")
+    }
+    let mut o = opening(b"iroh-relay-v3", challenge_frame())
+    o.after = frame(b"\x02\x00")
+    let (trailing, _) = attempt(n, c, tasks, take o, "/", 5000)
+    match trailing {
+        Some(Malformed(Some(2))) => {},
+        _ => fail(named("confirmation with a trailing byte accepted", trailing)),
+    }
+    Ok(())
+}
+
+/// bug: A login is attempted over plaintext, or with a key that cannot make an Ed25519
+/// signature, after a connection has already been opened.
+/// oracle: BUILD.md (verified WSS only, protected signing key); the listener's accept
+/// times out because no connection was made.
+@test
+fn refusals_before_dialing(n: Net, c: Clock) -> Result[(), ()] waits {
+    let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+    let mut listening = take listener
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    let mut plain = string.from("http://127.0.0.1:")
+    string.push(mut plain, "\((int.widen(address.port): u64))")
+    match relay.connect(n, c, provide.random(7), System, plain, client_key(), deadline) {
+        Error(Plaintext) => {},
+        _ => fail("plaintext relay not refused"),
+    }
+    let mut p256: Bytes = list.with_capacity(65)
+    let wrong = result.unwrap(secret.sign_key(P256, provide.random(9), "sign(p256)", mut p256))
+    match relay.connect(n, c, provide.random(7), System, url(address.port, "/"), wrong, deadline) {
+        Error(Signing) => {},
+        _ => fail("P-256 key not refused"),
+    }
+    let quiet = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 300))
+    if let Ok(_) = host.accept(mut listening, quiet) {
+        fail("a refused login opened a connection")
+    }
+    Ok(())
+}

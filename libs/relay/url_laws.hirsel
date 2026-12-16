@@ -1,0 +1,140 @@
+fn failed(what: String, url: String) -> Never {
+    let mut message = string.from(what)
+    string.push(mut message, ": ")
+    string.push(mut message, url)
+    fail(take message)
+}
+
+fn canonical_is(url: String, expected: String) {
+    match relay.canonical(url) {
+        Ok(got) => if got != expected {
+            failed("wrong canonical form", url)
+        },
+        Error(_) => failed("canonical form refused", url),
+    }
+}
+
+fn canonical_refused(url: String) {
+    if let Ok(_) = relay.canonical(url) {
+        failed("canonical form accepted", url)
+    }
+}
+
+fn dials(url: String, canonical: String, dial: String) {
+    match relay.target(url) {
+        Ok(t) => if t.canonical != canonical || t.dial != dial {
+            failed("wrong dial target", url)
+        },
+        Error(_) => failed("dial target refused", url),
+    }
+}
+
+fn plaintext(url: String) {
+    match relay.target(url) {
+        Error(Plaintext) => {},
+        _ => failed("plaintext relay URL not refused", url),
+    }
+}
+
+fn bad_target(url: String) {
+    match relay.target(url) {
+        Error(BadUrl) => {},
+        _ => failed("relay URL not refused", url),
+    }
+}
+
+/// bug: A client signs a URL form the relay does not compute, so every login is denied,
+/// or two spellings of one relay bind different signatures.
+/// oracle: iroh-base relay_url.rs signature_canonical table at the EXCLUSIONS.md pin.
+@test
+fn upstream_canonical_forms() -> Result[(), ()] {
+    canonical_is("https://relay.example.com", "https://relay.example.com/")
+    canonical_is("wss://Relay.Example.COM.:443/", "https://relay.example.com/")
+    canonical_is("ws://relay.example.com:80", "http://relay.example.com/")
+    canonical_is("https://user:pw@relay.example.com/a?q=1#f", "https://relay.example.com/a/")
+    canonical_is("https://relay.example.com:8443/a/", "https://relay.example.com:8443/a/")
+    canonical_is("http://[0:0::1]:3340/", "http://[::1]:3340/")
+    canonical_refused("https://./")
+    canonical_refused("https://relay.example.com../")
+    canonical_refused("foo://relay.example.com/")
+    Ok(())
+}
+
+/// bug: An IPv6 relay signs a form other than the WHATWG serialization the relay's URL
+/// parser produces.
+/// oracle: WHATWG URL Standard, IPv6 serializer: first longest run of two or more zero
+/// pieces compressed, lowercase hex, no dotted IPv4 tail; default ports dropped.
+@test
+fn ipv6_and_port_forms_follow_whatwg() -> Result[(), ()] {
+    canonical_is("https://[1:0:0:2:0:0:0:3]/", "https://[1:0:0:2::3]/")
+    canonical_is("https://[1:0:0:2:0:0:3:4]/", "https://[1::2:0:0:3:4]/")
+    canonical_is("https://[1:2:3:4:5:6:0:8]/", "https://[1:2:3:4:5:6:0:8]/")
+    canonical_is("https://[::ffff:1.2.3.4]/", "https://[::ffff:102:304]/")
+    canonical_is("https://[2001:DB8::A]:443/x", "https://[2001:db8::a]/x/")
+    canonical_is("https://[::]/", "https://[::]/")
+    canonical_is("https://relay.example:0443/", "https://relay.example/")
+    canonical_is("HTTPS://127.0.0.1:8443", "https://127.0.0.1:8443/")
+    canonical_is("https://1.2.3.4./", "https://1.2.3.4/")
+    Ok(())
+}
+
+/// bug: A host or path that a WHATWG parser rewrites (IDNA, percent-decoding, numeric
+/// IPv4 shorthands, dot segments) is signed in a form the relay computes differently.
+/// Hirsel is stricter than upstream: it refuses these instead of rewriting them.
+/// oracle: WHATWG URL Standard host and path parsing; upstream maps Bücher.example to
+/// xn--bcher-kva.example, which Hirsel accepts only in its ASCII form.
+@test
+fn hirsel_refuses_hosts_and_paths_it_would_have_to_rewrite() -> Result[(), ()] {
+    canonical_refused("https://Bücher.example/")
+    canonical_is("https://xn--bcher-kva.example/", "https://xn--bcher-kva.example/")
+    canonical_refused("https://re%6Cay.example/")
+    canonical_refused("https://relay!.example/")
+    canonical_refused("https://a..b/")
+    canonical_refused("https://.a/")
+    canonical_refused("https://0x7f.1/")
+    canonical_refused("https://1.2.3/")
+    canonical_refused("https://127.000.0.1/")
+    canonical_refused("https://relay.example.256/")
+    canonical_refused("https://relay.example/a/./b/")
+    canonical_refused("https://relay.example/a/../b")
+    canonical_refused("https://relay.example/%2E%2e/")
+    canonical_refused("https://relay.example/.%2e")
+    canonical_refused("https:relay.example")
+    canonical_refused("https:///a")
+    canonical_is("https://relay.example/a/.../b", "https://relay.example/a/.../b/")
+    Ok(())
+}
+
+/// bug: The client dials an endpoint other than `relay` beneath the configured URL, or
+/// drops a path prefix the relay is mounted under.
+/// oracle: upstream relay_url.rs join vectors (example.com, /prefix/, /a/b/ + ping),
+/// with REPORT.md's rule that the relative path `relay` is joined to the URL.
+@test
+fn dial_joins_relay_beneath_the_configured_url() -> Result[(), ()] {
+    dials("https://example.com", "https://example.com/", "wss://example.com/relay")
+    dials(
+        "https://example.com/prefix/",
+        "https://example.com/prefix/",
+        "wss://example.com/prefix/relay",
+    )
+    dials("https://example.com/a/b", "https://example.com/a/b/", "wss://example.com/a/b/relay")
+    dials("wss://Example.com:8443/", "https://example.com:8443/", "wss://example.com:8443/relay")
+    dials("https://[::1]:3340", "https://[::1]:3340/", "wss://[::1]:3340/relay")
+    Ok(())
+}
+
+/// bug: A login is sent without TLS, or a URL part the signature drops silently
+/// changes where the client connects. Hirsel is stricter than upstream: it refuses
+/// plaintext relays and URLs with userinfo, a query or a fragment.
+/// oracle: BUILD.md (verified std.websocket only) and RFC 3986 component rules.
+@test
+fn hirsel_refuses_plaintext_and_dropped_url_parts() -> Result[(), ()] {
+    plaintext("http://relay.example.com/")
+    plaintext("ws://relay.example.com:3340/")
+    bad_target("https://user@relay.example.com/")
+    bad_target("https://relay.example.com/?region=eu")
+    bad_target("https://relay.example.com/#relay")
+    bad_target("https://relay.example.com:0/")
+    bad_target("ftp://relay.example.com/")
+    Ok(())
+}
