@@ -1,0 +1,624 @@
+// One relayed connection whose single stream moves from the relay to a direct UDP path,
+// back to the relay while the direct path is cut, and onto a fresh direct path, with both
+// ends driven by `drive_udp` over real loopback sockets. The direct path runs through a
+// loopback tap: the dialer sends to the tap's near socket, the listener hears from its far
+// socket, and the tap forwards each datagram whole, counts the bytes, or drops everything.
+
+/// Bytes each leg of the stream carries.
+const LEG: u64 = 131072
+
+const LEGS: u64 = 4
+
+const PATHS: u32 = 4
+
+/// How far past its start each combined drive may wait for input.
+const SLACK: u64 = MS / 2
+
+/// Receive buffer room for one tap read: 64 slots of a whole datagram.
+const TAP_ROOM: u64 = 131072
+
+/// The largest datagram either endpoint sends; no transport can carry a leg in fewer.
+fn mtu() -> u64 {
+    int.widen(iroh.defaults().max_mtu)
+}
+
+type Tap {
+    near: UdpSocket,
+    far: UdpSocket,
+    /// Where the dialer sends direct datagrams.
+    near_addr: Addr,
+    /// Where the listener hears direct datagrams from.
+    far_addr: Addr,
+    /// The dialer's and the listener's own sockets.
+    a: Addr,
+    b: Addr,
+    cut: bool,
+    /// Bytes forwarded from the dialer to the listener, and back.
+    forward: u64,
+    back: u64,
+    /// Bytes read while cut, either way.
+    dropped: u64,
+    /// Datagrams from an address other than the end the socket faces.
+    stray: u64,
+    truncated: u64
+}
+
+fn loopback_udp(n: Net) -> (UdpSocket, Addr) waits {
+    result.unwrap(host.udp_bind(n, std.net.localhost(0), iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu)))
+}
+
+/// Forward what one side of the tap has queued to the other end, until it has nothing.
+fn hop(mut tap: Tap, clock: Clock, toward_listener: bool) waits {
+    let from = if toward_listener {
+        tap.a
+    } else {
+        tap.b
+    }
+    let to = if toward_listener {
+        tap.b
+    } else {
+        tap.a
+    }
+    for _ in 0u64 .. 64 {
+        let mut buf: Bytes = list.with_capacity(TAP_ROOM)
+        let mut packets: List[UdpPacket] = list.with_capacity(64)
+        let read = if toward_listener {
+            host.udp_try_recv(mut tap.near, mut buf, mut packets)
+        } else {
+            host.udp_try_recv(mut tap.far, mut buf, mut packets)
+        }
+        if let Error(_) = read {
+            fail("the tap could not read its socket")
+        }
+        if list.len(packets) == 0 {
+            return
+        }
+        let mut txs: List[UdpTx] = list.with_capacity(list.len(packets))
+        for p in packets {
+            let UdpPacket(peer, at: start, len, truncated, ecn, ..) = p
+            if truncated {
+                tap.truncated += 1
+            } else if peer != from {
+                tap.stray += 1
+            } else if tap.cut {
+                tap.dropped += len
+            } else {
+                list.push(mut txs, UdpTx(to, at: start, len: len, ecn: ecn, dscp: 0))
+            }
+        }
+        let mut done = 0u64
+        while done < list.len(txs) {
+            let mut rest: List[UdpTx] = list.with_capacity(list.len(txs) - done)
+            for i in done .. list.len(txs) {
+                list.push(mut rest, txs[i])
+            }
+            let until = At(clock, host.mono_ns(clock) + SECOND)
+            let sent = if toward_listener {
+                host.udp_send(mut tap.far, buf, rest, until)
+            } else {
+                host.udp_send(mut tap.near, buf, rest, until)
+            }
+            let k = match sent {
+                Ok(k) => k,
+                Error(_) => fail("the tap could not forward a datagram"),
+            }
+            if k == 0 {
+                fail("the tap's socket took no datagram")
+            }
+            for i in done .. done + k {
+                let UdpTx(len: len, ..) = txs[i]
+                if toward_listener {
+                    tap.forward += len
+                } else {
+                    tap.back += len
+                }
+            }
+            done += k
+        }
+    }
+}
+
+/// The dialer `a` and the listener `b`, each logged in to the relay and holding a UDP
+/// socket, the tap between their sockets, and what each end has seen of the connection.
+type Duet {
+    a: Node,
+    b: Node,
+    a_udp: UdpSocket,
+    b_udp: UdpSocket,
+    tap: Tap,
+    conn: quic.ConnectionHandle,
+    accepted: Option[quic.ConnectionHandle],
+    connected_a: u64,
+    connected_b: u64,
+    /// Closed events at either end.
+    ended: u64,
+    /// Streams the dialer opened, in order.
+    opened_a: List[quic.StreamId],
+    /// Streams the listener saw opened, in order.
+    opened_b: List[(quic.ConnectionHandle, quic.StreamId)],
+    /// The whole stream: little-endian word indexes, so a byte lost, repeated or moved
+    /// changes what the listener reads.
+    data: Bytes,
+    /// Bytes the dialer may write so far, with FIN once that is all of `data`.
+    want: u64,
+    sent: u64,
+    got: Bytes,
+    fin: bool,
+    /// The path a wait concerns.
+    path: u32
+}
+
+fn duet(n: Net, c: Clock, r: Random, hub: Fixture) -> Duet waits {
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    result.unwrap(iroh.set_multipath(mut a.e, PATHS))
+    result.unwrap(iroh.set_multipath(mut b.e, PATHS))
+    result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
+    let (take a_udp, a_addr) = loopback_udp(n)
+    let (take b_udp, b_addr) = loopback_udp(n)
+    let (take near, near_addr) = loopback_udp(n)
+    let (take far, far_addr) = loopback_udp(n)
+    let conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(b.e)) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let total = LEGS * LEG
+    let mut data: Bytes = list.with_capacity(total)
+    let salt: u32 = 0x5a5a5a5a
+    let mut i = 0u32
+    while list.len(data) < total {
+        list.put_word_le(mut data, i ^ salt)
+        i += 1
+    }
+    Duet(
+        a: take a,
+        b: take b,
+        a_udp: take a_udp,
+        b_udp: take b_udp,
+        tap: Tap(
+            near: take near,
+            far: take far,
+            near_addr: near_addr,
+            far_addr: far_addr,
+            a: a_addr,
+            b: b_addr,
+            cut: false,
+            forward: 0,
+            back: 0,
+            dropped: 0,
+            stray: 0,
+            truncated: 0,
+        ),
+        conn: conn,
+        accepted: None,
+        connected_a: 0,
+        connected_b: 0,
+        ended: 0,
+        opened_a: list.new(),
+        opened_b: list.new(),
+        data: take data,
+        want: 0,
+        sent: 0,
+        got: list.with_capacity(total),
+        fin: false,
+        path: 0,
+    )
+}
+
+fn notice(mut d: Duet) {
+    let mut at_a = replace(mut d.a.events, list.new())
+    for ev in at_a {
+        match ev {
+            Connected(..) => {
+                d.connected_a += 1
+            },
+            Closed(..) => {
+                d.ended += 1
+            },
+            _ => {},
+        }
+    }
+    list.clear(mut at_a)
+    d.a.events = take at_a
+    let mut at_b = replace(mut d.b.events, list.new())
+    for ev in at_b {
+        match ev {
+            Connected(c: h, ..) => {
+                d.connected_b += 1
+                d.accepted = Some(h)
+            },
+            Opened(c: h, s: id, ..) => list.push(mut d.opened_b, (h, id)),
+            Closed(..) => {
+                d.ended += 1
+            },
+            _ => {},
+        }
+    }
+    list.clear(mut at_b)
+    d.b.events = take at_b
+}
+
+/// Write what the current leg allows on the dialer's latest stream.
+fn write_leg(mut d: Duet) {
+    let n = list.len(d.opened_a)
+    if n == 0 || d.sent >= d.want {
+        return
+    }
+    let id = d.opened_a[n - 1]
+    let end = order.min(d.want, d.sent + 65536)
+    let chunk = clone(list.slice(d.data, d.sent, end))
+    let fin = end == list.len(d.data)
+    match iroh.write(mut d.a.e, d.conn, id, chunk, fin) {
+        Ok(k) => {
+            d.sent += k
+        },
+        Error(_) => fail("the dialer's stream refused a write"),
+    }
+}
+
+/// Read the listener's latest stream onto everything read so far.
+fn read_leg(mut d: Duet) {
+    let n = list.len(d.opened_b)
+    if n == 0 || d.fin {
+        return
+    }
+    let (h, id) = d.opened_b[n - 1]
+    match iroh.read(mut d.b.e, h, id, mut d.got) {
+        Ok(f) => {
+            d.fin = f
+        },
+        Error(_) => fail("the listener's stream refused a read"),
+    }
+}
+
+/// One combined drive of each end with the tap forwarding after each, then the stream.
+fn beat(mut d: Duet, c: Clock) waits {
+    let until_a = host.mono_ns(c) + SLACK
+    if let Error(_) = relay_transport.drive_udp(mut d.a.t, mut d.a.e, c, mut d.a_udp, mut d.a.events, until_a) {
+        fail("the dialer's combined drive failed")
+    }
+    hop(mut d.tap, c, true)
+    let until_b = host.mono_ns(c) + SLACK
+    if let Error(_) = relay_transport.drive_udp(mut d.b.t, mut d.b.e, c, mut d.b_udp, mut d.b.events, until_b) {
+        fail("the listener's combined drive failed")
+    }
+    hop(mut d.tap, c, false)
+    notice(mut d)
+    write_leg(mut d)
+    read_leg(mut d)
+}
+
+/// Beat until `done` holds or `ms` milliseconds pass. Whether `done` holds.
+fn until_done(mut d: Duet, c: Clock, ms: u64, done: fn(Duet) -> bool) -> bool waits {
+    let deadline = host.mono_ns(c) + ms * MS
+    while host.mono_ns(c) < deadline {
+        beat(mut d, c)
+        if done(d) {
+            return true
+        }
+    }
+    done(d)
+}
+
+fn admitted_both(d: Duet) -> bool {
+    d.connected_a > 0 && d.connected_b > 0
+}
+
+fn leg_in(d: Duet) -> bool {
+    list.len(d.got) >= d.want && (d.want < list.len(d.data) || d.fin)
+}
+
+fn path_up(e: iroh.Endpoint, c: quic.ConnectionHandle, id: u32, peer: Addr) -> bool {
+    for p in iroh.paths(e, c) {
+        if p.id == id {
+            return p.validated && !p.closing && p.peer == peer
+        }
+    }
+    false
+}
+
+fn path_held(e: iroh.Endpoint, c: quic.ConnectionHandle, id: u32) -> bool {
+    for p in iroh.paths(e, c) {
+        if p.id == id {
+            return true
+        }
+    }
+    false
+}
+
+fn path_ready(d: Duet) -> bool {
+    let Some(s) = d.accepted else {
+        return false
+    }
+    path_up(d.a.e, d.conn, d.path, d.tap.near_addr) && path_up(d.b.e, s, d.path, d.tap.far_addr)
+}
+
+fn path_drained(d: Duet) -> bool {
+    let Some(s) = d.accepted else {
+        return false
+    }
+    !path_held(d.a.e, d.conn, d.path) && !path_held(d.b.e, s, d.path)
+}
+
+fn cut_bites(d: Duet) -> bool {
+    d.tap.dropped >= 4 * mtu()
+}
+
+fn relayed_to(t: relay_transport.Transport, route: Option[Addr], peer: Bytes) -> bool {
+    match route {
+        Some(a) => relay_transport.relayed(t, a) && relay_transport.peer_at(t, a) == Some(clone(peer)),
+        None => false,
+    }
+}
+
+fn routed_back(d: Duet) -> bool {
+    let Some(s) = d.accepted else {
+        return false
+    }
+    leg_in(d)
+        && relayed_to(d.a.t, iroh.route(d.a.e, d.conn), iroh.id(d.b.e))
+        && relayed_to(d.b.t, iroh.route(d.b.e, s), iroh.id(d.a.e))
+}
+
+/// The transport a leg is claimed to have crossed.
+type Via: key = OverRelay | OverDirect
+
+/// Counters a leg is judged by.
+type Marks {
+    /// Datagrams the dialer wrote to the relay.
+    relay_out: u64,
+    /// Relayed datagrams the listener received.
+    relay_in: u64,
+    forward: u64,
+    got: u64
+}
+
+fn marks(d: Duet) -> Marks {
+    let (_, out, _) = relay_transport.carried(d.a.t)
+    let (_, _, into) = relay_transport.carried(d.b.t)
+    Marks(relay_out: out, relay_in: into, forward: d.tap.forward, got: list.len(d.got))
+}
+
+/// Why a leg or the whole run fails to show one stream carried by the claimed transport.
+type Breach: key =
+    ShortLeg
+    /// The direct path forwarded bytes during a relay leg.
+    | TapOnRelayLeg
+    /// The listener received too few relayed datagrams to have carried the leg.
+    | ThinRelay
+    /// The direct path forwarded fewer bytes than the leg.
+    | ThinDirect
+    /// The dialer wrote enough to the relay to have carried a quarter of a direct leg.
+    | RelayShare
+    | NotDirect
+    | NotRelayed
+    | WrongPeer
+    | Redialed
+    | ConnEnded
+    | Reopened
+    | BytesDiffer
+
+/// Judge the leg since `before` against `via`: the listener read a whole leg, that many
+/// bytes crossed `via` and the other transport could not have carried it, each end routes
+/// to `via`, and each end's handle still names the other's proven key.
+fn leg_breach(d: Duet, via: Via, before: Marks) -> Option[Breach] {
+    let now = marks(d)
+    let read = now.got - before.got
+    if read < LEG {
+        return Some(ShortLeg)
+    }
+    let relayed_in = now.relay_in - before.relay_in
+    let relayed_out = now.relay_out - before.relay_out
+    let tapped = now.forward - before.forward
+    let Some(s) = d.accepted else {
+        return Some(WrongPeer)
+    }
+    let a_id = iroh.id(d.a.e)
+    let b_id = iroh.id(d.b.e)
+    if iroh.peer(d.a.e, d.conn) != Some(clone(b_id)) || iroh.peer(d.b.e, s) != Some(clone(a_id)) {
+        return Some(WrongPeer)
+    }
+    let a_route = iroh.route(d.a.e, d.conn)
+    let b_route = iroh.route(d.b.e, s)
+    match via {
+        OverRelay => {
+            if tapped != 0 {
+                return Some(TapOnRelayLeg)
+            }
+            if relayed_in * mtu() < read {
+                return Some(ThinRelay)
+            }
+            if !relayed_to(d.a.t, a_route, b_id) || !relayed_to(d.b.t, b_route, a_id) {
+                return Some(NotRelayed)
+            }
+        },
+        OverDirect => {
+            if tapped < read {
+                return Some(ThinDirect)
+            }
+            if 4 * relayed_out * mtu() >= read {
+                return Some(RelayShare)
+            }
+            if a_route != Some(d.tap.near_addr) || b_route != Some(d.tap.far_addr) {
+                return Some(NotDirect)
+            }
+        },
+    }
+    None
+}
+
+/// One connection admitted once at each end, never closed, one stream opened by the
+/// dialer and seen once under the same ID by the listener, and exactly the bytes written.
+fn continuity_breach(d: Duet) -> Option[Breach] {
+    if d.connected_a != 1 || d.connected_b != 1 || iroh.connections(d.a.e) != 1 || iroh.connections(d.b.e) != 1 {
+        return Some(Redialed)
+    }
+    if d.ended != 0 {
+        return Some(ConnEnded)
+    }
+    if list.len(d.opened_a) != 1 || list.len(d.opened_b) != 1 {
+        return Some(Reopened)
+    }
+    let (h, id) = d.opened_b[0]
+    if d.accepted != Some(h) || id != d.opened_a[0] {
+        return Some(Reopened)
+    }
+    if iroh.peer(d.a.e, d.conn) != Some(iroh.id(d.b.e)) || iroh.peer(d.b.e, h) != Some(iroh.id(d.a.e)) {
+        return Some(WrongPeer)
+    }
+    if d.got != list.slice(d.data, 0, list.len(d.got)) {
+        return Some(BytesDiffer)
+    }
+    None
+}
+
+fn check(b: Option[Breach]) {
+    match b {
+        None => {},
+        Some(ShortLeg) => fail("a leg did not deliver all its bytes"),
+        Some(TapOnRelayLeg) => fail("the direct path carried bytes during a relay leg"),
+        Some(ThinRelay) => fail("the relay delivered too few datagrams to carry its leg"),
+        Some(ThinDirect) => fail("the direct path carried fewer bytes than its leg"),
+        Some(RelayShare) => fail("the relay carried a share of a direct leg"),
+        Some(NotDirect) => fail("an end did not route a direct leg to the tap"),
+        Some(NotRelayed) => fail("an end did not route a relay leg to the other's relayed address"),
+        Some(WrongPeer) => fail("a handle stopped naming the other end's proven key"),
+        Some(Redialed) => fail("the stream crossed more than one connection"),
+        Some(ConnEnded) => fail("the connection closed while its route moved"),
+        Some(Reopened) => fail("the stream was reopened"),
+        Some(BytesDiffer) => fail("the listener read other bytes than the dialer wrote"),
+    }
+}
+
+/// Nothing the transport handled was dropped or refused.
+fn clean(t: relay_transport.Transport) -> bool {
+    relay_transport.drops(t, RelayDown) == 0
+        && relay_transport.drops(t, Unrouted) == 0
+        && relay_transport.drops(t, NoUdp) == 0
+        && relay_transport.drops(t, Spoofed) == 0
+        && relay_transport.drops(t, Truncated) == 0
+        && relay_transport.refused(t) == 0
+}
+
+/// Admit the relayed connection at both ends and open the dialer's stream.
+fn connect_duet(mut d: Duet, c: Clock) waits {
+    if !until_done(mut d, c, 10000, admitted_both) {
+        fail("the relayed connection was not admitted at both ends")
+    }
+    let id = result.unwrap(iroh.open(mut d.a.e, d.conn, true))
+    list.push(mut d.opened_a, id)
+}
+
+/// Open the next path from the dialer to the tap and wait until both ends validated it.
+fn open_direct(mut d: Duet, c: Clock) waits {
+    let path = result.unwrap(iroh.open_path(mut d.a.e, d.conn, d.tap.near_addr, host.mono_ns(c)))
+    d.path = path
+    if !until_done(mut d, c, 10000, path_ready) {
+        fail("the direct path did not validate at both ends through the tap")
+    }
+}
+
+fn select_direct(mut d: Duet) {
+    let s = option.unwrap(d.accepted)
+    result.unwrap(iroh.select_route(mut d.a.e, d.conn, d.path))
+    result.unwrap(iroh.select_route(mut d.b.e, s, d.path))
+}
+
+/// Release the next leg and run until the listener has read it.
+fn carry_leg(mut d: Duet, c: Clock, done: fn(Duet) -> bool) -> Marks waits {
+    let before = marks(d)
+    d.want += LEG
+    let _ = until_done(mut d, c, 20000, done)
+    before
+}
+
+/// bug: A stream's bytes are lost, repeated or reordered, or its connection or stream is
+/// replaced, when its route moves from the relay to a direct path, back to the relay with
+/// data stranded on a cut direct path, and onto a new direct path; or a leg reported as
+/// direct actually crossed the relay, or the reverse; or a moved route loses the peer's
+/// proven key.
+/// oracle: draft-ietf-quic-multipath §3.1 (a validated path carries data once selected) and
+/// §3.4 (abandoning a path moves its unacknowledged data to another), checked against the
+/// word-index content written, the tap's byte count on the direct path, the relay counts at
+/// each end and the relay's own count of what it forwarded.
+@test
+fn one_stream_moves_between_relay_and_direct_paths(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 2, 120000)
+    let mut d = duet(n, c, r, hub)
+    connect_duet(mut d, c)
+    if !relayed_to(d.a.t, iroh.route(d.a.e, d.conn), iroh.id(d.b.e)) {
+        fail("the dialed connection does not start on the relay")
+    }
+    let m1 = carry_leg(mut d, c, leg_in)
+    check(leg_breach(d, OverRelay, m1))
+    assert(d.tap.forward == 0 && d.tap.back == 0)
+    open_direct(mut d, c)
+    assert(d.path == 1)
+    select_direct(mut d)
+    let m2 = carry_leg(mut d, c, leg_in)
+    check(leg_breach(d, OverDirect, m2))
+    assert(leg_breach(d, OverRelay, m2) == Some(TapOnRelayLeg))
+    d.tap.cut = true
+    let m3 = marks(d)
+    d.want += LEG
+    if !until_done(mut d, c, 10000, cut_bites) {
+        fail("no data reached the cut direct path")
+    }
+    let stranded = list.len(d.got)
+    result.unwrap(iroh.close_path(mut d.a.e, d.conn, 1, 0, host.mono_ns(c)))
+    let _ = until_done(mut d, c, 20000, routed_back)
+    check(leg_breach(d, OverRelay, m3))
+    assert(leg_breach(d, OverDirect, m3) == Some(ThinDirect))
+    assert(stranded < d.want)
+    if !until_done(mut d, c, 20000, path_drained) {
+        fail("the abandoned direct path outlived its drain")
+    }
+    d.tap.cut = false
+    open_direct(mut d, c)
+    assert(d.path == 2)
+    select_direct(mut d)
+    let m4 = carry_leg(mut d, c, leg_in)
+    check(leg_breach(d, OverDirect, m4))
+    assert(d.fin && list.len(d.got) == LEGS * LEG)
+    check(continuity_breach(d))
+    assert(d.tap.stray == 0 && d.tap.truncated == 0)
+    assert(clean(d.a.t) && clean(d.b.t))
+    assert(iroh.drops(d.a.e, PacketProtection) == 0 && iroh.drops(d.b.e, PacketProtection) == 0)
+    let (_, a_out, a_in) = relay_transport.carried(d.a.t)
+    let (_, b_out, b_in) = relay_transport.carried(d.b.t)
+    let a_id = iroh.id(d.a.e)
+    let b_id = iroh.id(d.b.e)
+    let seen = stop_relay(take hub)
+    assert(seen[0].id == a_id && seen[1].id == b_id)
+    for s in seen {
+        assert(s.trouble == None && s.unknown_dst == 0)
+    }
+    assert(b_in <= seen[0].forwarded && seen[0].forwarded <= seen[0].datagrams && seen[0].datagrams <= a_out)
+    assert(a_in <= seen[1].forwarded && seen[1].forwarded <= seen[1].datagrams && seen[1].datagrams <= b_out)
+}
+
+/// bug: The checks above pass a run that only looks continuous: a leg that fell back to
+/// the relay while a validated direct path sat unselected, carrying only path probes, or
+/// a stream reopened for the next leg so the bytes still arrive in order.
+/// oracle: The same checks on a run built to break each claim: the leg's bytes and order
+/// are exact, yet it must be judged relayed rather than direct, and the run reopened.
+@test
+fn relayed_or_reopened_legs_fail_continuity(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 2, 60000)
+    let mut d = duet(n, c, r, hub)
+    connect_duet(mut d, c)
+    let m1 = carry_leg(mut d, c, leg_in)
+    check(leg_breach(d, OverRelay, m1))
+    check(continuity_breach(d))
+    open_direct(mut d, c)
+    let probes = d.tap.forward
+    assert(probes > 0)
+    let id = result.unwrap(iroh.open(mut d.a.e, d.conn, true))
+    list.push(mut d.opened_a, id)
+    let m2 = carry_leg(mut d, c, leg_in)
+    assert(list.len(d.got) == 2 * LEG && d.got == list.slice(d.data, 0, 2 * LEG))
+    assert(leg_breach(d, OverDirect, m2) == Some(ThinDirect))
+    check(leg_breach(d, OverRelay, m2))
+    assert(continuity_breach(d) == Some(Reopened))
+    let _ = stop_relay(take hub)
+}
