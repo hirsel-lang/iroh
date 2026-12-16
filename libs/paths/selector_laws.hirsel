@@ -1,0 +1,228 @@
+fn v4(port: u16) -> paths.NetworkPath {
+    paths.ip_path(Addr(ip: V4(127, 0, 0, 1), port: port))
+}
+
+fn v6(port: u16) -> paths.NetworkPath {
+    paths.ip_path(Addr(ip: V6(0, 0, 0, 0, 0, 0, 0, 1), port: port))
+}
+
+fn relay(url: String) -> paths.NetworkPath {
+    paths.relay_path(url)
+}
+
+fn cand(path: paths.NetworkPath, rtt_ms: u64) -> paths.SelectionCandidate {
+    paths.SelectionCandidate(
+        path: clone(path),
+        rtt_ns: rtt_ms * paths.MS_NS,
+        loss_rate_ppm: 0,
+        consecutive_losses: 0,
+        remote_status: Available,
+        relay_degraded: false,
+        validated: true,
+    )
+}
+
+@test
+fn ipv6_wins_over_ipv4_within_bias() -> Result[(), ()] {
+    let policy = paths.default_policy()
+    let p4 = v4(1)
+    let p6 = v6(1)
+
+    let mut equal: List[paths.SelectionCandidate] = list.new()
+    list.push(mut equal, cand(p4, 10))
+    list.push(mut equal, cand(p6, 10))
+    assert(paths.select_best(policy, None, equal) == Some(clone(p6)))
+
+    // 2ms slower IPv6 stays within the 3ms IPv6 advantage.
+    let mut within: List[paths.SelectionCandidate] = list.new()
+    list.push(mut within, cand(p4, 10))
+    list.push(mut within, cand(p6, 12))
+    assert(paths.select_best(policy, None, within) == Some(clone(p6)))
+
+    // 10ms slower IPv6 exceeds the 3ms advantage so IPv4 wins.
+    let mut beyond: List[paths.SelectionCandidate] = list.new()
+    list.push(mut beyond, cand(p4, 10))
+    list.push(mut beyond, cand(p6, 20))
+    assert(paths.select_best(policy, None, beyond) == Some(clone(p4)))
+    Ok(())
+}
+
+@test
+fn primary_wins_over_backup_regardless_of_rtt() -> Result[(), ()] {
+    let policy = paths.default_policy()
+    let p4 = v4(1)
+    let pr = relay("https://relay1.example")
+
+    let mut set1: List[paths.SelectionCandidate] = list.new()
+    list.push(mut set1, cand(p4, 100))
+    list.push(mut set1, cand(pr, 10))
+    assert(paths.select_best(policy, None, set1) == Some(clone(p4)))
+
+    let mut set2: List[paths.SelectionCandidate] = list.new()
+    list.push(mut set2, cand(p4, 1000))
+    list.push(mut set2, cand(pr, 1))
+    assert(paths.select_best(policy, None, set2) == Some(clone(p4)))
+    Ok(())
+}
+
+@test
+fn same_tier_only_switches_with_significant_rtt_diff() -> Result[(), ()] {
+    let policy = paths.default_policy()
+    let p1 = v4(1)
+    let p2 = v4(2)
+
+    let mut d2: List[paths.SelectionCandidate] = list.new()
+    list.push(mut d2, cand(p1, 20))
+    list.push(mut d2, cand(p2, 18))
+    assert(paths.select_best(policy, Some(clone(p1)), d2) == None)
+
+    let mut d4: List[paths.SelectionCandidate] = list.new()
+    list.push(mut d4, cand(p1, 20))
+    list.push(mut d4, cand(p2, 16))
+    assert(paths.select_best(policy, Some(clone(p1)), d4) == None)
+
+    // 5ms exact boundary switches.
+    let mut d5: List[paths.SelectionCandidate] = list.new()
+    list.push(mut d5, cand(p1, 20))
+    list.push(mut d5, cand(p2, 15))
+    assert(paths.select_best(policy, Some(clone(p1)), d5) == Some(clone(p2)))
+
+    let mut d6: List[paths.SelectionCandidate] = list.new()
+    list.push(mut d6, cand(p1, 20))
+    list.push(mut d6, cand(p2, 14))
+    assert(paths.select_best(policy, Some(clone(p1)), d6) == Some(clone(p2)))
+    Ok(())
+}
+
+@test
+fn no_current_selects_best_and_empty_returns_none() -> Result[(), ()] {
+    let policy = paths.default_policy()
+    let p1 = v4(1)
+    let p2 = v4(2)
+
+    let mut cands: List[paths.SelectionCandidate] = list.new()
+    list.push(mut cands, cand(p1, 20))
+    list.push(mut cands, cand(p2, 10))
+    assert(paths.select_best(policy, None, cands) == Some(clone(p2)))
+
+    let empty1: List[paths.SelectionCandidate] = list.new()
+    assert(paths.select_best(policy, None, empty1) == None)
+
+    let empty2: List[paths.SelectionCandidate] = list.new()
+    assert(paths.select_best(policy, Some(clone(p1)), empty2) == None)
+    Ok(())
+}
+
+@test
+fn unvalidated_loss_policy_and_remote_status() -> Result[(), ()] {
+    let policy = paths.default_policy()
+    let p1 = v4(1)
+    let p2 = v4(2)
+    let pr = relay("https://relay.example")
+
+    // Unvalidated 1ms path must never be selected over validated 40ms path.
+    let mut unval: List[paths.SelectionCandidate] = list.new()
+    list.push(
+        mut unval,
+        paths.SelectionCandidate(
+            path: clone(p1),
+            rtt_ns: 1 * paths.MS_NS,
+            loss_rate_ppm: 0,
+            consecutive_losses: 0,
+            remote_status: Available,
+            relay_degraded: false,
+            validated: false,
+        ),
+    )
+    list.push(mut unval, cand(p2, 40))
+    assert(paths.select_best(policy, None, unval) == Some(clone(p2)))
+
+    // Moderate loss (3% = 30_000 ppm -> +30ms penalty) makes clean 30ms path beat lossy 15ms path (score 45ms).
+    let mut mod_loss: List[paths.SelectionCandidate] = list.new()
+    list.push(
+        mut mod_loss,
+        paths.SelectionCandidate(
+            path: clone(p1),
+            rtt_ns: 15 * paths.MS_NS,
+            loss_rate_ppm: 30000,
+            consecutive_losses: 1,
+            remote_status: Available,
+            relay_degraded: false,
+            validated: true,
+        ),
+    )
+    list.push(mut mod_loss, cand(p2, 30))
+    assert(paths.select_best(policy, Some(clone(p1)), mod_loss) == Some(clone(p2)))
+
+    // Severe loss (12% >= 10% threshold) degrades primary so healthy relay takes over.
+    let mut sev_loss: List[paths.SelectionCandidate] = list.new()
+    list.push(
+        mut sev_loss,
+        paths.SelectionCandidate(
+            path: clone(p1),
+            rtt_ns: 20 * paths.MS_NS,
+            loss_rate_ppm: 120000,
+            consecutive_losses: 2,
+            remote_status: Available,
+            relay_degraded: false,
+            validated: true,
+        ),
+    )
+    list.push(mut sev_loss, cand(pr, 80))
+    assert(paths.select_best(policy, Some(clone(p1)), sev_loss) == Some(clone(pr)))
+
+    // Peer marks p1 as Backup while p2 is Available -> immediate switch even when p2 has higher RTT.
+    let mut remote_bk: List[paths.SelectionCandidate] = list.new()
+    list.push(
+        mut remote_bk,
+        paths.SelectionCandidate(
+            path: clone(p1),
+            rtt_ns: 10 * paths.MS_NS,
+            loss_rate_ppm: 0,
+            consecutive_losses: 0,
+            remote_status: Backup,
+            relay_degraded: false,
+            validated: true,
+        ),
+    )
+    list.push(mut remote_bk, cand(p2, 35))
+    assert(paths.select_best(policy, Some(clone(p1)), remote_bk) == Some(clone(p2)))
+
+    // DirectOnly refuses relay even when it is the only candidate.
+    let mut direct_only = paths.default_policy()
+    direct_only.preference = DirectOnly
+    let mut only_relay: List[paths.SelectionCandidate] = list.new()
+    list.push(mut only_relay, cand(pr, 5))
+    assert(paths.select_best(direct_only, None, only_relay) == None)
+
+    // RelayOnly ignores direct paths.
+    let mut relay_only = paths.default_policy()
+    relay_only.preference = RelayOnly
+    let mut mixed: List[paths.SelectionCandidate] = list.new()
+    list.push(mut mixed, cand(p1, 5))
+    list.push(mut mixed, cand(pr, 60))
+    assert(paths.select_best(relay_only, None, mixed) == Some(clone(pr)))
+
+    // PreferLowestRtt lets a faster relay beat a slower direct path.
+    let mut lowest_rtt = paths.default_policy()
+    lowest_rtt.preference = PreferLowestRtt
+    let mut mixed2: List[paths.SelectionCandidate] = list.new()
+    list.push(mut mixed2, cand(p1, 60))
+    list.push(mut mixed2, cand(pr, 15))
+    assert(paths.select_best(lowest_rtt, None, mixed2) == Some(clone(pr)))
+    Ok(())
+}
+
+@test
+fn duplicate_path_across_connections_uses_lowest_rtt() -> Result[(), ()] {
+    let policy = paths.default_policy()
+    let p1 = v4(1)
+    let p2 = v4(2)
+
+    let mut cands: List[paths.SelectionCandidate] = list.new()
+    list.push(mut cands, cand(p1, 50))
+    list.push(mut cands, cand(p1, 12))
+    list.push(mut cands, cand(p2, 14))
+    assert(paths.select_best(policy, Some(clone(p1)), cands) == None)
+    Ok(())
+}

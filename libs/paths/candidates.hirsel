@@ -1,0 +1,344 @@
+type SourceStamp {
+    source: CandidateSource,
+    seen_at_ns: u64,
+}
+
+type CandidateEntry {
+    addr: TransportAddr,
+    usability: CandidateUsability,
+    sources: List[SourceStamp],
+}
+
+pub type ResolveStatus: key = Ready | Pending
+
+pub type ResolveOutcome: key = Resolved(waiters: u32) | NoResults(waiters: u32) | LookupFailed(waiters: u32)
+
+pub type CandidateInsertReport: key {
+    added: u32,
+    pruned: u64,
+    woken_resolves: u32,
+}
+
+pub opaque type CandidatePool {
+    limits: PathLimits,
+    entries: List[CandidateEntry],
+    pending_resolves: u32,
+}
+
+pub fn candidate_pool_new(limits: PathLimits) -> CandidatePool {
+    CandidatePool(
+        limits: limits,
+        entries: list.new(),
+        pending_resolves: 0,
+    )
+}
+
+pub fn candidate_len(pool: CandidatePool) -> u64 noalloc {
+    list.len(pool.entries)
+}
+
+pub fn candidate_is_empty(pool: CandidatePool) -> bool noalloc {
+    list.len(pool.entries) == 0
+}
+
+pub fn candidate_pending_resolves(pool: CandidatePool) -> u32 noalloc {
+    pool.pending_resolves
+}
+
+pub fn candidate_contains(pool: CandidatePool, addr: TransportAddr) -> bool {
+    for entry in pool.entries {
+        if entry.addr == addr {
+            return true
+        }
+    }
+    false
+}
+
+pub fn candidate_usability(pool: CandidatePool, addr: TransportAddr) -> Option[CandidateUsability] {
+    for entry in pool.entries {
+        if entry.addr == addr {
+            return Some(entry.usability)
+        }
+    }
+    None
+}
+
+pub fn candidate_addrs(pool: CandidatePool) -> List[TransportAddr] {
+    let mut out: List[TransportAddr] = list.with_capacity(list.len(pool.entries))
+    for entry in pool.entries {
+        list.push(mut out, clone(entry.addr))
+    }
+    take out
+}
+
+pub fn candidate_snapshots(pool: CandidatePool) -> List[CandidateSnapshot] {
+    let mut out: List[CandidateSnapshot] = list.with_capacity(list.len(pool.entries))
+    for entry in pool.entries {
+        list.push(
+            mut out,
+            CandidateSnapshot(
+                addr: clone(entry.addr),
+                usability: entry.usability,
+                sources_count: int.narrow(list.len(entry.sources)),
+            ),
+        )
+    }
+    take out
+}
+
+pub fn candidate_request_resolve(mut pool: CandidatePool) -> ResolveStatus noalloc {
+    if list.len(pool.entries) > 0 {
+        return Ready
+    }
+    pool.pending_resolves = int.saturating_add(pool.pending_resolves, 1u32)
+    Pending
+}
+
+pub fn candidate_lookup_finished(mut pool: CandidatePool, failed: bool) -> Option[ResolveOutcome] noalloc {
+    if pool.pending_resolves == 0 {
+        return None
+    }
+    let waiters = pool.pending_resolves
+    pool.pending_resolves = 0
+    if list.len(pool.entries) > 0 {
+        return Some(Resolved(waiters: waiters))
+    }
+    if failed {
+        return Some(LookupFailed(waiters: waiters))
+    }
+    Some(NoResults(waiters: waiters))
+}
+
+fn upsert_source(mut sources: List[SourceStamp], source: CandidateSource, now_ns: u64) {
+    for i in 0u64 .. list.len(sources) {
+        if sources[i].source == source {
+            sources[i].seen_at_ns = now_ns
+            return
+        }
+    }
+    list.push(mut sources, SourceStamp(source: clone(source), seen_at_ns: now_ns))
+}
+
+fn find_entry_index(pool: CandidatePool, addr: TransportAddr) -> Option[u64] {
+    for i in 0u64 .. list.len(pool.entries) {
+        if pool.entries[i].addr == addr {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn count_relays(pool: CandidatePool) -> u32 noalloc {
+    let mut n = 0u32
+    for entry in pool.entries {
+        if is_relay(entry.addr) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn check_capacity_for_new(mut pool: CandidatePool, addr: TransportAddr) -> Result[u64, PathError] {
+    if is_relay(addr) {
+        if count_relays(pool) >= pool.limits.max_relay_candidates {
+            return Error(RelayCandidateLimitExceeded(pool.limits.max_relay_candidates))
+        }
+    }
+    let mut pruned = 0u64
+    let max_total: u64 = int.widen(pool.limits.max_total_candidates)
+    if list.len(pool.entries) >= max_total {
+        pruned += candidate_prune(mut pool)
+        if list.len(pool.entries) >= max_total {
+            return Error(CandidateLimitExceeded(pool.limits.max_total_candidates))
+        }
+    }
+    Ok(pruned)
+}
+
+pub fn candidate_insert_open(
+    mut pool: CandidatePool,
+    addr: TransportAddr,
+    source: CandidateSource,
+    now_ns: u64,
+) -> Result[CandidateInsertReport, PathError] {
+    let was_empty = list.len(pool.entries) == 0
+    let mut added = 0u32
+    let mut pruned = 0u64
+    match find_entry_index(pool, addr) {
+        Some(idx) => {
+            pool.entries[idx].usability = Open
+            upsert_source(mut pool.entries[idx].sources, source, now_ns)
+        },
+        None => {
+            pruned += check_capacity_for_new(mut pool, addr)?
+            let mut sources: List[SourceStamp] = list.with_capacity(2)
+            list.push(mut sources, SourceStamp(source: clone(source), seen_at_ns: now_ns))
+            list.push(
+                mut pool.entries,
+                CandidateEntry(addr: clone(addr), usability: Open, sources: take sources),
+            )
+            added = 1
+        },
+    }
+    let mut woken = 0u32
+    if was_empty && list.len(pool.entries) > 0 && pool.pending_resolves > 0 {
+        woken = pool.pending_resolves
+        pool.pending_resolves = 0
+    }
+    pruned += candidate_prune(mut pool)
+    Ok(CandidateInsertReport(added: added, pruned: pruned, woken_resolves: woken))
+}
+
+pub fn candidate_insert_many(
+    mut pool: CandidatePool,
+    addrs: List[TransportAddr],
+    source: CandidateSource,
+    now_ns: u64,
+) -> Result[CandidateInsertReport, PathError] {
+    let was_empty = list.len(pool.entries) == 0
+    let mut added = 0u32
+    let mut pruned = 0u64
+    for addr in addrs {
+        match find_entry_index(pool, addr) {
+            Some(idx) => {
+                upsert_source(mut pool.entries[idx].sources, source, now_ns)
+            },
+            None => {
+                pruned += check_capacity_for_new(mut pool, addr)?
+                let mut sources: List[SourceStamp] = list.with_capacity(2)
+                list.push(mut sources, SourceStamp(source: clone(source), seen_at_ns: now_ns))
+                list.push(
+                    mut pool.entries,
+                    CandidateEntry(addr: clone(addr), usability: Unknown, sources: take sources),
+                )
+                added += 1
+            },
+        }
+    }
+    let mut woken = 0u32
+    if was_empty && list.len(pool.entries) > 0 && pool.pending_resolves > 0 {
+        woken = pool.pending_resolves
+        pool.pending_resolves = 0
+    }
+    pruned += candidate_prune(mut pool)
+    Ok(CandidateInsertReport(added: added, pruned: pruned, woken_resolves: woken))
+}
+
+pub fn candidate_mark_abandoned(
+    mut pool: CandidatePool,
+    addr: TransportAddr,
+    now_ns: u64,
+) -> bool {
+    let Some(idx) = find_entry_index(pool, addr) else {
+        return false
+    }
+    let was_open = match pool.entries[idx].usability {
+        Open => true,
+        _ => false,
+    }
+    match pool.entries[idx].usability {
+        Open => {
+            pool.entries[idx].usability = Inactive(closed_at_ns: now_ns)
+        },
+        Inactive(..) => {
+            pool.entries[idx].usability = Inactive(closed_at_ns: now_ns)
+        },
+        Unusable => {
+            pool.entries[idx].usability = Unusable
+        },
+        Unknown => {
+            pool.entries[idx].usability = Unusable
+        },
+    }
+    was_open
+}
+
+pub fn candidate_mark_unusable(mut pool: CandidatePool, addr: TransportAddr) {
+    if let Some(idx) = find_entry_index(pool, addr) {
+        pool.entries[idx].usability = Unusable
+    }
+}
+
+type InactiveRef {
+    idx: u64,
+    closed_at_ns: u64,
+}
+
+/// Bounds non-relay candidates: drops `Unusable` entries first (keeping `max_non_relay_candidates`
+/// if every entry is `Unusable`), then keeps the `max_inactive_non_relay` most recently closed
+/// `Inactive` entries. Relay entries are neither counted toward the threshold nor evicted here.
+pub fn candidate_prune(mut pool: CandidatePool) -> u64 {
+    let max_non_relay: u64 = int.widen(pool.limits.max_non_relay_candidates)
+    let max_inactive: u64 = int.widen(pool.limits.max_inactive_non_relay)
+    let total = list.len(pool.entries)
+    if total < max_non_relay {
+        return 0
+    }
+
+    let mut non_relay_count = 0u64
+    let mut failed: List[u64] = list.new()
+    let mut inactive: List[InactiveRef] = list.new()
+    for i in 0u64 .. total {
+        if is_relay(pool.entries[i].addr) {
+            continue
+        }
+        non_relay_count += 1
+        match pool.entries[i].usability {
+            Inactive(closed_at_ns: t) => {
+                list.push(mut inactive, InactiveRef(idx: i, closed_at_ns: t))
+            },
+            Unusable => {
+                list.push(mut failed, i)
+            },
+            _ => {},
+        }
+    }
+    if non_relay_count < max_non_relay {
+        return 0
+    }
+
+    let mut prune_flags: List[bool] = list.with_capacity(total)
+    for _ in 0u64 .. total {
+        list.push(mut prune_flags, false)
+    }
+
+    // If every candidate failed, retain max_non_relay so path knowledge is not wiped out.
+    let failed_to_prune = if list.len(failed) == total {
+        int.saturating_sub(total, max_non_relay)
+    } else {
+        list.len(failed)
+    }
+    for i in 0u64 .. failed_to_prune {
+        prune_flags[failed[i]] = true
+    }
+
+    list.sort(
+        mut inactive,
+        fn(a: InactiveRef, b: InactiveRef) -> Order {
+            let cmp = order.compare(b.closed_at_ns, a.closed_at_ns)
+            match cmp {
+                Equal => order.compare(a.idx, b.idx),
+                _ => cmp,
+            }
+        },
+    )
+    if list.len(inactive) > max_inactive {
+        for i in max_inactive .. list.len(inactive) {
+            prune_flags[inactive[i].idx] = true
+        }
+    }
+
+    let mut kept: List[CandidateEntry] = list.with_capacity(total)
+    let mut pruned = 0u64
+    for i in 0u64 .. total {
+        if prune_flags[i] {
+            pruned += 1
+        } else {
+            list.push(mut kept, clone(pool.entries[i]))
+        }
+    }
+    if pruned > 0 {
+        pool.entries = take kept
+    }
+    pruned
+}

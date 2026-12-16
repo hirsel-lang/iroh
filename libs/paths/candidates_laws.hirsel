@@ -1,0 +1,256 @@
+fn ip_addr(port: u16) -> paths.TransportAddr {
+    Ip(Addr(ip: V4(127, 0, 0, 1), port: port))
+}
+
+fn single(a: paths.TransportAddr) -> List[paths.TransportAddr] {
+    let mut xs: List[paths.TransportAddr] = list.new()
+    list.push(mut xs, clone(a))
+    take xs
+}
+
+@test
+fn prune_under_and_at_max_without_prunable() -> Result[(), ()] {
+    let mut pool = paths.candidate_pool_new(paths.default_limits())
+    let mut batch: List[paths.TransportAddr] = list.new()
+    for i in 0u64 .. 20 {
+        list.push(mut batch, ip_addr(int.narrow(i + 1)))
+    }
+    let rep = result.unwrap(paths.candidate_insert_many(mut pool, batch, App, 1000))
+    assert(rep.added == 20 && rep.pruned == 0)
+    assert(paths.candidate_len(pool) == 20)
+
+    // Bring up to 30 Unknown entries: none are prunable.
+    let mut batch2: List[paths.TransportAddr] = list.new()
+    for i in 20u64 .. 30 {
+        list.push(mut batch2, ip_addr(int.narrow(i + 1)))
+    }
+    let rep2 = result.unwrap(paths.candidate_insert_many(mut pool, batch2, App, 2000))
+    assert(rep2.pruned == 0)
+    assert(paths.candidate_len(pool) == 30)
+    Ok(())
+}
+
+@test
+fn prune_failed_holepunch_and_preserves_unknown() -> Result[(), ()] {
+    let mut pool = paths.candidate_pool_new(paths.default_limits())
+    let mut all35: List[paths.TransportAddr] = list.new()
+    for i in 0u64 .. 35 {
+        list.push(mut all35, ip_addr(int.narrow(i)))
+    }
+    let rep = result.unwrap(paths.candidate_insert_many(mut pool, all35, App, 1000))
+    assert(rep.pruned == 0 && paths.candidate_len(pool) == 35)
+
+    for i in 20u64 .. 35 {
+        let addr = ip_addr(int.narrow(i))
+        let _ = paths.candidate_mark_abandoned(mut pool, addr, 2000)
+        assert(paths.candidate_usability(pool, addr) == Some(Unusable))
+    }
+    let pruned = paths.candidate_prune(mut pool)
+    assert(pruned == 15)
+    assert(paths.candidate_len(pool) == 20)
+    for i in 0u64 .. 20 {
+        assert(paths.candidate_contains(pool, ip_addr(int.narrow(i))))
+    }
+    for i in 20u64 .. 35 {
+        assert(!paths.candidate_contains(pool, ip_addr(int.narrow(i))))
+    }
+    Ok(())
+}
+
+@test
+fn prune_keeps_most_recent_inactive_and_mixed() -> Result[(), ()] {
+    let mut pool = paths.candidate_pool_new(paths.default_limits())
+    let base = 100 * paths.SEC_NS
+    // 15 Unknown (active/never-dialed) + 5 soon-to-fail Unknown.
+    let mut first20: List[paths.TransportAddr] = list.new()
+    for i in 0u64 .. 20 {
+        list.push(mut first20, ip_addr(int.narrow(i)))
+    }
+    let _ = result.unwrap(paths.candidate_insert_many(mut pool, first20, App, base))
+    // 15 Open paths (ports 20..35).
+    for i in 0u64 .. 15 {
+        let _ = result.unwrap(paths.candidate_insert_open(mut pool, ip_addr(int.narrow(20 + i)), Connection, base))
+    }
+    assert(paths.candidate_len(pool) == 35)
+
+    // Mark 15..20 as Unusable, and 20..35 as Inactive with strictly increasing close times.
+    for i in 15u64 .. 20 {
+        let _ = paths.candidate_mark_abandoned(mut pool, ip_addr(int.narrow(i)), base + 1)
+    }
+    for i in 0u64 .. 15 {
+        let addr = ip_addr(int.narrow(20 + i))
+        let was_open = paths.candidate_mark_abandoned(mut pool, addr, base + (i + 1) * paths.SEC_NS)
+        assert(was_open)
+    }
+
+    let pruned = paths.candidate_prune(mut pool)
+    // All 5 Unusable + 5 oldest Inactive pruned -> 15 Unknown + 10 newest Inactive = 25 remain.
+    assert(pruned == 10)
+    assert(paths.candidate_len(pool) == 25)
+    for i in 0u64 .. 15 {
+        assert(paths.candidate_contains(pool, ip_addr(int.narrow(i))))
+    }
+    for i in 15u64 .. 25 {
+        assert(!paths.candidate_contains(pool, ip_addr(int.narrow(i))))
+    }
+    for i in 25u64 .. 35 {
+        assert(paths.candidate_contains(pool, ip_addr(int.narrow(i))))
+    }
+    Ok(())
+}
+
+@test
+fn prune_keeps_exact_ten_newest_inactive_on_single_pass() -> Result[(), ()] {
+    // Use high soft cap while populating? Better: open 15 + open 20 (all Open -> not pruned),
+    // then abandon 20 of them and run one explicit prune pass matching upstream path_state.rs.
+    let mut pool = paths.candidate_pool_new(paths.default_limits())
+    let base = 100 * paths.SEC_NS
+    for i in 0u64 .. 35 {
+        let _ = result.unwrap(paths.candidate_insert_open(mut pool, ip_addr(int.narrow(i)), Connection, base))
+    }
+    assert(paths.candidate_len(pool) == 35)
+    for i in 0u64 .. 20 {
+        let addr = ip_addr(int.narrow(15 + i))
+        let _ = paths.candidate_mark_abandoned(mut pool, addr, base + (i + 1) * paths.SEC_NS)
+    }
+    let pruned = paths.candidate_prune(mut pool)
+    assert(pruned == 10)
+    assert(paths.candidate_len(pool) == 25)
+    for i in 0u64 .. 15 {
+        assert(paths.candidate_contains(pool, ip_addr(int.narrow(i))))
+    }
+    for i in 15u64 .. 25 {
+        assert(!paths.candidate_contains(pool, ip_addr(int.narrow(i))))
+    }
+    for i in 25u64 .. 35 {
+        assert(paths.candidate_contains(pool, ip_addr(int.narrow(i))))
+    }
+    Ok(())
+}
+
+@test
+fn prune_relay_not_counted_and_all_failed_floor() -> Result[(), ()] {
+    let mut limits = paths.default_limits()
+    limits.max_relay_candidates = 12
+    let mut pool = paths.candidate_pool_new(limits)
+    for i in 0u64 .. 25 {
+        let addr = ip_addr(int.narrow(i))
+        let _ = result.unwrap(paths.candidate_insert_many(mut pool, single(addr), App, 1000))
+        let _ = paths.candidate_mark_abandoned(mut pool, addr, 2000)
+    }
+    for i in 0u64 .. 10 {
+        let r: paths.TransportAddr = Relay(url: if i == 0 {
+            "https://r0.example"
+        } else if i == 1 {
+            "https://r1.example"
+        } else if i == 2 {
+            "https://r2.example"
+        } else if i == 3 {
+            "https://r3.example"
+        } else if i == 4 {
+            "https://r4.example"
+        } else if i == 5 {
+            "https://r5.example"
+        } else if i == 6 {
+            "https://r6.example"
+        } else if i == 7 {
+            "https://r7.example"
+        } else if i == 8 {
+            "https://r8.example"
+        } else {
+            "https://r9.example"
+        })
+        let _ = result.unwrap(paths.candidate_insert_many(mut pool, single(r), App, 1000))
+    }
+    assert(paths.candidate_len(pool) == 35)
+    assert(paths.candidate_prune(mut pool) == 0)
+    assert(paths.candidate_len(pool) == 35)
+
+    // All-failed floor: 40 Unusable non-relay paths keep 30 instead of wiping everything.
+    let mut all_bad = paths.candidate_pool_new(paths.default_limits())
+    for i in 0u64 .. 40 {
+        let _ = result.unwrap(paths.candidate_insert_many(mut all_bad, single(ip_addr(int.narrow(i))), App, 1000))
+    }
+    for i in 0u64 .. 40 {
+        let _ = paths.candidate_mark_abandoned(mut all_bad, ip_addr(int.narrow(i)), 2000)
+    }
+    let pruned = paths.candidate_prune(mut all_bad)
+    assert(pruned == 10)
+    assert(paths.candidate_len(all_bad) == 30)
+    Ok(())
+}
+
+@test
+fn abandoned_transitions_and_pending_resolves() -> Result[(), ()] {
+    let mut pool = paths.candidate_pool_new(paths.default_limits())
+
+    // Empty insert must NOT drain pending resolve waiters.
+    assert(paths.candidate_request_resolve(mut pool) == Pending)
+    assert(paths.candidate_pending_resolves(pool) == 1)
+    let empty: List[paths.TransportAddr] = list.new()
+    let rep_empty = result.unwrap(paths.candidate_insert_many(mut pool, empty, App, 1000))
+    assert(rep_empty.woken_resolves == 0)
+    assert(paths.candidate_pending_resolves(pool) == 1)
+
+    // Lookup finishing empty emits NoResults.
+    assert(paths.candidate_lookup_finished(mut pool, false) == Some(NoResults(waiters: 1)))
+    assert(paths.candidate_pending_resolves(pool) == 0)
+
+    // Adding a real candidate wakes a pending resolve waiter.
+    assert(paths.candidate_request_resolve(mut pool) == Pending)
+    let a_open = ip_addr(1000)
+    let rep_open = result.unwrap(paths.candidate_insert_open(mut pool, a_open, Connection, 2000))
+    assert(rep_open.woken_resolves == 1)
+    assert(paths.candidate_request_resolve(mut pool) == Ready)
+    assert(paths.candidate_usability(pool, a_open) == Some(Open))
+
+    // Open -> Inactive -> Inactive
+    assert(paths.candidate_mark_abandoned(mut pool, a_open, 3000))
+    assert(paths.candidate_usability(pool, a_open) == Some(Inactive(closed_at_ns: 3000)))
+    assert(!paths.candidate_mark_abandoned(mut pool, a_open, 4000))
+    assert(paths.candidate_usability(pool, a_open) == Some(Inactive(closed_at_ns: 4000)))
+
+    // Unknown -> Unusable -> Unusable -> Open
+    let a_unk = ip_addr(2000)
+    let _ = result.unwrap(paths.candidate_insert_many(mut pool, single(a_unk), App, 5000))
+    assert(paths.candidate_usability(pool, a_unk) == Some(Unknown))
+    assert(!paths.candidate_mark_abandoned(mut pool, a_unk, 6000))
+    assert(paths.candidate_usability(pool, a_unk) == Some(Unusable))
+    assert(!paths.candidate_mark_abandoned(mut pool, a_unk, 7000))
+    assert(paths.candidate_usability(pool, a_unk) == Some(Unusable))
+    let _ = result.unwrap(paths.candidate_insert_open(mut pool, a_unk, Connection, 8000))
+    assert(paths.candidate_usability(pool, a_unk) == Some(Open))
+    Ok(())
+}
+
+@test
+fn hard_candidate_caps_refuse_explicitly() -> Result[(), ()] {
+    let mut limits = paths.default_limits()
+    limits.max_non_relay_candidates = 4
+    limits.max_inactive_non_relay = 2
+    limits.max_total_candidates = 6
+    limits.max_relay_candidates = 2
+    let mut pool = paths.candidate_pool_new(limits)
+
+    // Relay cap of 2 refuses 3rd distinct relay explicitly.
+    let _ = result.unwrap(paths.candidate_insert_many(mut pool, single(Relay(url: "https://r1.test")), App, 100))
+    let _ = result.unwrap(paths.candidate_insert_many(mut pool, single(Relay(url: "https://r2.test")), App, 100))
+    if let Error(RelayCandidateLimitExceeded(2)) =
+        paths.candidate_insert_many(mut pool, single(Relay(url: "https://r3.test")), App, 100) {} else {
+        fail("expected RelayCandidateLimitExceeded(2)")
+    }
+
+    // Fill remaining 4 slots with unprunable Unknown IP addresses -> 7th total refuses explicitly.
+    for i in 0u64 .. 4 {
+        let _ = result.unwrap(paths.candidate_insert_many(mut pool, single(ip_addr(int.narrow(i + 1))), App, 100))
+    }
+    assert(paths.candidate_len(pool) == 6)
+    if let Error(CandidateLimitExceeded(6)) =
+        paths.candidate_insert_many(mut pool, single(ip_addr(99)), App, 100) {} else {
+        fail("expected CandidateLimitExceeded(6)")
+    }
+    // Re-inserting an existing candidate updates in place without hitting capacity.
+    let rep = result.unwrap(paths.candidate_insert_many(mut pool, single(ip_addr(1)), Lookup("dns"), 200))
+    assert(rep.added == 0 && paths.candidate_len(pool) == 6)
+    Ok(())
+}

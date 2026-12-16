@@ -1,0 +1,28 @@
+pkg_v1.Package(
+    name: "hirsel.ai/paths",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("Path selection, liveness, and bounded candidate lifecycle for multi-path peer connections."),
+    topics: Some(["networking", "paths", "multipath", "nat-traversal"]),
+    charge: ChargeV1,
+    sources: [
+        ("types.hirsel", "paths"),
+        ("selector.hirsel", "paths"),
+        ("candidates.hirsel", "paths"),
+        ("manager.hirsel", "paths"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    tests: Some(Tests(
+        sources: [
+            ("selector_laws.hirsel", "laws"),
+            ("candidates_laws.hirsel", "laws"),
+            ("lifecycle_laws.hirsel", "laws"),
+            ("topology_laws.hirsel", "laws"),
+        ],
+        root_limit: Some(16777216),
+        grants: [],
+        runs: [],
+    )),
+)

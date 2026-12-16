@@ -1,0 +1,200 @@
+const MAX_SCORE_RTT_NS: u64 = 0x3fffffffffffffff
+
+pub type SelectionCandidate: key {
+    path: NetworkPath,
+    rtt_ns: u64,
+    loss_rate_ppm: u32,
+    consecutive_losses: u32,
+    remote_status: PathStatus,
+    relay_degraded: bool,
+    validated: bool,
+}
+
+type SortKey {
+    tier: u8,
+    remote_rank: u8,
+    score_ns: i64,
+}
+
+pub fn policy_allows_kind(policy: SelectionPolicy, kind: AddrKind) -> bool noalloc {
+    match policy.preference {
+        PreferDirect => true,
+        PreferLowestRtt => true,
+        DirectOnly => match kind {
+            Relay => false,
+            _ => true,
+        },
+        RelayOnly => match kind {
+            Relay => true,
+            _ => false,
+        },
+    }
+}
+
+pub fn policy_allows_direct(policy: SelectionPolicy) -> bool noalloc {
+    match policy.preference {
+        RelayOnly => false,
+        _ => true,
+    }
+}
+
+pub fn is_candidate_degraded(policy: SelectionPolicy, c: SelectionCandidate) -> bool noalloc {
+    if c.relay_degraded {
+        return true
+    }
+    if policy.degraded_loss_ppm > 0 && c.loss_rate_ppm >= policy.degraded_loss_ppm {
+        return true
+    }
+    if policy.degraded_consecutive_losses > 0
+        && c.consecutive_losses >= policy.degraded_consecutive_losses {
+        return true
+    }
+    false
+}
+
+pub fn is_metrics_degraded(
+    policy: SelectionPolicy,
+    m: PathMetrics,
+    relay_degraded: bool,
+) -> bool noalloc {
+    if relay_degraded {
+        return true
+    }
+    if policy.degraded_loss_ppm > 0 && m.loss_rate_ppm >= policy.degraded_loss_ppm {
+        return true
+    }
+    if policy.degraded_consecutive_losses > 0
+        && m.consecutive_losses >= policy.degraded_consecutive_losses {
+        return true
+    }
+    false
+}
+
+fn to_i64_clamped(v: u64) -> i64 noalloc {
+    let clamped = order.min(v, MAX_SCORE_RTT_NS)
+    let narrowed: Option[i64] = int.try_narrow(clamped)
+    match narrowed {
+        Some(n) => n,
+        None => 0x3fffffffffffffff,
+    }
+}
+
+fn base_tier(policy: SelectionPolicy, kind: AddrKind) -> u8 noalloc {
+    match policy.preference {
+        PreferDirect => match kind {
+            Relay => 1,
+            _ => 0,
+        },
+        PreferLowestRtt => 0,
+        DirectOnly => 0,
+        RelayOnly => 0,
+    }
+}
+
+fn candidate_key(policy: SelectionPolicy, c: SelectionCandidate) -> SortKey noalloc {
+    let kind = path_kind(c.path)
+    let degraded = is_candidate_degraded(policy, c)
+    let raw_tier = base_tier(policy, kind)
+    let tier: u8 = if degraded {
+        raw_tier + 2
+    } else {
+        raw_tier
+    }
+    let remote_rank: u8 = if policy.respect_remote_status {
+        match c.remote_status {
+            Available => 0,
+            Backup => 1,
+        }
+    } else {
+        0
+    }
+    let mut score = to_i64_clamped(c.rtt_ns)
+    match kind {
+        IpV6 => {
+            score = int.saturating_sub(score, to_i64_clamped(policy.ipv6_advantage_ns))
+        },
+        Custom => {
+            score = int.saturating_add(score, policy.custom_bias_ns)
+        },
+        _ => {},
+    }
+    if policy.loss_penalty_ns_per_pct > 0 && c.loss_rate_ppm > 0 {
+        let ppm_u64: u64 = int.widen(c.loss_rate_ppm)
+        let scaled = int.saturating_mul(ppm_u64, policy.loss_penalty_ns_per_pct)
+        let penalty = scaled / 10000
+        score = int.saturating_add(score, to_i64_clamped(penalty))
+    }
+    SortKey(tier: tier, remote_rank: remote_rank, score_ns: score)
+}
+
+fn key_better(a: SortKey, b: SortKey) -> bool noalloc {
+    if a.tier != b.tier {
+        return a.tier < b.tier
+    }
+    if a.remote_rank != b.remote_rank {
+        return a.remote_rank < b.remote_rank
+    }
+    a.score_ns < b.score_ns
+}
+
+/// Returns `Some(path)` when selection should change or initialize, or `None` when
+/// the current selection should remain unchanged (or no usable path exists).
+pub fn select_best(
+    policy: SelectionPolicy,
+    current: Option[NetworkPath],
+    candidates: List[SelectionCandidate],
+) -> Option[NetworkPath] {
+    let mut best_path: Option[NetworkPath] = None
+    let mut best_key: Option[SortKey] = None
+    let mut current_key: Option[SortKey] = None
+
+    for c in candidates {
+        if !c.validated {
+            continue
+        }
+        if !policy_allows_kind(policy, path_kind(c.path)) {
+            continue
+        }
+        let key = candidate_key(policy, c)
+        let is_current = match current {
+            Some(cur) => cur == c.path,
+            None => false,
+        }
+        if is_current {
+            let better = match current_key {
+                Some(ck) => key_better(key, ck),
+                None => true,
+            }
+            if better {
+                current_key = Some(key)
+            }
+        }
+        let beats_best = match best_key {
+            Some(bk) => key_better(key, bk),
+            None => true,
+        }
+        if beats_best {
+            best_key = Some(key)
+            best_path = Some(clone(c.path))
+        }
+    }
+
+    let Some(bp) = best_path else {
+        return None
+    }
+    let Some(bk) = best_key else {
+        return None
+    }
+    let Some(ck) = current_key else {
+        return Some(take bp)
+    }
+
+    if ck.tier != bk.tier || ck.remote_rank != bk.remote_rank {
+        return Some(take bp)
+    }
+    let threshold = to_i64_clamped(policy.rtt_switch_threshold_ns)
+    if int.saturating_add(bk.score_ns, threshold) <= ck.score_ns {
+        return Some(take bp)
+    }
+    None
+}

@@ -1,0 +1,520 @@
+//! Path selection, liveness, and bounded candidate lifecycle for peer connections.
+
+pub const MS_NS: u64 = 1000000
+
+pub const SEC_NS: u64 = 1000000000
+
+pub const DEFAULT_KEEP_ALIVE_NS: u64 = 5000000000
+
+pub const DEFAULT_DIRECT_IDLE_TIMEOUT_NS: u64 = 15000000000
+
+pub const DEFAULT_RELAY_IDLE_TIMEOUT_NS: u64 = 30000000000
+
+pub const DEFAULT_CONN_IDLE_TIMEOUT_NS: u64 = 30000000000
+
+pub const DEFAULT_VALIDATION_TIMEOUT_NS: u64 = 2000000000
+
+pub const DEFAULT_HOLEPUNCH_INTERVAL_NS: u64 = 5000000000
+
+pub const DEFAULT_HOLEPUNCH_RETRY_NS: u64 = 100000000
+
+pub const DEFAULT_OPEN_PATH_RETRY_NS: u64 = 333000000
+
+pub const DEFAULT_UPGRADE_INTERVAL_NS: u64 = 60000000000
+
+pub const DEFAULT_ACTOR_IDLE_TIMEOUT_NS: u64 = 60000000000
+
+pub const DEFAULT_IPV6_RTT_ADVANTAGE_NS: u64 = 3000000
+
+pub const DEFAULT_RTT_SWITCH_MIN_NS: u64 = 5000000
+
+pub const DEFAULT_GOOD_ENOUGH_RTT_NS: u64 = 10000000
+
+pub const DEFAULT_INITIAL_RTT_NS: u64 = 333000000
+
+pub const DEFAULT_LOSS_PENALTY_NS_PER_PCT: u64 = 10000000
+
+pub const DEFAULT_DEGRADED_LOSS_PPM: u32 = 100000
+
+pub const DEFAULT_DEGRADED_CONSECUTIVE_LOSSES: u32 = 5
+
+pub const DEFAULT_MAX_PATHS_PER_CONN: u32 = 8
+
+pub const DEFAULT_MAX_NON_RELAY_CANDIDATES: u32 = 30
+
+pub const DEFAULT_MAX_INACTIVE_NON_RELAY: u32 = 10
+
+pub const DEFAULT_MAX_TOTAL_CANDIDATES: u32 = 64
+
+pub const DEFAULT_MAX_LOCAL_CANDIDATES: u32 = 32
+
+pub const DEFAULT_MAX_REMOTE_NAT_CANDIDATES: u32 = 32
+
+pub const DEFAULT_MAX_RELAY_CANDIDATES: u32 = 8
+
+pub const DEFAULT_MAX_PENDING_OPENS: u32 = 16
+
+pub const DEFAULT_MAX_CONNECTIONS: u32 = 16
+
+pub const LOSS_PPM_SCALE: u32 = 1000000
+
+pub type PathId: key = PathId(u64)
+
+pub type ConnId: key = ConnId(u64)
+
+pub type Side: key = Client | Server
+
+pub type TransportMode: key = FixedPath | Multipath(max_paths: u32, nat_traversal: bool)
+
+pub type TransportAddr: key =
+    Ip(Addr)
+    | Relay(url: String)
+    | Custom(transport: u32, addr: Bytes)
+
+pub type AddrKind: key = IpV4 | IpV6 | Relay | Custom
+
+pub type NetworkPath: key {
+    local: Option[Addr],
+    remote: TransportAddr,
+}
+
+pub type PathStatus: key = Available | Backup
+
+pub type PathPhase: key = Probing | Validated | Closing
+
+pub type AdmissionState: key = Pending | Granted | Denied
+
+pub type AdmissionDecision: key = Allow | Deny
+
+pub type CandidateSource: key = App | Connection | Local | NatTraversal | Lookup(String)
+
+pub type CandidateUsability: key = Open | Inactive(closed_at_ns: u64) | Unusable | Unknown
+
+pub type PathMetrics: key {
+    rtt_ns: u64,
+    min_rtt_ns: u64,
+    rtt_var_ns: u64,
+    has_rtt: bool,
+    packets_sent: u64,
+    packets_lost: u64,
+    loss_rate_ppm: u32,
+    consecutive_losses: u32,
+    bytes_sent: u64,
+    bytes_received: u64,
+    last_activity_ns: u64,
+}
+
+pub type TransportTier: key = Primary | Backup
+
+pub type PathPreference: key = PreferDirect | PreferLowestRtt | DirectOnly | RelayOnly
+
+pub type SelectionPolicy: key {
+    preference: PathPreference,
+    ipv6_advantage_ns: u64,
+    custom_bias_ns: i64,
+    rtt_switch_threshold_ns: u64,
+    good_enough_rtt_ns: u64,
+    loss_penalty_ns_per_pct: u64,
+    degraded_loss_ppm: u32,
+    degraded_consecutive_losses: u32,
+    respect_remote_status: bool,
+}
+
+pub type PathLimits: key {
+    max_paths_per_conn: u32,
+    max_non_relay_candidates: u32,
+    max_inactive_non_relay: u32,
+    max_total_candidates: u32,
+    max_local_candidates: u32,
+    max_remote_nat_candidates: u32,
+    max_relay_candidates: u32,
+    max_pending_opens: u32,
+    max_connections: u32,
+}
+
+pub type Timings: key {
+    direct_idle_timeout_ns: u64,
+    relay_idle_timeout_ns: u64,
+    conn_idle_timeout_ns: u64,
+    keep_alive_interval_ns: Option[u64],
+    validation_timeout_ns: u64,
+    holepunch_interval_ns: u64,
+    holepunch_retry_ns: u64,
+    open_path_retry_ns: u64,
+    upgrade_interval_ns: u64,
+    actor_idle_timeout_ns: u64,
+}
+
+pub type Config: key {
+    policy: SelectionPolicy,
+    limits: PathLimits,
+    timings: Timings,
+}
+
+pub type PathError: key =
+    InvalidConfig(String)
+    | UnknownConnection(ConnId)
+    | DuplicateConnection(ConnId)
+    | UnknownPath(ConnId, PathId)
+    | PathLimitExceeded(ConnId, u32)
+    | CandidateLimitExceeded(u32)
+    | LocalCandidateLimitExceeded(u32)
+    | RemoteNatCandidateLimitExceeded(ConnId, u32)
+    | RelayCandidateLimitExceeded(u32)
+    | ConnectionLimitExceeded(u32)
+    | MultipathNotNegotiated(ConnId)
+    | ServerCannotOpenPath(ConnId)
+    | TimeWentBackwards(prev_ns: u64, now_ns: u64)
+    | AdmissionAlreadyDecided(ConnId)
+
+pub type ValidationFailure: key = Timeout | ChallengeMismatch | Closed | TransportError
+
+pub type OpenPathFailure: key =
+    RemoteCidsExhausted
+    | MaxPathIdReached
+    | MultipathNotNegotiated
+    | PathLimitReached
+    | Closed
+    | TransportUnavailable
+
+pub type AbandonReason: key =
+    IdleTimeout
+    | PeerClosed
+    | LocalClosed
+    | ValidationFailed
+    | RedundantDirect
+    | EndpointGone
+    | RelayLost
+    | NetworkError
+
+pub type RelaySignal: key =
+    Connected
+    | Disconnected
+    | Restarting(reconnect_in_ms: u32, try_for_ms: u32)
+    | EndpointGone
+    | RateLimited
+
+pub type HolepunchRetryReason: key = NotEnoughAddresses | MultipathBusy
+
+pub type HolepunchFatalReason: key = Closed | TooManyAddresses | WrongSide | ExtensionNotNegotiated
+
+pub type HolepunchOutcome: key =
+    Started(remote_addrs: List[Addr])
+    | Retryable(HolepunchRetryReason)
+    | Fatal(HolepunchFatalReason)
+
+pub type Event =
+    ConnectionAdded(
+        conn: ConnId,
+        side: Side,
+        mode: TransportMode,
+        initial_path: NetworkPath,
+        initial_rtt_ns: Option[u64],
+        admission: AdmissionState,
+    )
+    | ConnectionClosed(conn: ConnId)
+    | AdmissionDecided(conn: ConnId, decision: AdmissionDecision)
+    | PathOpening(conn: ConnId, path_id: PathId, path: NetworkPath)
+    | PathValidated(conn: ConnId, path_id: PathId, path: NetworkPath, rtt_ns: u64)
+    | PathValidationFailed(conn: ConnId, path_id: PathId, reason: ValidationFailure)
+    | PathOpenFailed(conn: ConnId, path: NetworkPath, error: OpenPathFailure)
+    | PathAbandoned(conn: ConnId, path_id: PathId, reason: AbandonReason)
+    | PathStatusObserved(conn: ConnId, path_id: PathId, remote_status: PathStatus)
+    | RttSample(conn: ConnId, path_id: PathId, rtt_ns: u64, rtt_var_ns: u64)
+    | PacketLoss(
+        conn: ConnId,
+        path_id: PathId,
+        packets_lost: u64,
+        packets_sent: u64,
+        loss_rate_ppm: u32,
+        consecutive_losses: u32,
+    )
+    | PathActivity(conn: ConnId, path_id: PathId, bytes_rx: u64, bytes_tx: u64)
+    | LocalAddrsChanged(addrs: List[Addr])
+    | NetworkReplug(is_major: bool, new_local_addrs: Option[List[Addr]])
+    | RemoteCandidatesAdded(addrs: List[TransportAddr], source: CandidateSource)
+    | RemoteNatCandidatesObserved(conn: ConnId, addrs: List[Addr])
+    | HolepunchResult(conn: ConnId, outcome: HolepunchOutcome)
+    | RelayEvent(url: String, signal: RelaySignal)
+    | PolicyUpdated(policy: SelectionPolicy)
+    | TimerTick
+
+pub type ClosePathReason: key =
+    RedundantDirect
+    | IdleTimeout
+    | ValidationTimeout
+    | PolicyDisallowed
+    | RelayEndpointGone
+
+pub type CloseConnReason: key = AdmissionDenied | IdleTimeout
+
+pub type PathObservation: key =
+    PathOpened(conn: ConnId, path_id: PathId, path: NetworkPath)
+    | PathSelected(conn: ConnId, path_id: PathId, path: NetworkPath)
+    | PathClosed(
+        conn: ConnId,
+        path_id: PathId,
+        path: NetworkPath,
+        reason: AbandonReason,
+        last_rtt_ns: u64,
+        last_loss_ppm: u32,
+    )
+    | ModeDetermined(conn: ConnId, fixed_path: bool, path0_kind: AddrKind)
+    | PathValidationTimedOut(conn: ConnId, path_id: PathId, path: NetworkPath)
+    | RelayDegraded(url: String, signal: RelaySignal)
+    | RelayRecovered(url: String)
+    | MultipathUnavailable(conn: ConnId, attempted: NetworkPath)
+    | SelectionCleared
+
+pub type Action: key =
+    OpenPath(conn: ConnId, path: NetworkPath, initial_status: PathStatus)
+    | SetPathStatus(conn: ConnId, path_id: PathId, status: PathStatus)
+    | ClosePath(conn: ConnId, path_id: PathId, reason: ClosePathReason)
+    | SetPathIdleTimeout(conn: ConnId, path_id: PathId, timeout_ns: u64)
+    | PingPath(conn: ConnId, path_id: PathId)
+    | AdvertiseLocalCandidate(conn: ConnId, addr: Addr)
+    | WithdrawLocalCandidate(conn: ConnId, addr: Addr)
+    | InitiateHolepunch(conn: ConnId)
+    | CloseConnection(conn: ConnId, reason: CloseConnReason)
+    | EmitObservation(PathObservation)
+
+pub type PathSnapshot: key {
+    id: PathId,
+    path: NetworkPath,
+    phase: PathPhase,
+    local_status: PathStatus,
+    remote_status: PathStatus,
+    selected: bool,
+    degraded: bool,
+    metrics: PathMetrics,
+    idle_timeout_ns: Option[u64],
+}
+
+pub type CandidateSnapshot: key {
+    addr: TransportAddr,
+    usability: CandidateUsability,
+    sources_count: u32,
+}
+
+pub type ManagerStats: key {
+    conns_added: u64,
+    conns_closed: u64,
+    paths_opened_direct: u64,
+    paths_opened_relay: u64,
+    paths_opened_custom: u64,
+    paths_closed_direct: u64,
+    paths_closed_relay: u64,
+    paths_closed_custom: u64,
+    selection_changes: u64,
+    holepunch_attempts: u64,
+    candidates_pruned: u64,
+    pre_grant_disclosures_blocked: u64,
+    server_opens_blocked: u64,
+    fixed_path_ops_blocked: u64,
+}
+
+pub fn path_id_zero() -> PathId noalloc {
+    PathId(0)
+}
+
+pub fn path_id(id: u64) -> PathId noalloc {
+    PathId(id)
+}
+
+pub fn conn_id(id: u64) -> ConnId noalloc {
+    ConnId(id)
+}
+
+pub fn addr_kind(addr: TransportAddr) -> AddrKind noalloc {
+    match addr {
+        Ip(a) => match a.ip {
+            V4(..) => IpV4,
+            V6(..) => IpV6,
+        },
+        Relay(..) => Relay,
+        Custom(..) => Custom,
+    }
+}
+
+pub fn path_kind(p: NetworkPath) -> AddrKind noalloc {
+    addr_kind(p.remote)
+}
+
+pub fn is_ip(addr: TransportAddr) -> bool noalloc {
+    match addr {
+        Ip(_) => true,
+        _ => false,
+    }
+}
+
+pub fn is_relay(addr: TransportAddr) -> bool noalloc {
+    match addr {
+        Relay(..) => true,
+        _ => false,
+    }
+}
+
+pub fn is_custom(addr: TransportAddr) -> bool noalloc {
+    match addr {
+        Custom(..) => true,
+        _ => false,
+    }
+}
+
+pub fn ip_path(remote: Addr) -> NetworkPath noalloc {
+    NetworkPath(local: None, remote: Ip(remote))
+}
+
+pub fn ip_four_tuple(local: Addr, remote: Addr) -> NetworkPath noalloc {
+    NetworkPath(local: Some(local), remote: Ip(remote))
+}
+
+pub fn relay_path(url: String) -> NetworkPath {
+    NetworkPath(local: None, remote: Relay(url: clone(url)))
+}
+
+pub fn custom_path(transport: u32, addr: Bytes) -> NetworkPath {
+    NetworkPath(local: None, remote: Custom(transport: transport, addr: clone(addr)))
+}
+
+pub fn initial_metrics(rtt_ns: Option[u64], now_ns: u64) -> PathMetrics noalloc {
+    match rtt_ns {
+        Some(r) => PathMetrics(
+            rtt_ns: r,
+            min_rtt_ns: r,
+            rtt_var_ns: 0,
+            has_rtt: true,
+            packets_sent: 0,
+            packets_lost: 0,
+            loss_rate_ppm: 0,
+            consecutive_losses: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            last_activity_ns: now_ns,
+        ),
+        None => PathMetrics(
+            rtt_ns: DEFAULT_INITIAL_RTT_NS,
+            min_rtt_ns: DEFAULT_INITIAL_RTT_NS,
+            rtt_var_ns: 0,
+            has_rtt: false,
+            packets_sent: 0,
+            packets_lost: 0,
+            loss_rate_ppm: 0,
+            consecutive_losses: 0,
+            bytes_sent: 0,
+            bytes_received: 0,
+            last_activity_ns: now_ns,
+        ),
+    }
+}
+
+pub fn default_policy() -> SelectionPolicy noalloc {
+    SelectionPolicy(
+        preference: PreferDirect,
+        ipv6_advantage_ns: DEFAULT_IPV6_RTT_ADVANTAGE_NS,
+        custom_bias_ns: 0,
+        rtt_switch_threshold_ns: DEFAULT_RTT_SWITCH_MIN_NS,
+        good_enough_rtt_ns: DEFAULT_GOOD_ENOUGH_RTT_NS,
+        loss_penalty_ns_per_pct: DEFAULT_LOSS_PENALTY_NS_PER_PCT,
+        degraded_loss_ppm: DEFAULT_DEGRADED_LOSS_PPM,
+        degraded_consecutive_losses: DEFAULT_DEGRADED_CONSECUTIVE_LOSSES,
+        respect_remote_status: true,
+    )
+}
+
+pub fn default_limits() -> PathLimits noalloc {
+    PathLimits(
+        max_paths_per_conn: DEFAULT_MAX_PATHS_PER_CONN,
+        max_non_relay_candidates: DEFAULT_MAX_NON_RELAY_CANDIDATES,
+        max_inactive_non_relay: DEFAULT_MAX_INACTIVE_NON_RELAY,
+        max_total_candidates: DEFAULT_MAX_TOTAL_CANDIDATES,
+        max_local_candidates: DEFAULT_MAX_LOCAL_CANDIDATES,
+        max_remote_nat_candidates: DEFAULT_MAX_REMOTE_NAT_CANDIDATES,
+        max_relay_candidates: DEFAULT_MAX_RELAY_CANDIDATES,
+        max_pending_opens: DEFAULT_MAX_PENDING_OPENS,
+        max_connections: DEFAULT_MAX_CONNECTIONS,
+    )
+}
+
+pub fn default_timings() -> Timings noalloc {
+    Timings(
+        direct_idle_timeout_ns: DEFAULT_DIRECT_IDLE_TIMEOUT_NS,
+        relay_idle_timeout_ns: DEFAULT_RELAY_IDLE_TIMEOUT_NS,
+        conn_idle_timeout_ns: DEFAULT_CONN_IDLE_TIMEOUT_NS,
+        keep_alive_interval_ns: Some(DEFAULT_KEEP_ALIVE_NS),
+        validation_timeout_ns: DEFAULT_VALIDATION_TIMEOUT_NS,
+        holepunch_interval_ns: DEFAULT_HOLEPUNCH_INTERVAL_NS,
+        holepunch_retry_ns: DEFAULT_HOLEPUNCH_RETRY_NS,
+        open_path_retry_ns: DEFAULT_OPEN_PATH_RETRY_NS,
+        upgrade_interval_ns: DEFAULT_UPGRADE_INTERVAL_NS,
+        actor_idle_timeout_ns: DEFAULT_ACTOR_IDLE_TIMEOUT_NS,
+    )
+}
+
+pub fn default_config() -> Config noalloc {
+    Config(
+        policy: default_policy(),
+        limits: default_limits(),
+        timings: default_timings(),
+    )
+}
+
+pub fn validate_policy(p: SelectionPolicy) -> Result[(), PathError] {
+    if p.degraded_loss_ppm > LOSS_PPM_SCALE {
+        return Error(InvalidConfig("degraded_loss_ppm exceeds 1_000_000"))
+    }
+    Ok(())
+}
+
+pub fn validate_config(c: Config) -> Result[(), PathError] {
+    validate_policy(c.policy)?
+    if c.limits.max_paths_per_conn == 0 {
+        return Error(InvalidConfig("max_paths_per_conn must be at least 1"))
+    }
+    if c.limits.max_non_relay_candidates == 0 {
+        return Error(InvalidConfig("max_non_relay_candidates must be at least 1"))
+    }
+    if c.limits.max_inactive_non_relay > c.limits.max_non_relay_candidates {
+        return Error(InvalidConfig("max_inactive_non_relay exceeds max_non_relay_candidates"))
+    }
+    if c.limits.max_total_candidates < c.limits.max_non_relay_candidates {
+        return Error(InvalidConfig("max_total_candidates below max_non_relay_candidates"))
+    }
+    if c.limits.max_connections == 0 {
+        return Error(InvalidConfig("max_connections must be at least 1"))
+    }
+    if c.timings.direct_idle_timeout_ns == 0 || c.timings.relay_idle_timeout_ns == 0 {
+        return Error(InvalidConfig("idle timeouts must be non-zero"))
+    }
+    if c.timings.conn_idle_timeout_ns == 0 {
+        return Error(InvalidConfig("conn_idle_timeout_ns must be non-zero"))
+    }
+    if c.timings.validation_timeout_ns == 0 {
+        return Error(InvalidConfig("validation_timeout_ns must be non-zero"))
+    }
+    if let Some(ka) = c.timings.keep_alive_interval_ns {
+        if ka == 0 {
+            return Error(InvalidConfig("keep_alive_interval_ns must be non-zero when set"))
+        }
+    }
+    Ok(())
+}
+
+pub fn empty_stats() -> ManagerStats noalloc {
+    ManagerStats(
+        conns_added: 0,
+        conns_closed: 0,
+        paths_opened_direct: 0,
+        paths_opened_relay: 0,
+        paths_opened_custom: 0,
+        paths_closed_direct: 0,
+        paths_closed_relay: 0,
+        paths_closed_custom: 0,
+        selection_changes: 0,
+        holepunch_attempts: 0,
+        candidates_pruned: 0,
+        pre_grant_disclosures_blocked: 0,
+        server_opens_blocked: 0,
+        fixed_path_ops_blocked: 0,
+    )
+}

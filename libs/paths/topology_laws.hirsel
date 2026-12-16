@@ -1,0 +1,554 @@
+fn ip4(c: u8, d: u8, port: u16) -> Addr {
+    Addr(ip: V4(10, 0, c, d), port: port)
+}
+
+fn ip6(d: u16, port: u16) -> Addr {
+    Addr(ip: V6(0x2001, 0xdb8, 1, 0, 0, 0, 0, d), port: port)
+}
+
+fn find_action_open(actions: List[paths.Action], conn: paths.ConnId, target: paths.NetworkPath) -> bool {
+    for a in actions {
+        if let OpenPath(conn: c, path: p, ..) = a {
+            if c == conn && p == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn find_action_close_path(
+    actions: List[paths.Action],
+    conn: paths.ConnId,
+    pid: paths.PathId,
+    reason: paths.ClosePathReason,
+) -> bool {
+    for a in actions {
+        if let ClosePath(conn: c, path_id: id, reason: r) = a {
+            if c == conn && id == pid && r == reason {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn find_action_status(
+    actions: List[paths.Action],
+    conn: paths.ConnId,
+    pid: paths.PathId,
+    status: paths.PathStatus,
+) -> bool {
+    for a in actions {
+        if let SetPathStatus(conn: c, path_id: id, status: s) = a {
+            if c == conn && id == pid && s == status {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn find_action_holepunch(actions: List[paths.Action], conn: paths.ConnId) -> bool {
+    for a in actions {
+        if let InitiateHolepunch(conn: c) = a {
+            if c == conn {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn find_action_ping(actions: List[paths.Action], conn: paths.ConnId, pid: paths.PathId) -> bool {
+    for a in actions {
+        if let PingPath(conn: c, path_id: id) = a {
+            if c == conn && id == pid {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn find_action_advertise(actions: List[paths.Action], conn: paths.ConnId, addr: Addr) -> bool {
+    for a in actions {
+        if let AdvertiseLocalCandidate(conn: c, addr: a0) = a {
+            if c == conn && a0 == addr {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn find_action_withdraw(actions: List[paths.Action], conn: paths.ConnId, addr: Addr) -> bool {
+    for a in actions {
+        if let WithdrawLocalCandidate(conn: c, addr: a0) = a {
+            if c == conn && a0 == addr {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn find_action_close_conn(actions: List[paths.Action], conn: paths.ConnId, reason: paths.CloseConnReason) -> bool {
+    for a in actions {
+        if let CloseConnection(conn: c, reason: r) = a {
+            if c == conn && r == reason {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn find_obs_relay_degraded(actions: List[paths.Action], url: String, sig: paths.RelaySignal) -> bool {
+    for a in actions {
+        if let EmitObservation(RelayDegraded(url: u, signal: s)) = a {
+            if u == url && s == sig {
+                return true
+            }
+        }
+    }
+    false
+}
+
+@test
+fn topo_relay_to_direct_idle_fallback_and_return() -> Result[(), ()] {
+    let mut mgr = result.unwrap(paths.new(paths.default_config()))
+    let c1 = paths.conn_id(1)
+    let rpath = paths.relay_path("https://relay.test")
+    let direct1 = paths.ip_path(ip4(1, 20, 4433))
+    let direct2 = paths.ip_path(ip4(1, 21, 4434))
+
+    let a0 = result.unwrap(paths.step(
+        mut mgr,
+        0,
+        ConnectionAdded(
+            conn: c1,
+            side: Client,
+            mode: Multipath(max_paths: 8, nat_traversal: true),
+            initial_path: clone(rpath),
+            initial_rtt_ns: Some(60 * paths.MS_NS),
+            admission: Granted,
+        ),
+    ))
+    assert(paths.selected_path(mgr) == Some(clone(rpath)))
+    assert(find_action_holepunch(a0, c1))
+
+    let a1 = result.unwrap(paths.step(
+        mut mgr,
+        1 * paths.SEC_NS,
+        PathValidated(conn: c1, path_id: PathId(1), path: clone(direct1), rtt_ns: 18 * paths.MS_NS),
+    ))
+    assert(paths.selected_path(mgr) == Some(clone(direct1)))
+    assert(find_action_status(a1, c1, PathId(1), Available))
+    assert(find_action_status(a1, c1, PathId(0), Backup))
+
+    let _ = result.unwrap(paths.step(
+        mut mgr,
+        10 * paths.SEC_NS,
+        PathActivity(conn: c1, path_id: PathId(0), bytes_rx: 40, bytes_tx: 40),
+    ))
+
+    let a_fall = result.unwrap(paths.on_timer(mut mgr, 16 * paths.SEC_NS))
+    assert(find_action_close_path(a_fall, c1, PathId(1), IdleTimeout))
+    assert(paths.selected_path(mgr) == Some(clone(rpath)))
+    assert(find_action_status(a_fall, c1, PathId(0), Available))
+    assert(paths.connection_count(mgr) == 1)
+
+    let a_ret = result.unwrap(paths.step(
+        mut mgr,
+        20 * paths.SEC_NS,
+        PathValidated(conn: c1, path_id: PathId(2), path: clone(direct2), rtt_ns: 14 * paths.MS_NS),
+    ))
+    assert(paths.selected_path(mgr) == Some(clone(direct2)))
+    assert(find_action_status(a_ret, c1, PathId(2), Available))
+    assert(find_action_status(a_ret, c1, PathId(0), Backup))
+    Ok(())
+}
+
+@test
+fn topo_add_faster_link_client_and_server() -> Result[(), ()] {
+    let rpath = paths.relay_path("https://relay.test")
+    let lte_4g = paths.ip_four_tuple(ip4(1, 2, 5000), ip4(2, 2, 5000))
+    let lan_eth1 = paths.ip_four_tuple(ip4(10, 2, 5001), ip4(10, 3, 5001))
+
+    let mut cli = result.unwrap(paths.new(paths.default_config()))
+    let cc = paths.conn_id(1)
+    let _ = result.unwrap(paths.step(
+        mut cli,
+        0,
+        ConnectionAdded(
+            conn: cc,
+            side: Client,
+            mode: Multipath(max_paths: 8, nat_traversal: true),
+            initial_path: clone(rpath),
+            initial_rtt_ns: Some(120 * paths.MS_NS),
+            admission: Granted,
+        ),
+    ))
+    let _ = result.unwrap(paths.step(
+        mut cli,
+        1 * paths.SEC_NS,
+        PathValidated(conn: cc, path_id: PathId(1), path: clone(lte_4g), rtt_ns: 90 * paths.MS_NS),
+    ))
+    assert(paths.selected_path(cli) == Some(clone(lte_4g)))
+
+    let a_lan = result.unwrap(paths.step(
+        mut cli,
+        3 * paths.SEC_NS,
+        PathValidated(conn: cc, path_id: PathId(2), path: clone(lan_eth1), rtt_ns: 6 * paths.MS_NS),
+    ))
+    assert(paths.selected_path(cli) == Some(clone(lan_eth1)))
+    assert(find_action_status(a_lan, cc, PathId(2), Available))
+    assert(find_action_close_path(a_lan, cc, PathId(1), RedundantDirect))
+    assert(!find_action_close_path(a_lan, cc, PathId(0), RedundantDirect))
+
+    let mut srv = result.unwrap(paths.new(paths.default_config()))
+    let cs = paths.conn_id(1)
+    let _ = result.unwrap(paths.step(
+        mut srv,
+        0,
+        ConnectionAdded(
+            conn: cs,
+            side: Server,
+            mode: Multipath(max_paths: 8, nat_traversal: true),
+            initial_path: clone(rpath),
+            initial_rtt_ns: Some(120 * paths.MS_NS),
+            admission: Granted,
+        ),
+    ))
+    let _ = result.unwrap(paths.step(
+        mut srv,
+        1 * paths.SEC_NS,
+        PathValidated(conn: cs, path_id: PathId(1), path: clone(lte_4g), rtt_ns: 90 * paths.MS_NS),
+    ))
+    let s_lan = result.unwrap(paths.step(
+        mut srv,
+        3 * paths.SEC_NS,
+        PathValidated(conn: cs, path_id: PathId(2), path: clone(lan_eth1), rtt_ns: 6 * paths.MS_NS),
+    ))
+    assert(paths.selected_path(srv) == Some(clone(lan_eth1)))
+    assert(find_action_status(s_lan, cs, PathId(2), Available))
+    assert(find_action_status(s_lan, cs, PathId(1), Backup))
+    assert(!find_action_close_path(s_lan, cs, PathId(1), RedundantDirect))
+    Ok(())
+}
+
+@test
+fn topo_hard_nat_replug_to_holepunchable() -> Result[(), ()] {
+    let mut mgr = result.unwrap(paths.new(paths.default_config()))
+    let c1 = paths.conn_id(1)
+    let rpath = paths.relay_path("https://relay.test")
+    let nat_hard_local = ip4(9, 10, 4000)
+    let nat_easy_local = ip4(20, 10, 4000)
+    let peer_direct = paths.ip_four_tuple(nat_easy_local, ip4(30, 5, 4433))
+
+    let mut l1: List[Addr] = list.new()
+    list.push(mut l1, nat_hard_local)
+    let _ = result.unwrap(paths.step(mut mgr, 0, LocalAddrsChanged(addrs: l1)))
+    let _ = result.unwrap(paths.step(
+        mut mgr,
+        0,
+        ConnectionAdded(
+            conn: c1,
+            side: Client,
+            mode: Multipath(max_paths: 8, nat_traversal: true),
+            initial_path: clone(rpath),
+            initial_rtt_ns: Some(50 * paths.MS_NS),
+            admission: Granted,
+        ),
+    ))
+    let _ = result.unwrap(paths.step(
+        mut mgr,
+        100 * paths.MS_NS,
+        HolepunchResult(conn: c1, outcome: Started(remote_addrs: list.new())),
+    ))
+    let _ = result.unwrap(paths.step(
+        mut mgr,
+        200 * paths.MS_NS,
+        PathOpening(conn: c1, path_id: PathId(1), path: paths.ip_path(ip4(30, 5, 4433))),
+    ))
+    let _ = result.unwrap(paths.on_timer(mut mgr, 3 * paths.SEC_NS))
+    assert(paths.selected_path(mgr) == Some(clone(rpath)))
+
+    let mut l2: List[Addr] = list.new()
+    list.push(mut l2, nat_easy_local)
+    let rep_acts = result.unwrap(paths.step(
+        mut mgr,
+        3500 * paths.MS_NS,
+        NetworkReplug(is_major: true, new_local_addrs: Some(l2)),
+    ))
+    assert(find_action_ping(rep_acts, c1, PathId(0)))
+    assert(find_action_withdraw(rep_acts, c1, nat_hard_local))
+    assert(find_action_advertise(rep_acts, c1, nat_easy_local))
+    assert(find_action_holepunch(rep_acts, c1))
+
+    let _ = result.unwrap(paths.step(
+        mut mgr,
+        4 * paths.SEC_NS,
+        PathValidated(conn: c1, path_id: PathId(2), path: clone(peer_direct), rtt_ns: 16 * paths.MS_NS),
+    ))
+    assert(paths.selected_path(mgr) == Some(clone(peer_direct)))
+    Ok(())
+}
+
+@test
+fn topo_uplink_switch_v4_to_v6_and_lan_no_relay() -> Result[(), ()] {
+    let mut mgr = result.unwrap(paths.new(paths.default_config()))
+    let c1 = paths.conn_id(1)
+    let rpath = paths.relay_path("https://relay.test")
+    let loc_v4 = ip4(1, 5, 5000)
+    let loc_v6 = ip6(5, 5000)
+    let path_v4 = paths.ip_four_tuple(loc_v4, ip4(2, 5, 5000))
+    let path_v6 = paths.ip_four_tuple(loc_v6, ip6(9, 5000))
+
+    let mut l4: List[Addr] = list.new()
+    list.push(mut l4, loc_v4)
+    let _ = result.unwrap(paths.step(mut mgr, 0, LocalAddrsChanged(addrs: l4)))
+    let _ = result.unwrap(paths.step(
+        mut mgr,
+        0,
+        ConnectionAdded(
+            conn: c1,
+            side: Client,
+            mode: Multipath(max_paths: 8, nat_traversal: true),
+            initial_path: clone(rpath),
+            initial_rtt_ns: Some(70 * paths.MS_NS),
+            admission: Granted,
+        ),
+    ))
+    let _ = result.unwrap(paths.step(
+        mut mgr,
+        1 * paths.SEC_NS,
+        PathValidated(conn: c1, path_id: PathId(1), path: clone(path_v4), rtt_ns: 20 * paths.MS_NS),
+    ))
+    assert(paths.selected_path(mgr) == Some(clone(path_v4)))
+
+    let mut l6: List[Addr] = list.new()
+    list.push(mut l6, loc_v6)
+    let replug = result.unwrap(paths.step(
+        mut mgr,
+        2 * paths.SEC_NS,
+        NetworkReplug(is_major: true, new_local_addrs: Some(l6)),
+    ))
+    assert(find_action_ping(replug, c1, PathId(1)))
+    assert(find_action_withdraw(replug, c1, loc_v4))
+    assert(find_action_advertise(replug, c1, loc_v6))
+    assert(find_action_holepunch(replug, c1))
+
+    let _ = result.unwrap(paths.step(
+        mut mgr,
+        2500 * paths.MS_NS,
+        PacketLoss(
+            conn: c1,
+            path_id: PathId(1),
+            packets_lost: 6,
+            packets_sent: 10,
+            loss_rate_ppm: 600000,
+            consecutive_losses: 6,
+        ),
+    ))
+    let v6_acts = result.unwrap(paths.step(
+        mut mgr,
+        2600 * paths.MS_NS,
+        PathValidated(conn: c1, path_id: PathId(2), path: clone(path_v6), rtt_ns: 18 * paths.MS_NS),
+    ))
+    assert(paths.selected_path(mgr) == Some(clone(path_v6)))
+    assert(find_action_close_path(v6_acts, c1, PathId(1), RedundantDirect))
+
+    let mut cfg_lan = paths.default_config()
+    cfg_lan.policy.preference = DirectOnly
+    let mut lan = result.unwrap(paths.new(cfg_lan))
+    let c_lan = paths.conn_id(1)
+    let a = ip4(10, 1, 7000)
+    let b = ip4(20, 1, 7000)
+    let c = ip4(30, 1, 7000)
+
+    let mut la: List[Addr] = list.new()
+    list.push(mut la, a)
+    let _ = result.unwrap(paths.step(mut lan, 0, LocalAddrsChanged(addrs: la)))
+    let _ = result.unwrap(paths.step(
+        mut lan,
+        0,
+        ConnectionAdded(
+            conn: c_lan,
+            side: Client,
+            mode: Multipath(max_paths: 8, nat_traversal: true),
+            initial_path: paths.ip_four_tuple(a, ip4(10, 2, 7000)),
+            initial_rtt_ns: Some(5 * paths.MS_NS),
+            admission: Granted,
+        ),
+    ))
+    let mut lb: List[Addr] = list.new()
+    list.push(mut lb, b)
+    let sw_b = result.unwrap(paths.step(mut lan, 1 * paths.SEC_NS, NetworkReplug(is_major: true, new_local_addrs: Some(clone(lb)))))
+    assert(find_action_withdraw(sw_b, c_lan, a))
+    assert(find_action_advertise(sw_b, c_lan, b))
+    assert(paths.advertised_candidates(lan, c_lan) == lb)
+
+    let mut lc: List[Addr] = list.new()
+    list.push(mut lc, c)
+    let sw_c = result.unwrap(paths.step(mut lan, 2 * paths.SEC_NS, NetworkReplug(is_major: true, new_local_addrs: Some(clone(lc)))))
+    assert(find_action_withdraw(sw_c, c_lan, b))
+    assert(find_action_advertise(sw_c, c_lan, c))
+    assert(paths.advertised_candidates(lan, c_lan) == lc)
+    Ok(())
+}
+
+@test
+fn topo_relay_restart_and_endpoint_gone() -> Result[(), ()] {
+    let url = "https://relay.test"
+    let rpath = paths.relay_path(url)
+
+    let mut cfg30 = paths.default_config()
+    cfg30.timings.conn_idle_timeout_ns = 30 * paths.SEC_NS
+    let mut m30 = result.unwrap(paths.new(cfg30))
+    let c1 = paths.conn_id(1)
+    let _ = result.unwrap(paths.step(
+        mut m30,
+        0,
+        ConnectionAdded(
+            conn: c1,
+            side: Client,
+            mode: FixedPath,
+            initial_path: clone(rpath),
+            initial_rtt_ns: Some(40 * paths.MS_NS),
+            admission: Granted,
+        ),
+    ))
+    let r_sig: paths.RelaySignal = Restarting(reconnect_in_ms: 2000, try_for_ms: 10000)
+    let d_acts = result.unwrap(paths.step(mut m30, 5 * paths.SEC_NS, RelayEvent(url: clone(url), signal: r_sig)))
+    assert(find_obs_relay_degraded(d_acts, url, r_sig))
+    let _ = result.unwrap(paths.on_timer(mut m30, 15 * paths.SEC_NS))
+    assert(paths.connection_count(m30) == 1)
+    let _ = result.unwrap(paths.step(mut m30, 16 * paths.SEC_NS, RelayEvent(url: clone(url), signal: Connected)))
+    let _ = result.unwrap(paths.step(mut m30, 16 * paths.SEC_NS, PathActivity(conn: c1, path_id: PathId(0), bytes_rx: 64, bytes_tx: 64)))
+    assert(paths.selected_path(m30) == Some(clone(rpath)))
+
+    let mut cfg10 = paths.default_config()
+    cfg10.timings.conn_idle_timeout_ns = 10 * paths.SEC_NS
+    let mut m10 = result.unwrap(paths.new(cfg10))
+    let _ = result.unwrap(paths.step(
+        mut m10,
+        0,
+        ConnectionAdded(
+            conn: c1,
+            side: Client,
+            mode: FixedPath,
+            initial_path: clone(rpath),
+            initial_rtt_ns: Some(40 * paths.MS_NS),
+            admission: Granted,
+        ),
+    ))
+    let _ = result.unwrap(paths.step(mut m10, 1 * paths.SEC_NS, RelayEvent(url: clone(url), signal: Disconnected)))
+    let exp = result.unwrap(paths.on_timer(mut m10, 12 * paths.SEC_NS))
+    assert(find_action_close_conn(exp, c1, IdleTimeout))
+    assert(paths.connection_count(m10) == 0)
+
+    let mut m_gone = result.unwrap(paths.new(paths.default_config()))
+    let _ = result.unwrap(paths.step(
+        mut m_gone,
+        0,
+        ConnectionAdded(
+            conn: c1,
+            side: Client,
+            mode: Multipath(max_paths: 8, nat_traversal: true),
+            initial_path: clone(rpath),
+            initial_rtt_ns: Some(40 * paths.MS_NS),
+            admission: Granted,
+        ),
+    ))
+    let gone_acts = result.unwrap(paths.step(
+        mut m_gone,
+        1 * paths.SEC_NS,
+        RelayEvent(url: clone(url), signal: EndpointGone),
+    ))
+    assert(find_obs_relay_degraded(gone_acts, url, EndpointGone))
+    assert(find_action_close_path(gone_acts, c1, PathId(0), RelayEndpointGone))
+    assert(paths.selected_path(m_gone) == None)
+    Ok(())
+}
+
+@test
+fn topo_degradation_ladder_and_multi_connection_propagation() -> Result[(), ()] {
+    let mut mgr = result.unwrap(paths.new(paths.default_config()))
+    let c1 = paths.conn_id(1)
+    let c2 = paths.conn_id(2)
+    let rpath = paths.relay_path("https://relay.test")
+    let direct = paths.ip_path(ip4(5, 5, 4433))
+
+    let _ = result.unwrap(paths.step(
+        mut mgr,
+        0,
+        ConnectionAdded(
+            conn: c1,
+            side: Client,
+            mode: Multipath(max_paths: 8, nat_traversal: true),
+            initial_path: clone(rpath),
+            initial_rtt_ns: Some(60 * paths.MS_NS),
+            admission: Granted,
+        ),
+    ))
+    let _ = result.unwrap(paths.step(
+        mut mgr,
+        100 * paths.MS_NS,
+        ConnectionAdded(
+            conn: c2,
+            side: Client,
+            mode: Multipath(max_paths: 8, nat_traversal: true),
+            initial_path: clone(rpath),
+            initial_rtt_ns: Some(60 * paths.MS_NS),
+            admission: Granted,
+        ),
+    ))
+
+    let prop = result.unwrap(paths.step(
+        mut mgr,
+        1 * paths.SEC_NS,
+        PathValidated(conn: c1, path_id: PathId(1), path: clone(direct), rtt_ns: 16 * paths.MS_NS),
+    ))
+    assert(paths.selected_path(mgr) == Some(clone(direct)))
+    assert(find_action_open(prop, c2, direct))
+
+    let _ = result.unwrap(paths.step(
+        mut mgr,
+        1200 * paths.MS_NS,
+        PathValidated(conn: c2, path_id: PathId(1), path: clone(direct), rtt_ns: 16 * paths.MS_NS),
+    ))
+
+    let _ = result.unwrap(paths.step(mut mgr, 2 * paths.SEC_NS, RttSample(conn: c1, path_id: PathId(1), rtt_ns: 90 * paths.MS_NS, rtt_var_ns: 15 * paths.MS_NS)))
+    let _ = result.unwrap(paths.step(mut mgr, 2 * paths.SEC_NS, RttSample(conn: c2, path_id: PathId(1), rtt_ns: 90 * paths.MS_NS, rtt_var_ns: 15 * paths.MS_NS)))
+    let _ = result.unwrap(paths.step(mut mgr, 2100 * paths.MS_NS, PacketLoss(conn: c1, path_id: PathId(1), packets_lost: 2, packets_sent: 100, loss_rate_ppm: 20000, consecutive_losses: 1)))
+    let _ = result.unwrap(paths.step(mut mgr, 2100 * paths.MS_NS, PacketLoss(conn: c2, path_id: PathId(1), packets_lost: 2, packets_sent: 100, loss_rate_ppm: 20000, consecutive_losses: 1)))
+    assert(paths.selected_path(mgr) == Some(clone(direct)))
+
+    let _ = result.unwrap(paths.step(mut mgr, 3 * paths.SEC_NS, RttSample(conn: c1, path_id: PathId(1), rtt_ns: 450 * paths.MS_NS, rtt_var_ns: 80 * paths.MS_NS)))
+    let _ = result.unwrap(paths.step(mut mgr, 3 * paths.SEC_NS, RttSample(conn: c2, path_id: PathId(1), rtt_ns: 450 * paths.MS_NS, rtt_var_ns: 80 * paths.MS_NS)))
+    let _ = result.unwrap(paths.step(mut mgr, 3100 * paths.MS_NS, PacketLoss(conn: c1, path_id: PathId(1), packets_lost: 12, packets_sent: 100, loss_rate_ppm: 120000, consecutive_losses: 5)))
+    let deg_acts = result.unwrap(paths.step(mut mgr, 3100 * paths.MS_NS, PacketLoss(conn: c2, path_id: PathId(1), packets_lost: 12, packets_sent: 100, loss_rate_ppm: 120000, consecutive_losses: 5)))
+    assert(find_action_ping(deg_acts, c2, PathId(1)))
+    assert(paths.selected_path(mgr) == Some(clone(rpath)))
+
+    let _ = result.unwrap(paths.step(mut mgr, 4 * paths.SEC_NS, PathAbandoned(conn: c1, path_id: PathId(1), reason: NetworkError)))
+    let mut still_open = false
+    for snap in paths.remote_candidates(mgr) {
+        if snap.addr == direct.remote && snap.usability == Open {
+            still_open = true
+        }
+    }
+    assert(still_open)
+
+    let _ = result.unwrap(paths.step(mut mgr, 5 * paths.SEC_NS, PathAbandoned(conn: c2, path_id: PathId(1), reason: NetworkError)))
+    let mut now_inactive = false
+    for snap in paths.remote_candidates(mgr) {
+        if snap.addr == direct.remote && snap.usability == Inactive(closed_at_ns: 5 * paths.SEC_NS) {
+            now_inactive = true
+        }
+    }
+    assert(now_inactive)
+    Ok(())
+}
