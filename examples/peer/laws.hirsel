@@ -1,0 +1,149 @@
+// The peer's input rules. Ids come from RFC 8032 section 7.1 (test 1's public key) and the
+// Ed25519 small-order and non-canonical encodings; addresses from RFC 4291 text forms.
+
+const RFC8032_KEY: String = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+
+fn text(s: String) -> Bytes {
+    string.into_bytes(string.from(s))
+}
+
+fn args(xs: List[String]) -> Result[cli.Mode, cli.UsageError] {
+    cli.parse(xs)
+}
+
+@test
+fn modes_take_explicit_addresses() -> Result[(), ()] {
+    let Ok(Listen(bind: b)) = args(["listen", "127.0.0.1:0"]) else {
+        fail("listen with an ephemeral bind port")
+    }
+    assert(b.port == 0 && b.ip == V4(127, 0, 0, 1))
+    let Ok(Connect(bind: b, to: t)) = args(["connect", "[::]:0", "[::1]:7000"]) else {
+        fail("connect over IPv6")
+    }
+    assert(b.port == 0 && t.port == 7000 && t.ip == V6(0, 0, 0, 0, 0, 0, 0, 1))
+    Ok(())
+}
+
+@test
+fn malformed_command_lines_are_refused() -> Result[(), ()] {
+    assert(args([]) == Error(Missing("mode")))
+    assert(args(["serve", "127.0.0.1:1"]) == Error(UnknownMode))
+    assert(args(["listen"]) == Error(Missing("bind")))
+    assert(args(["connect", "127.0.0.1:0"]) == Error(Missing("peer")))
+    assert(args(["listen", "127.0.0.1:1", "x"]) == Error(Extra(2)))
+    assert(args(["connect", "127.0.0.1:0", "127.0.0.1:1", "x"]) == Error(Extra(3)))
+    // A host name is never resolved: no lookup leaves the lab.
+    assert(
+        args(["connect", "127.0.0.1:0", "localhost:7000"]) == Error(BadAddr(which: "peer", at: 0)),
+    )
+    assert(args(["listen", "127.0.0.1:65536"]) == Error(BadAddr(which: "bind", at: 14)))
+    assert(args(["listen", "127.0.0.1"]) == Error(BadAddr(which: "bind", at: 9)))
+    assert(args(["connect", "127.0.0.1:0", "127.0.0.1:0"]) == Error(ZeroPort("peer")))
+    assert(args(["connect", "0.0.0.0:0", "0.0.0.0:7000"]) == Error(Unspecified("peer")))
+    assert(args(["connect", "[::]:0", "[::]:7000"]) == Error(Unspecified("peer")))
+    assert(args(["connect", "0.0.0.0:0", "[::1]:7000"]) == Error(Families))
+    Ok(())
+}
+
+@test
+fn ids_round_trip_as_lower_hex() -> Result[(), ()] {
+    let Ok(id) = cli.parse_id(text(RFC8032_KEY)) else {
+        fail("RFC 8032 test 1 key")
+    }
+    assert(list.len(id) == 32 && id[0] == 0xd7 && id[31] == 0x1a)
+    assert(cli.id_text(id) == RFC8032_KEY)
+    Ok(())
+}
+
+@test
+fn malformed_ids_are_refused() -> Result[(), ()] {
+    // Upstream parses 64-character ids as lower-case hex only.
+    assert(
+        cli.parse_id(text("D75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+            == Error(NotHex(0)),
+    )
+    assert(
+        cli.parse_id(text("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511g"))
+            == Error(NotHex(63)),
+    )
+    assert(
+        cli.parse_id(text("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511"))
+            == Error(Length(63)),
+    )
+    assert(
+        cli.parse_id(text("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a0"))
+            == Error(Length(65)),
+    )
+    assert(cli.parse_id(text("")) == Error(Length(0)))
+    // y = 0, the identity (y = 1), and y = p - 1 have small order; y = p is non-canonical.
+    assert(
+        cli.parse_id(text("0000000000000000000000000000000000000000000000000000000000000000"))
+            == Error(WeakKey),
+    )
+    assert(
+        cli.parse_id(text("0100000000000000000000000000000000000000000000000000000000000000"))
+            == Error(WeakKey),
+    )
+    assert(
+        cli.parse_id(text("ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+            == Error(WeakKey),
+    )
+    assert(
+        cli.parse_id(text("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+            == Error(WeakKey),
+    )
+    assert(
+        cli.parse_id(text("26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"))
+            == Error(WeakKey),
+    )
+    Ok(())
+}
+
+@test
+fn the_id_line_is_one_bounded_line() -> Result[(), ()] {
+    let mut line = text(RFC8032_KEY)
+    assert(cli.id_line(line, false) == Ok(None))
+    assert(cli.id_line(line, true) == Ok(Some(64)))
+    list.push(mut line, b'\n')
+    assert(cli.id_line(line, false) == Ok(Some(64)))
+    let mut crlf = text(RFC8032_KEY)
+    list.push(mut crlf, b'\r')
+    list.push(mut crlf, b'\n')
+    assert(cli.id_line(crlf, false) == Ok(Some(64)))
+    list.push(mut line, b'x')
+    assert(cli.id_line(line, false) == Error(Trailing))
+    assert(cli.id_line(b"\n", false) == Error(Empty))
+    assert(cli.id_line(b"\r\n", false) == Error(Empty))
+    assert(cli.id_line(b"", true) == Error(Empty))
+    // Without a newline the read stops at LINE_LIMIT bytes instead of waiting for more.
+    let mut long: Bytes = list.new()
+    for _ in 0u64 .. cli.LINE_LIMIT - 1 {
+        list.push(mut long, b'a')
+    }
+    assert(cli.id_line(long, false) == Ok(None))
+    list.push(mut long, b'a')
+    assert(cli.id_line(long, false) == Error(TooLong))
+    Ok(())
+}
+
+@test
+fn the_echo_must_match_exactly() -> Result[(), ()] {
+    let sent = text(cli.MESSAGE)
+    assert(cli.check_echo(sent, text("Hello, world!")) == Ok(()))
+    assert(cli.check_echo(sent, text("Hello, world")) == Error(Short(12)))
+    assert(cli.check_echo(sent, text("Hello, world!!")) == Error(Long(14)))
+    assert(cli.check_echo(sent, text("Hello, World!")) == Error(Differs(7)))
+    assert(cli.check_echo(sent, b"") == Error(Short(0)))
+    assert(cli.check_echo(b"", b"") == Ok(()))
+    Ok(())
+}
+
+@test
+fn reads_stop_at_their_limit() -> Result[(), ()] {
+    let mut into: Bytes = list.new()
+    assert(cli.bounded_append(mut into, b"abc", 4))
+    assert(cli.bounded_append(mut into, b"d", 4))
+    assert(!cli.bounded_append(mut into, b"e", 4))
+    assert(into == b"abcd")
+    Ok(())
+}

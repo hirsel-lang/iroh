@@ -1,0 +1,559 @@
+// A direct echo peer on explicit UDP addresses. It speaks the upstream echo example's
+// protocol, so either side can face a stock peer:
+//   listen BIND         admits only the peer id read on stdin, accepts its first
+//                       bidirectional stream, echoes it through FIN and waits for the
+//                       peer's close.
+//   connect BIND PEER   dials PEER expecting the id read on stdin, sends MESSAGE with FIN,
+//                       reads the reply through FIN and checks it, closes and drains.
+// stdout carries the fresh endpoint id, then the bound address. Progress and errors go to
+// stderr. The private key never leaves the endpoint.
+const SECOND: u64 = 1000000000
+
+/// How long stdin may take to supply the peer id.
+const ID_WAIT: u64 = 300 * SECOND
+
+/// How long the listener waits for the admitted peer to connect.
+const ACCEPT_WAIT: u64 = 300 * SECOND
+
+/// How long a handshake plus one echo may take once dialed or accepted.
+const EXCHANGE_WAIT: u64 = 30 * SECOND
+
+/// How long a finished endpoint keeps answering with its close before exit.
+const DRAIN_WAIT: u64 = SECOND
+
+/// The longest single wait inside the packet loop.
+const TICK: u64 = 100000000
+
+const CHUNK: u64 = 4096
+
+/// The application close codes: 0 after a checked echo, 1 when this side refuses.
+const DONE: u64 = 0
+
+const REFUSED: u64 = 1
+
+type Failure = Failure(String)
+
+fn say(err: Stderr, text: String) waits {
+    let _ = stderr.write_line(err, text)
+}
+
+fn closed_reason(reason: quic.CloseReason) -> String {
+    match reason {
+        Transport(code: code, frame: frame) => "transport error \(code) in frame \(frame)",
+        Application(code: code) => "application close \(code)",
+        Idle => "idle timeout",
+        Reset => "stateless reset",
+        Refused(r) => match r {
+            Version => "refused: version",
+            Alpn => "refused: ALPN",
+            Pin => "refused: peer key",
+            Limit(n) => "refused: limit \(n)",
+            Token => "refused: token",
+            Certificate => "refused: certificate",
+        },
+    }
+}
+
+fn words(a: Args) -> List[String] {
+    let n = args.len(a)
+    let mut out: List[String] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut out, string.from(option.unwrap(args.get(a, i))))
+    }
+    take out
+}
+
+/// Reads the peer id as one bounded line. The buffer never grows past LINE_LIMIT + 1, and a
+/// line that is not a usable id is refused.
+fn read_peer(input: Stdin, clock: Clock) -> Result[Bytes, Failure] waits {
+    let deadline = host.mono_ns(clock) + ID_WAIT
+    let mut buf: Bytes = list.with_capacity(cli.LINE_LIMIT + 1)
+    let mut eof = false
+    while true {
+        match cli.id_line(buf, eof) {
+            Ok(Some(n)) => {
+                return match cli.parse_id(clone(list.slice(buf, 0, n))) {
+                    Ok(id) => Ok(take id),
+                    Error(e) => Error(Failure(cli.id_error_text(e))),
+                }
+            },
+            Ok(None) => (),
+            Error(e) => return Error(Failure(cli.line_error_text(e))),
+        }
+        match stdin.read(input, mut buf, At(clock, deadline)) {
+            Ok(0) => {
+                eof = true
+            },
+            Ok(_) => (),
+            Error(TimedOut) => return Error(Failure("no peer id on stdin within 300 s")),
+            Error(_) => return Error(Failure("stdin could not be read")),
+        }
+    }
+    Error(Failure("no peer id on stdin"))
+}
+
+fn bind(n: Net, at: Addr) -> Result[(UdpSocket, Addr), Failure] waits {
+    match host.udp_bind(
+        n,
+        at,
+        UdpOptions(slots: 64, slot_bytes: 2048, recv_bytes: 0, send_bytes: 0),
+    ) {
+        Ok((take socket, bound)) => Ok((take socket, bound)),
+        Error(e) => {
+            let mut line = string.from("cannot bind UDP: ")
+            std.net.push_error(mut line, e, UdpBind, at)
+            Error(Failure(take line))
+        },
+    }
+}
+
+/// One pass of the packet loop, waiting at most TICK and never past `deadline`. A socket
+/// error is reported once and the loop carries on: the deadline bounds a peer that never
+/// answers.
+fn step(
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut socket: UdpSocket,
+    mut events: List[quic.Event],
+    deadline: u64,
+    mut warned: bool,
+    err: Stderr,
+) waits {
+    list.clear(mut events)
+    let until = order.min(deadline, host.mono_ns(clock) + TICK)
+    if let Error(_) = iroh.drive(mut e, clock, mut socket, mut events, until) {
+        if !warned {
+            say(err, "socket error; still waiting")
+            warned = true
+        }
+    }
+}
+
+/// Keeps the endpoint answering for DRAIN_WAIT so a close it queued reaches the peer, and a
+/// retransmission from the peer meets the close again.
+fn drain(mut e: iroh.Endpoint, clock: Clock, mut socket: UdpSocket, err: Stderr) waits {
+    let mut events: List[quic.Event] = list.new()
+    let mut warned = true
+    let deadline = host.mono_ns(clock) + DRAIN_WAIT
+    while host.mono_ns(clock) < deadline {
+        step(mut e, clock, mut socket, mut events, deadline, mut warned, err)
+    }
+}
+
+/// Reads what has arrived on `s` into `into`, refusing past `limit`. Ok(true) at FIN.
+fn read_stream(
+    mut e: iroh.Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    mut buf: Bytes,
+    mut into: Bytes,
+    limit: u64,
+) -> Result[bool, Failure] {
+    while true {
+        list.clear(mut buf)
+        let fin = match iroh.read(mut e, c, s, mut buf) {
+            Ok(f) => f,
+            Error(_) => return Error(Failure("the stream could not be read")),
+        }
+        if !cli.bounded_append(mut into, buf, limit) {
+            return Error(Failure("the stream carries more than \(limit) bytes"))
+        }
+        if fin {
+            return Ok(true)
+        }
+        if list.len(buf) == 0 {
+            return Ok(false)
+        }
+    }
+    Ok(false)
+}
+
+/// Queues what the stream accepts of `data[sent..]` with FIN on the last byte. True once
+/// every byte and the FIN are queued.
+fn write_rest(
+    mut e: iroh.Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    data: Bytes,
+    mut sent: u64,
+) -> Result[bool, Failure] {
+    let size = list.len(data)
+    while true {
+        let at = sent
+        let end = order.min(size, at + CHUNK)
+        let n = match iroh.write(mut e, c, s, list.slice(data, at, end), end == size) {
+            Ok(n) => n,
+            Error(_) => return Error(Failure("the stream could not be written")),
+        }
+        sent = at + n
+        if n < end - at {
+            return Ok(false)
+        }
+        if end == size {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
+/// Takes the admitted peer's first stream as the request and reads it, ignoring any other
+/// stream as the upstream server does. Early data is refused: the profile offers none.
+fn on_request(
+    mut e: iroh.Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    early: bool,
+    mut stream: Option[quic.StreamId],
+    mut received: bool,
+    mut buf: Bytes,
+    mut request: Bytes,
+) -> Result[(), Failure] {
+    if early {
+        return Error(Failure("the peer sent early data"))
+    }
+    if stream == None {
+        stream = Some(s)
+    }
+    if stream != Some(s) || received {
+        return Ok(())
+    }
+    received = read_stream(mut e, c, s, mut buf, mut request, cli.ECHO_LIMIT)?
+    Ok(())
+}
+
+/// The listener: one admitted peer, one echoed stream, then the peer's close.
+fn serve(
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut socket: UdpSocket,
+    peer: Bytes,
+    err: Stderr,
+) -> Result[(), Failure] waits {
+    if let Error(_) = iroh.allow(mut e, peer) {
+        return Error(Failure("the endpoint refused the peer id as an inbound grant"))
+    }
+    say(err, "waiting for \(cli.id_text(peer))")
+    let mut events: List[quic.Event] = list.new()
+    let mut buf: Bytes = list.with_capacity(CHUNK)
+    let mut warned = false
+    let mut deadline = host.mono_ns(clock) + ACCEPT_WAIT
+    let mut conn: Option[quic.ConnectionHandle] = None
+    let mut stream: Option[quic.StreamId] = None
+    let mut request: Bytes = list.new()
+    let mut received = false
+    let mut sent: u64 = 0
+    let mut queued = false
+    let mut acked = false
+    while true {
+        step(mut e, clock, mut socket, mut events, deadline, mut warned, err)
+        for event in events {
+            match event {
+                Connected(c: c, alpn: alpn) => {
+                    if let Some(_) = conn {
+                        iroh.close(mut e, c, REFUSED)
+                        say(err, "refused a second connection")
+                        continue
+                    }
+                    if alpn != cli.ALPN {
+                        iroh.close(mut e, c, REFUSED)
+                        return Error(Failure("the transport admitted ALPN \(alpn)"))
+                    }
+                    match iroh.peer(e, c) {
+                        Some(p) => if p != peer {
+                            iroh.close(mut e, c, REFUSED)
+                            return Error(Failure(
+                                "the transport admitted another peer, \(cli.id_text(p))",
+                            ))
+                        },
+                        None => {
+                            iroh.close(mut e, c, REFUSED)
+                            return Error(Failure("the transport admitted a peer without a key"))
+                        },
+                    }
+                    conn = Some(c)
+                    deadline = host.mono_ns(clock) + EXCHANGE_WAIT
+                    say(err, "accepted \(cli.id_text(peer))")
+                },
+                Opened(c: c, s: s, early_data: early) => if conn == Some(c) {
+                    if let Error(
+                        f,
+                    ) = on_request(
+                        mut e,
+                        c,
+                        s,
+                        early,
+                        mut stream,
+                        mut received,
+                        mut buf,
+                        mut request,
+                    ) {
+                        iroh.close(mut e, c, REFUSED)
+                        return Error(f)
+                    }
+                },
+                Readable(c: c, s: s, early_data: early) => if conn == Some(c) {
+                    if let Error(
+                        f,
+                    ) = on_request(
+                        mut e,
+                        c,
+                        s,
+                        early,
+                        mut stream,
+                        mut received,
+                        mut buf,
+                        mut request,
+                    ) {
+                        iroh.close(mut e, c, REFUSED)
+                        return Error(f)
+                    }
+                },
+                Acked(c, s) => if conn == Some(c) && stream == Some(s) && queued {
+                    acked = true
+                    say(err, "the peer acknowledged the echo and its FIN")
+                },
+                Reset(c: c, s: s, code: code, ..) => if conn == Some(c) && stream == Some(s) {
+                    iroh.close(mut e, c, REFUSED)
+                    return Error(Failure("the peer reset the stream with code \(code)"))
+                },
+                Stopped(c: c, s: s, code: code, ..) => if conn == Some(c) && stream == Some(s) {
+                    iroh.close(mut e, c, REFUSED)
+                    return Error(Failure("the peer stopped the echo with code \(code)"))
+                },
+                // The peer's ACK of the FIN may share a packet with its close and go unreported,
+                // so success is a close with code 0 after the whole echo and FIN were queued.
+                Closed(c, reason) => if conn == Some(c) {
+                    if !queued {
+                        return Error(Failure(
+                            "the connection closed before the echo was sent: \(closed_reason(reason))",
+                        ))
+                    }
+                    if let Application(code: 0) = reason {
+                        let ack = if acked {
+                            "acknowledged"
+                        } else {
+                            "sent"
+                        }
+                        say(
+                            err, "echoed \(list.len(request)) bytes (\(ack)); the peer closed with code 0",
+                        )
+                        return Ok(())
+                    }
+                    return Error(Failure("the connection ended with \(closed_reason(reason))"))
+                },
+                _ => (),
+            }
+        }
+        if received && !queued {
+            let Some(c) = conn else {
+                continue
+            }
+            let Some(s) = stream else {
+                continue
+            }
+            match write_rest(mut e, c, s, request, mut sent) {
+                Ok(done) => {
+                    queued = done
+                },
+                Error(f) => {
+                    iroh.close(mut e, c, REFUSED)
+                    return Error(f)
+                },
+            }
+        }
+        if host.mono_ns(clock) >= deadline {
+            return match conn {
+                None => Error(Failure("the peer did not connect within 300 s")),
+                Some(c) => {
+                    iroh.close(mut e, c, REFUSED)
+                    Error(Failure("the echo did not finish within 30 s"))
+                },
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The dialer: one stream carrying MESSAGE, its echo checked through FIN.
+fn exchange(
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut socket: UdpSocket,
+    to: Addr,
+    peer: Bytes,
+    err: Stderr,
+) -> Result[(), Failure] waits {
+    let c = match iroh.dial(mut e, host.mono_ns(clock), to, peer) {
+        Ok(c) => c,
+        Error(_) => return Error(Failure("the endpoint could not dial \(cli.addr_text(to))")),
+    }
+    say(err, "dialing \(cli.addr_text(to))")
+    let request = string.into_bytes(string.from(cli.MESSAGE))
+    let mut events: List[quic.Event] = list.new()
+    let mut buf: Bytes = list.with_capacity(CHUNK)
+    let mut warned = false
+    let deadline = host.mono_ns(clock) + EXCHANGE_WAIT
+    let mut connected = false
+    let mut stream: Option[quic.StreamId] = None
+    let mut sent: u64 = 0
+    let mut queued = false
+    let mut reply: Bytes = list.new()
+    while true {
+        step(mut e, clock, mut socket, mut events, deadline, mut warned, err)
+        for event in events {
+            match event {
+                Connected(c: rc, alpn: alpn) => if rc == c {
+                    if alpn != cli.ALPN {
+                        iroh.close(mut e, c, REFUSED)
+                        return Error(Failure("the connection negotiated ALPN \(alpn)"))
+                    }
+                    let matched = match iroh.peer(e, c) {
+                        Some(p) => p == peer,
+                        None => false,
+                    }
+                    if !matched {
+                        iroh.close(mut e, c, REFUSED)
+                        return Error(Failure("the connected peer is not the expected id"))
+                    }
+                    connected = true
+                    say(err, "connected to \(cli.id_text(peer))")
+                    match iroh.open(mut e, c, true) {
+                        Ok(s) => {
+                            stream = Some(s)
+                        },
+                        Error(_) => {
+                            iroh.close(mut e, c, REFUSED)
+                            return Error(Failure("the peer allows no bidirectional stream"))
+                        },
+                    }
+                },
+                Readable(c: rc, s: s, ..) => if rc == c && stream == Some(s) {
+                    match read_stream(mut e, c, s, mut buf, mut reply, cli.REPLY_LIMIT) {
+                        Ok(true) => {
+                            if let Error(x) = cli.check_echo(request, reply) {
+                                iroh.close(mut e, c, REFUSED)
+                                return Error(Failure(cli.echo_error_text(x)))
+                            }
+                            say(err, "the echo matched \(list.len(reply)) bytes through FIN")
+                            iroh.close(mut e, c, DONE)
+                            return Ok(())
+                        },
+                        Ok(false) => (),
+                        Error(f) => {
+                            iroh.close(mut e, c, REFUSED)
+                            return Error(f)
+                        },
+                    }
+                },
+                Reset(c: rc, s: s, code: code, ..) => if rc == c && stream == Some(s) {
+                    iroh.close(mut e, c, REFUSED)
+                    return Error(Failure("the peer reset the stream with code \(code)"))
+                },
+                Stopped(c: rc, s: s, code: code, ..) => if rc == c && stream == Some(s) {
+                    iroh.close(mut e, c, REFUSED)
+                    return Error(Failure("the peer stopped reading with code \(code)"))
+                },
+                Closed(rc, reason) => if rc == c {
+                    return Error(Failure(
+                        "the connection closed before the echo: \(closed_reason(reason))",
+                    ))
+                },
+                _ => (),
+            }
+        }
+        if let Some(s) = stream {
+            if !queued {
+                match write_rest(mut e, c, s, request, mut sent) {
+                    Ok(done) => {
+                        queued = done
+                    },
+                    Error(f) => {
+                        iroh.close(mut e, c, REFUSED)
+                        return Error(f)
+                    },
+                }
+            }
+        }
+        if host.mono_ns(clock) >= deadline {
+            iroh.close(mut e, c, REFUSED)
+            return Error(Failure(
+                if connected {
+                    "the echo did not arrive within 30 s"
+                } else {
+                    "no handshake with the peer within 30 s"
+                },
+            ))
+        }
+    }
+    Ok(())
+}
+
+pub fn main(
+    a: Args,
+    n: Net,
+    clock: Clock,
+    r: Random,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let mode = match cli.parse(words(a)) {
+        Ok(m) => m,
+        Error(u) => {
+            say(err, cli.usage_text(u))
+            say(err, cli.USAGE)
+            return Error(Exit(status: 2))
+        },
+    }
+    let at = match mode {
+        Listen(bind: b) => b,
+        Connect(bind: b, ..) => b,
+    }
+    let mut local = at
+    let mut socket = match bind(n, at) {
+        Ok((take s, bound)) => {
+            local = bound
+            take s
+        },
+        Error(Failure(text)) => {
+            say(err, text)
+            return Error(Exit(status: 1))
+        },
+    }
+    let mut e = match iroh.create(r, cli.ALPN) {
+        Ok(e) => e,
+        Error(_) => {
+            say(err, "the endpoint could not be created")
+            return Error(Exit(status: 1))
+        },
+    }
+    let own = iroh.id(e)
+    let _ = stdout.write_line(out, cli.id_text(own))
+    let _ = stdout.write_line(out, cli.addr_text(local))
+    if stdin.is_terminal(input) {
+        say(err, "peer id:")
+    }
+    let peer = match read_peer(input, clock) {
+        Ok(p) => p,
+        Error(Failure(text)) => {
+            say(err, text)
+            return Error(Exit(status: 1))
+        },
+    }
+    if peer == own {
+        say(err, "the peer id is this endpoint's own id")
+        return Error(Exit(status: 1))
+    }
+    let outcome = match mode {
+        Listen(..) => serve(mut e, clock, mut socket, peer, err),
+        Connect(to: to, ..) => exchange(mut e, clock, mut socket, to, peer, err),
+    }
+    drain(mut e, clock, mut socket, err)
+    match outcome {
+        Ok(()) => Ok(()),
+        Error(Failure(text)) => {
+            say(err, text)
+            Error(Exit(status: 1))
+        },
+    }
+}

@@ -1,0 +1,265 @@
+// Command line, endpoint id text and echo checks for the direct echo peer. Nothing here
+// touches a socket, so every rule is checked without a network.
+
+/// The upstream echo example's protocol: iroh/examples/echo-no-router.rs.
+pub const ALPN: String = "iroh-example/echo/0"
+
+/// The request the dialing side sends and expects back unchanged.
+pub const MESSAGE: String = "Hello, world!"
+
+/// The largest reply the dialing side reads, as the upstream client's `read_to_end(1000)`.
+pub const REPLY_LIMIT: u64 = 1000
+
+/// The largest request the listening side echoes. A longer stream is refused, not echoed in
+/// part.
+pub const ECHO_LIMIT: u64 = 65536
+
+/// An endpoint id: an Ed25519 public key of 32 bytes, written as 64 lower-case hex digits.
+pub const ID_BYTES: u64 = 32
+
+pub const ID_TEXT: u64 = 64
+
+/// The longest id line read from stdin: 64 digits, an optional CR and the LF.
+pub const LINE_LIMIT: u64 = 66
+
+pub type Mode: key = Listen(bind: Addr) | Connect(bind: Addr, to: Addr)
+
+pub type UsageError: key =
+    Missing(String)
+    | UnknownMode
+    | Extra(u64)
+    | BadAddr(which: String, at: u64)
+    | ZeroPort(String)
+    | Unspecified(String)
+    | Families
+
+pub type IdError: key = Length(u64) | NotHex(u64) | WeakKey
+
+pub type LineError: key = TooLong | Trailing | Empty
+
+pub type EchoError: key = Short(u64) | Long(u64) | Differs(u64)
+
+/// `listen BIND` or `connect BIND PEER`. Every address is an explicit `ip:port` or
+/// `[ip6]:port`. A bind port may be 0 for an ephemeral port. A peer needs a real address and
+/// port, in the bind address's family.
+pub fn parse(words: List[String]) -> Result[Mode, UsageError] {
+    let Some(mode) = list.get(words, 0) else {
+        return Error(Missing("mode"))
+    }
+    if mode == "listen" {
+        let bind = address(words, 1, "bind")?
+        if list.len(words) > 2 {
+            return Error(Extra(2))
+        }
+        return Ok(Listen(bind: bind))
+    }
+    if mode == "connect" {
+        let bind = address(words, 1, "bind")?
+        let to = address(words, 2, "peer")?
+        if list.len(words) > 3 {
+            return Error(Extra(3))
+        }
+        if to.port == 0 {
+            return Error(ZeroPort("peer"))
+        }
+        if unspecified(to.ip) {
+            return Error(Unspecified("peer"))
+        }
+        if is_v6(bind.ip) != is_v6(to.ip) {
+            return Error(Families)
+        }
+        return Ok(Connect(bind: bind, to: to))
+    }
+    Error(UnknownMode)
+}
+
+fn address(words: List[String], i: u64, which: String) -> Result[Addr, UsageError] {
+    let Some(text) = list.get(words, i) else {
+        return Error(Missing(clone(which)))
+    }
+    match std.net.parse_addr(text) {
+        Ok(a) => Ok(a),
+        Error(Invalid(at)) => Error(BadAddr(which: clone(which), at: at)),
+    }
+}
+
+fn is_v6(ip: Ip) -> bool {
+    match ip {
+        V4(..) => false,
+        V6(..) => true,
+    }
+}
+
+fn unspecified(ip: Ip) -> bool {
+    match ip {
+        V4(a, b, c, d) => a == 0 && b == 0 && c == 0 && d == 0,
+        V6(a, b, c, d, e, f, g, h) => (a | b | c | d | e | f | g | h) == 0,
+    }
+}
+
+pub fn usage_text(e: UsageError) -> String {
+    match e {
+        Missing(what) => "missing the \(what) address or mode",
+        UnknownMode => "the mode is listen or connect",
+        Extra(at) => "unexpected argument \(at + 1)",
+        BadAddr(
+            which: which,
+            at: at,
+        ) => "the \(which) address is not ip:port or [ip6]:port (byte \(at))",
+        ZeroPort(which) => "the \(which) address needs a port other than 0",
+        Unspecified(which) => "the \(which) address needs a specific IP",
+        Families => "the bind and peer addresses must both be IPv4 or both IPv6",
+    }
+}
+
+pub const USAGE: String =
+    "usage: iroh_peer listen BIND | iroh_peer connect BIND PEER\n  Prints this endpoint's fresh id and bound address, then reads the peer's id as one\n  line on stdin.\n  listen   admits only that id and echoes one stream on ALPN iroh-example/echo/0\n  connect  dials PEER expecting that id, sends Hello, world! and checks the echo\n  BIND and PEER are ip:port or [ip6]:port; BIND may use port 0."
+
+/// The id's text: 64 lower-case hex digits, as the upstream endpoint prints it.
+pub fn id_text(id: Bytes) -> String {
+    let mut out: Bytes = list.with_capacity(list.len(id) * 2)
+    for b in id {
+        let (hi, lo) = std.hex.encode_byte(b, false)
+        list.push(mut out, hi)
+        list.push(mut out, lo)
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+/// Parses an id written as 64 lower-case hex digits. Upper case is refused as upstream refuses
+/// it. A key that cannot be an Ed25519 public key (non-canonical or of small order) is
+/// refused before any packet is sent.
+pub fn parse_id(text: Bytes) -> Result[Bytes, IdError] {
+    let n = list.len(text)
+    if n != ID_TEXT {
+        return Error(Length(n))
+    }
+    let mut out: Bytes = list.with_capacity(ID_BYTES)
+    for i in 0u64 .. ID_BYTES {
+        let hi = lower_digit(text[2 * i])
+        let lo = lower_digit(text[2 * i + 1])
+        if hi > 15 {
+            return Error(NotHex(2 * i))
+        }
+        if lo > 15 {
+            return Error(NotHex(2 * i + 1))
+        }
+        list.push(mut out, (hi << 4) | lo)
+    }
+    if ed25519.weak_point(out) {
+        return Error(WeakKey)
+    }
+    Ok(take out)
+}
+
+fn lower_digit(b: u8) -> u8 {
+    if b >= b'0' && b <= b'9' {
+        b - b'0'
+    } else if b >= b'a' && b <= b'f' {
+        b - b'a' + 10
+    } else {
+        255
+    }
+}
+
+pub fn id_error_text(e: IdError) -> String {
+    match e {
+        Length(n) => "the peer id has \(n) characters, not 64 lower-case hex digits",
+        NotHex(at) => "the peer id has a character other than 0-9 or a-f at \(at)",
+        WeakKey => "the peer id is not a usable Ed25519 public key",
+    }
+}
+
+/// The id line held in `buf` so far. Ok(Some(n)) when it is complete and its text is the first
+/// `n` bytes, Ok(None) when more input is needed. The line ends at LF, or at end of input when
+/// `eof`. A CR before the LF is dropped. Input past the LF, or a line longer than LINE_LIMIT, is
+/// refused, so the read stays bounded and never takes a second line as the id.
+pub fn id_line(buf: Bytes, eof: bool) -> Result[Option[u64], LineError] {
+    let n = list.len(buf)
+    match list.find_byte(buf, 0, n, b'\n') {
+        Some(lf) => {
+            if lf + 1 != n {
+                return Error(Trailing)
+            }
+            let end = if lf > 0 && buf[lf - 1] == b'\r' {
+                lf - 1
+            } else {
+                lf
+            }
+            if end == 0 {
+                return Error(Empty)
+            }
+            Ok(Some(end))
+        },
+        None => {
+            if n >= LINE_LIMIT {
+                return Error(TooLong)
+            }
+            if !eof {
+                return Ok(None)
+            }
+            if n == 0 {
+                return Error(Empty)
+            }
+            Ok(Some(n))
+        },
+    }
+}
+
+pub fn line_error_text(e: LineError) -> String {
+    match e {
+        TooLong => "the peer id line is longer than \(LINE_LIMIT) bytes",
+        Trailing => "stdin holds more than the one peer id line",
+        Empty => "no peer id was given on stdin",
+    }
+}
+
+/// Appends `chunk` to `into` unless the total would pass `limit`.
+pub fn bounded_append(mut into: Bytes, chunk: Bytes, limit: u64) -> bool {
+    if list.len(into) + list.len(chunk) > limit {
+        return false
+    }
+    list.append(mut into, chunk)
+    true
+}
+
+/// Whether `reply`, the whole stream up to FIN, is exactly `sent`.
+pub fn check_echo(sent: Bytes, reply: Bytes) -> Result[(), EchoError] {
+    let n = list.len(sent)
+    let m = list.len(reply)
+    let common = order.min(n, m)
+    for i in 0u64 .. common {
+        if sent[i] != reply[i] {
+            return Error(Differs(i))
+        }
+    }
+    if m < n {
+        return Error(Short(m))
+    }
+    if m > n {
+        return Error(Long(m))
+    }
+    Ok(())
+}
+
+pub fn echo_error_text(e: EchoError) -> String {
+    match e {
+        Short(m) => "the echo ended after \(m) bytes",
+        Long(m) => "the echo ran on to \(m) bytes",
+        Differs(at) => "the echo differs from the request at byte \(at)",
+    }
+}
+
+/// `ip:port`, or `[ip6]:port`.
+pub fn addr_text(a: Addr) -> String {
+    let mut out = string.with_capacity(48)
+    if is_v6(a.ip) {
+        string.push(mut out, "[")
+        std.net.push_ip(mut out, a.ip)
+        string.push(mut out, "]")
+    } else {
+        std.net.push_ip(mut out, a.ip)
+    }
+    string.push(mut out, ":\(a.port)")
+    take out
+}
