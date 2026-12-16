@@ -148,3 +148,102 @@ pub fn is_alpn_refusal(reason: quic.CloseReason) -> bool {
         _ => false,
     }
 }
+
+pub fn make_pattern(seed: u64, count: u64) -> Bytes {
+    let mut buf: Bytes = list.with_capacity(count)
+    fill_pattern(mut buf, seed, 0, count)
+    take buf
+}
+
+pub fn sha256_bytes(data: Bytes) -> Bytes {
+    let d = std.sha256.hash(data)
+    let mut out: Bytes = list.with_capacity(iroh.DIGEST_BYTES)
+    for i in 0u64 .. iroh.DIGEST_BYTES {
+        list.push(mut out, d[i])
+    }
+    take out
+}
+
+pub fn dial_admitted(
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut sock: UdpSocket,
+    mut events: List[quic.Event],
+    server: PeerInfo,
+    alpn: String,
+    deadline: u64,
+) -> quic.ConnectionHandle waits {
+    let c = result.unwrap(iroh.dial(mut e, host.mono_ns(clock), server.addr, server.id))
+    let mut connected = false
+    while !connected {
+        drive_step(mut e, clock, mut sock, mut events, deadline)
+        for ev in events {
+            match ev {
+                Connected(c: h, alpn: got) => {
+                    assert(h == c)
+                    assert(got == alpn)
+                    assert(iroh.peer(e, h) == Some(clone(server.id)))
+                    connected = true
+                },
+                Closed(h, _) => {
+                    if h == c {
+                        fail("connection closed before handshake completed")
+                    }
+                },
+                _ => (),
+            }
+        }
+        list.clear(mut events)
+    }
+    c
+}
+
+pub fn close_and_drain(
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut sock: UdpSocket,
+    mut events: List[quic.Event],
+    c: quic.ConnectionHandle,
+    code: u64,
+    closed_rx: Receiver[u64],
+    deadline: u64,
+) waits {
+    iroh.close(mut e, c, code)
+    while true {
+        if let Ok(got) = channel.try_receive(closed_rx) {
+            assert(got == code)
+            return
+        }
+        drive_step(mut e, clock, mut sock, mut events, deadline)
+        list.clear(mut events)
+    }
+}
+
+pub type FetchOutcome = Finished(iroh.Fetched) | Failed(iroh.FetchFailure) | TimedOut
+
+pub fn drive_fetch(
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut sock: UdpSocket,
+    mut events: List[quic.Event],
+    mut f: iroh.Fetch,
+    deadline: u64,
+    wait_limit: bool,
+) -> FetchOutcome waits {
+    while true {
+        match iroh.fetch_step(mut f, mut e) {
+            Ok(Some(take got)) => return Finished(take got),
+            Ok(None) => (),
+            Error(Endpoint(Quic(Limit))) if wait_limit && iroh.fetch_stream(f) == None => (),
+            Error(take err) => return Failed(take err),
+        }
+        let now = host.mono_ns(clock)
+        if now >= deadline {
+            return TimedOut
+        }
+        list.clear(mut events)
+        let until = order.min(deadline, now + DRIVE_SLICE)
+        result.unwrap(iroh.drive(mut e, clock, mut sock, mut events, until))
+    }
+    TimedOut
+}

@@ -248,7 +248,11 @@ fn endpoint_bidi_send_recv(
 /// no admitted connection, and nothing reaches the wire afterwards. The sink socket stands
 /// at the dialed address, so a packet sent anyway would arrive there.
 @test
-fn self_dial_refused_before_any_packet(network: Net, clock: Clock, random: Random) -> Result[(), ()] waits {
+fn self_dial_refused_before_any_packet(
+    network: Net,
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
     let (take opened, own_addr) = direct.bind_local(network)
     let mut sock = take opened
     let (take sink_opened, sink_addr) = direct.bind_local(network)
@@ -272,7 +276,13 @@ fn self_dial_refused_before_any_packet(network: Net, clock: Clock, random: Rando
     assert(iroh.connections(ep) == 0)
     let mut buf: Bytes = list.with_capacity(65536)
     let mut got: List[UdpPacket] = list.new()
-    let n = result.unwrap(host.udp_recv(mut sink, mut buf, mut got, At(clock, host.mono_ns(clock) + direct.DRIVE_SLICE)))
+    let n = result
+        .unwrap(host.udp_recv(
+        mut sink,
+        mut buf,
+        mut got,
+        At(clock, host.mono_ns(clock) + direct.DRIVE_SLICE),
+    ))
     assert(n == 0)
     Ok(())
 }
@@ -1054,5 +1064,592 @@ fn endpoint_flow_control(
     assert(out.bulk_bytes == FLOW_BYTES)
     assert(out.echo_streams == MULTI_STREAMS)
     assert(out.close_code == 42)
+    Ok(())
+}
+
+const BLOCK_BIG_LEN: u64 = 204813
+
+const BLOCK_SMALL_LEN: u64 = 1500
+
+const BLOCK_OTHER_LEN: u64 = 4103
+
+const BLOCK_CANCEL_BIG_LEN: u64 = 524288
+
+const BLOCK_CANCEL_SMALL_LEN: u64 = 8211
+
+const BLOCK_SHORT_DEADLINE: u64 = 200000000
+
+type BlockServerOutcome: send {
+    counts: (u64, u64, u64, u64, u64),
+    in_flight: u64,
+    refused: u64
+}
+
+type BlockAccessServerJob: send {
+    network: Net,
+    clock: Clock,
+    random: Random,
+    server_info_tx: Sender[direct.PeerInfo],
+    peer_a_rx: Receiver[Bytes],
+    peer_b_rx: Receiver[Bytes],
+    ready_tx: Sender[()],
+    closed_tx: Sender[u64]
+}
+
+fn block_access_server(take job: BlockAccessServerJob) -> BlockServerOutcome waits {
+    let (take opened, addr) = direct.bind_local(job.network)
+    let mut sock = take opened
+    let mut ep = result.unwrap(iroh.create(job.random, iroh.BLOCK_ALPN))
+    result.unwrap(channel.send(job.server_info_tx, direct.PeerInfo(addr: addr, id: iroh.id(ep))))
+    let peer_a = result.unwrap(channel.receive(job.peer_a_rx))
+    let peer_b = result.unwrap(channel.receive(job.peer_b_rx))
+    result.unwrap(iroh.allow(mut ep, peer_a))
+    result.unwrap(iroh.allow(mut ep, peer_b))
+
+    let mut store = iroh.blocks(4 * 1024 * 1024)
+    let d_big = result.unwrap(iroh.put(mut store, direct.make_pattern(11, BLOCK_BIG_LEN)))
+    let d_small = result.unwrap(iroh.put(mut store, direct.make_pattern(13, BLOCK_SMALL_LEN)))
+    let _ = result.unwrap(iroh.put(mut store, direct.make_pattern(12, BLOCK_OTHER_LEN)))
+    iroh.grant_read(mut store, peer_a, d_big)
+    iroh.grant_read(mut store, peer_a, d_small)
+    result.unwrap(channel.send(job.ready_tx, ()))
+
+    let deadline = host.mono_ns(job.clock) + direct.TEST_DEADLINE
+    let mut srv = iroh.block_server()
+    let mut events: List[quic.Event] = list.new()
+    let mut closed_peers: u64 = 0
+    while closed_peers < 2 {
+        direct.drive_step(mut ep, job.clock, mut sock, mut events, deadline)
+        for ev in events {
+            match ev {
+                Connected(c: c, alpn: alpn) => {
+                    assert(alpn == iroh.BLOCK_ALPN)
+                    let who = option.unwrap(iroh.peer(ep, c))
+                    assert(who == peer_a || who == peer_b)
+                },
+                Closed(_, reason) => {
+                    match reason {
+                        Application(code: code) => {
+                            assert(code == 1 || code == 2)
+                            closed_peers += 1
+                            result.unwrap(channel.send(job.closed_tx, code))
+                        },
+                        _ => fail("expected application close on block access server"),
+                    }
+                },
+                _ => (),
+            }
+            iroh.block_event(mut srv, mut ep, ev)
+        }
+        list.clear(mut events)
+        iroh.block_pump(mut srv, mut ep, store)
+    }
+
+    BlockServerOutcome(
+        counts: iroh.block_counts(srv),
+        in_flight: iroh.block_requests(srv),
+        refused: iroh.refused(ep),
+    )
+}
+
+@test
+fn block_granted_and_denied_over_udp(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (
+        s_info_tx,
+        s_info_rx,
+    ): (Sender[direct.PeerInfo], Receiver[direct.PeerInfo]) = channel.new(1)
+    let (peer_a_tx, peer_a_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let (peer_b_tx, peer_b_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let (ready_tx, ready_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (closed_tx, closed_rx): (Sender[u64], Receiver[u64]) = channel.new(2)
+
+    let srv = task.spawn(
+        tasks,
+        bytes TASK_BUDGET,
+        BlockAccessServerJob(
+            network: network,
+            clock: clock,
+            random: random,
+            server_info_tx: take s_info_tx,
+            peer_a_rx: take peer_a_rx,
+            peer_b_rx: take peer_b_rx,
+            ready_tx: take ready_tx,
+            closed_tx: take closed_tx,
+        ),
+        block_access_server,
+    )
+
+    let (take sock_a_open, _) = direct.bind_local(network)
+    let mut sock_a = take sock_a_open
+    let (take sock_b_open, _) = direct.bind_local(network)
+    let mut sock_b = take sock_b_open
+    let mut peer_a = result.unwrap(iroh.create(random, iroh.BLOCK_ALPN))
+    let mut peer_b = result.unwrap(iroh.create(random, iroh.BLOCK_ALPN))
+
+    let server = result.unwrap(channel.receive(s_info_rx))
+    result.unwrap(channel.send(peer_a_tx, iroh.id(peer_a)))
+    result.unwrap(channel.send(peer_b_tx, iroh.id(peer_b)))
+    result.unwrap(channel.receive(ready_rx))
+
+    let expected_big = direct.make_pattern(11, BLOCK_BIG_LEN)
+    let expected_small = direct.make_pattern(13, BLOCK_SMALL_LEN)
+    let expected_other = direct.make_pattern(12, BLOCK_OTHER_LEN)
+    let d_big = direct.sha256_bytes(expected_big)
+    let d_small = direct.sha256_bytes(expected_small)
+    let d_other = direct.sha256_bytes(expected_other)
+    let d_absent = direct.sha256_bytes(b"never-stored-over-udp")
+
+    let deadline = host.mono_ns(clock) + direct.TEST_DEADLINE
+    let mut events: List[quic.Event] = list.new()
+    let mut scratch: Bytes = list.with_capacity(direct.READ_BUF)
+
+    let ca = direct.dial_admitted(
+        mut peer_a,
+        clock,
+        mut sock_a,
+        mut events,
+        clone(server),
+        iroh.BLOCK_ALPN,
+        deadline,
+    )
+    let mut f_big = iroh.fetch(ca, d_big, 1024 * 1024)
+    match direct.drive_fetch(
+        mut peer_a,
+        clock,
+        mut sock_a,
+        mut events,
+        mut f_big,
+        deadline,
+        false,
+    ) {
+        Finished(Block(got)) => assert(got == expected_big),
+        _ => fail("granted block fetch did not return expected payload"),
+    }
+
+    // Verify wire framing (status byte, BE length, payload) and stream FIN directly.
+    let raw_s = result.unwrap(iroh.open(mut peer_a, ca, true))
+    let mut req_sent: u64 = 0
+    let mut req_done = false
+    let mut raw_resp: Bytes = list.with_capacity(9 + BLOCK_SMALL_LEN)
+    let mut raw_fin = false
+    while !raw_fin {
+        if !req_done {
+            let (
+                next_sent,
+                done,
+            ) = direct.write_some(mut peer_a, ca, raw_s, d_small, req_sent, true)
+            req_sent = next_sent
+            req_done = done
+        }
+        if direct.drain_read(mut peer_a, ca, raw_s, mut scratch, mut raw_resp) {
+            raw_fin = true
+            break
+        }
+        direct.drive_step(mut peer_a, clock, mut sock_a, mut events, deadline)
+        list.clear(mut events)
+    }
+    assert(req_done && raw_fin)
+    assert(list.len(raw_resp) == 9 + BLOCK_SMALL_LEN)
+    assert(raw_resp[0] == 0)
+    assert(direct.decode_u64(list.slice(raw_resp, 1, 9)) == BLOCK_SMALL_LEN)
+    assert(list.slice(raw_resp, 9, list.len(raw_resp)) == expected_small)
+
+    let mut f_other = iroh.fetch(ca, d_other, 65536)
+    match direct.drive_fetch(
+        mut peer_a,
+        clock,
+        mut sock_a,
+        mut events,
+        mut f_other,
+        deadline,
+        false,
+    ) {
+        Finished(Denied) => (),
+        _ => fail("ungranted block on admitted peer was not denied"),
+    }
+    direct.close_and_drain(mut peer_a, clock, mut sock_a, mut events, ca, 1, closed_rx, deadline)
+
+    let cb = direct.dial_admitted(
+        mut peer_b,
+        clock,
+        mut sock_b,
+        mut events,
+        server,
+        iroh.BLOCK_ALPN,
+        deadline,
+    )
+    let mut f_peer_b = iroh.fetch(cb, d_big, 1024 * 1024)
+    match direct.drive_fetch(
+        mut peer_b,
+        clock,
+        mut sock_b,
+        mut events,
+        mut f_peer_b,
+        deadline,
+        false,
+    ) {
+        Finished(Denied) => (),
+        _ => fail("admitted peer without read grant was not denied"),
+    }
+    let mut f_absent = iroh.fetch(cb, d_absent, 65536)
+    match direct.drive_fetch(
+        mut peer_b,
+        clock,
+        mut sock_b,
+        mut events,
+        mut f_absent,
+        deadline,
+        false,
+    ) {
+        Finished(Denied) => (),
+        _ => fail("ungranted absent block must also be denied"),
+    }
+    direct.close_and_drain(mut peer_b, clock, mut sock_b, mut events, cb, 2, closed_rx, deadline)
+
+    let out = result.unwrap(task.join(take srv))
+    assert(out.counts == (2, 3, 0, 0, 0))
+    assert(out.in_flight == 0)
+    assert(out.refused == 0)
+    Ok(())
+}
+
+fn tight_block_settings() -> iroh.Settings {
+    let mut s = iroh.defaults()
+    s.max_streams_bidi = 1
+    s.window = 131072
+    s.stream_window = 65536
+    s.send_bytes = 65536
+    take s
+}
+
+type BlockCancelServerJob: send {
+    network: Net,
+    clock: Clock,
+    random: Random,
+    server_info_tx: Sender[direct.PeerInfo],
+    client_id_rx: Receiver[Bytes],
+    ready_tx: Sender[()],
+    inflight_tx: Sender[()],
+    closed_tx: Sender[u64]
+}
+
+fn block_cancel_server(take job: BlockCancelServerJob) -> BlockServerOutcome waits {
+    let (take opened, addr) = direct.bind_local(job.network)
+    let mut sock = take opened
+    let mut ep = result
+        .unwrap(iroh.create_with(job.random, iroh.BLOCK_ALPN, tight_block_settings()))
+    result.unwrap(channel.send(job.server_info_tx, direct.PeerInfo(addr: addr, id: iroh.id(ep))))
+    let client_id = result.unwrap(channel.receive(job.client_id_rx))
+    result.unwrap(iroh.allow(mut ep, client_id))
+
+    let mut store = iroh.blocks(1024 * 1024)
+    let d_big = result.unwrap(iroh.put(mut store, direct.make_pattern(21, BLOCK_CANCEL_BIG_LEN)))
+    let d_small = result
+        .unwrap(iroh.put(mut store, direct.make_pattern(22, BLOCK_CANCEL_SMALL_LEN)))
+    iroh.grant_read(mut store, client_id, d_big)
+    iroh.grant_read(mut store, client_id, d_small)
+    result.unwrap(channel.send(job.ready_tx, ()))
+
+    let deadline = host.mono_ns(job.clock) + direct.TEST_DEADLINE
+    let mut srv = iroh.block_server()
+    let mut events: List[quic.Event] = list.new()
+    let mut sent_inflight = false
+    let mut closed = false
+    while !closed {
+        direct.drive_step(mut ep, job.clock, mut sock, mut events, deadline)
+        for ev in events {
+            match ev {
+                Connected(c: c, alpn: alpn) => {
+                    assert(alpn == iroh.BLOCK_ALPN)
+                    assert(iroh.peer(ep, c) == Some(clone(client_id)))
+                },
+                Closed(_, reason) => {
+                    match reason {
+                        Application(code: code) => {
+                            assert(code == 2)
+                            closed = true
+                            result.unwrap(channel.send(job.closed_tx, code))
+                        },
+                        _ => fail("expected application close on block cancel server"),
+                    }
+                },
+                _ => (),
+            }
+            iroh.block_event(mut srv, mut ep, ev)
+        }
+        list.clear(mut events)
+        iroh.block_pump(mut srv, mut ep, store)
+        if !sent_inflight && iroh.block_requests(srv) == 1 {
+            sent_inflight = true
+            result.unwrap(channel.send(job.inflight_tx, ()))
+        }
+    }
+
+    assert(sent_inflight)
+    BlockServerOutcome(
+        counts: iroh.block_counts(srv),
+        in_flight: iroh.block_requests(srv),
+        refused: iroh.refused(ep),
+    )
+}
+
+@test
+fn block_cancel_frees_budget_over_udp(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (
+        s_info_tx,
+        s_info_rx,
+    ): (Sender[direct.PeerInfo], Receiver[direct.PeerInfo]) = channel.new(1)
+    let (c_id_tx, c_id_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let (ready_tx, ready_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (inflight_tx, inflight_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (closed_tx, closed_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+
+    let srv = task.spawn(
+        tasks,
+        bytes TASK_BUDGET,
+        BlockCancelServerJob(
+            network: network,
+            clock: clock,
+            random: random,
+            server_info_tx: take s_info_tx,
+            client_id_rx: take c_id_rx,
+            ready_tx: take ready_tx,
+            inflight_tx: take inflight_tx,
+            closed_tx: take closed_tx,
+        ),
+        block_cancel_server,
+    )
+
+    let (take opened, _) = direct.bind_local(network)
+    let mut sock = take opened
+    let mut client = result
+        .unwrap(iroh.create_with(random, iroh.BLOCK_ALPN, tight_block_settings()))
+    let server = result.unwrap(channel.receive(s_info_rx))
+    result.unwrap(channel.send(c_id_tx, iroh.id(client)))
+    result.unwrap(channel.receive(ready_rx))
+
+    let expected_big = direct.make_pattern(21, BLOCK_CANCEL_BIG_LEN)
+    let expected_small = direct.make_pattern(22, BLOCK_CANCEL_SMALL_LEN)
+    let d_big = direct.sha256_bytes(expected_big)
+    let d_small = direct.sha256_bytes(expected_small)
+
+    let deadline = host.mono_ns(clock) + direct.TEST_DEADLINE
+    let mut events: List[quic.Event] = list.new()
+    let c = direct.dial_admitted(
+        mut client,
+        clock,
+        mut sock,
+        mut events,
+        server,
+        iroh.BLOCK_ALPN,
+        deadline,
+    )
+
+    let mut abandoned = iroh.fetch(c, d_big, 1024 * 1024)
+    if let Ok(None) = iroh.fetch_step(mut abandoned, mut client) {} else {
+        fail("abandoned fetch finished before peer served it")
+    }
+    while true {
+        if let Ok(()) = channel.try_receive(inflight_rx) {
+            break
+        }
+        direct.drive_step(mut client, clock, mut sock, mut events, deadline)
+        list.clear(mut events)
+    }
+
+    // With max_streams_bidi == 1, the stalled fetch exhausts stream budget until cancelled.
+    if let Error(Quic(Limit)) = iroh.open(mut client, c, true) {} else {
+        fail("expected stream limit while stalled fetch holds the only bidi slot")
+    }
+    iroh.fetch_cancel(mut abandoned, mut client)
+
+    let mut next = iroh.fetch(c, d_small, 65536)
+    match direct.drive_fetch(mut client, clock, mut sock, mut events, mut next, deadline, true) {
+        Finished(Block(got)) => assert(got == expected_small),
+        _ => fail("subsequent fetch after cancellation did not complete"),
+    }
+
+    // Over-bound response cancels at the header and frees budget for another fetch.
+    let mut bounded = iroh.fetch(c, d_big, 65536)
+    match direct.drive_fetch(mut client, clock, mut sock, mut events, mut bounded, deadline, true) {
+        Failed(TooLong(n)) => assert(n == BLOCK_CANCEL_BIG_LEN),
+        _ => fail("over-bound block fetch did not fail with TooLong"),
+    }
+
+    let mut after = iroh.fetch(c, d_small, 65536)
+    match direct.drive_fetch(mut client, clock, mut sock, mut events, mut after, deadline, true) {
+        Finished(Block(got)) => assert(got == expected_small),
+        _ => fail("subsequent fetch after TooLong cancellation did not complete"),
+    }
+
+    direct.close_and_drain(mut client, clock, mut sock, mut events, c, 2, closed_rx, deadline)
+    let out = result.unwrap(task.join(take srv))
+    assert(out.counts == (2, 0, 0, 0, 2))
+    assert(out.in_flight == 0)
+    assert(out.refused == 0)
+    Ok(())
+}
+
+type BlockDeadlineServerJob: send {
+    network: Net,
+    clock: Clock,
+    random: Random,
+    server_info_tx: Sender[direct.PeerInfo],
+    client_id_rx: Receiver[Bytes],
+    ready_tx: Sender[()],
+    closed_tx: Sender[u64]
+}
+
+fn block_deadline_server(take job: BlockDeadlineServerJob) -> BlockServerOutcome waits {
+    let (take opened, addr) = direct.bind_local(job.network)
+    let mut sock = take opened
+    let mut ep = result.unwrap(iroh.create(job.random, iroh.BLOCK_ALPN))
+    result.unwrap(channel.send(job.server_info_tx, direct.PeerInfo(addr: addr, id: iroh.id(ep))))
+    let client_id = result.unwrap(channel.receive(job.client_id_rx))
+    result.unwrap(iroh.allow(mut ep, client_id))
+
+    let mut store = iroh.blocks(1024 * 1024)
+    let d_small = result
+        .unwrap(iroh.put(mut store, direct.make_pattern(31, BLOCK_CANCEL_SMALL_LEN)))
+    iroh.grant_read(mut store, client_id, d_small)
+    result.unwrap(channel.send(job.ready_tx, ()))
+
+    let deadline = host.mono_ns(job.clock) + direct.TEST_DEADLINE
+    let mut srv = iroh.block_server()
+    let mut events: List[quic.Event] = list.new()
+    let mut saw_inflight = false
+    let mut closed = false
+    while !closed {
+        direct.drive_step(mut ep, job.clock, mut sock, mut events, deadline)
+        for ev in events {
+            match ev {
+                Connected(c: c, alpn: alpn) => {
+                    assert(alpn == iroh.BLOCK_ALPN)
+                    assert(iroh.peer(ep, c) == Some(clone(client_id)))
+                },
+                Closed(_, reason) => {
+                    match reason {
+                        Application(code: code) => {
+                            assert(code == 3)
+                            closed = true
+                            result.unwrap(channel.send(job.closed_tx, code))
+                        },
+                        _ => fail("expected application close on block deadline server"),
+                    }
+                },
+                _ => (),
+            }
+            iroh.block_event(mut srv, mut ep, ev)
+        }
+        list.clear(mut events)
+        if iroh.block_requests(srv) > 0 {
+            saw_inflight = true
+        }
+        let (_, _, _, _, cancelled) = iroh.block_counts(srv)
+        if cancelled > 0 {
+            iroh.block_pump(mut srv, mut ep, store)
+        }
+    }
+
+    assert(saw_inflight)
+    BlockServerOutcome(
+        counts: iroh.block_counts(srv),
+        in_flight: iroh.block_requests(srv),
+        refused: iroh.refused(ep),
+    )
+}
+
+@test
+fn block_deadline_over_udp(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (
+        s_info_tx,
+        s_info_rx,
+    ): (Sender[direct.PeerInfo], Receiver[direct.PeerInfo]) = channel.new(1)
+    let (c_id_tx, c_id_rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let (ready_tx, ready_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let (closed_tx, closed_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+
+    let srv = task.spawn(
+        tasks,
+        bytes TASK_BUDGET,
+        BlockDeadlineServerJob(
+            network: network,
+            clock: clock,
+            random: random,
+            server_info_tx: take s_info_tx,
+            client_id_rx: take c_id_rx,
+            ready_tx: take ready_tx,
+            closed_tx: take closed_tx,
+        ),
+        block_deadline_server,
+    )
+
+    let (take opened, _) = direct.bind_local(network)
+    let mut sock = take opened
+    let mut client = result.unwrap(iroh.create(random, iroh.BLOCK_ALPN))
+    let server = result.unwrap(channel.receive(s_info_rx))
+    result.unwrap(channel.send(c_id_tx, iroh.id(client)))
+    result.unwrap(channel.receive(ready_rx))
+
+    let expected_small = direct.make_pattern(31, BLOCK_CANCEL_SMALL_LEN)
+    let d_small = direct.sha256_bytes(expected_small)
+
+    let deadline = host.mono_ns(clock) + direct.TEST_DEADLINE
+    let mut events: List[quic.Event] = list.new()
+    let c = direct.dial_admitted(
+        mut client,
+        clock,
+        mut sock,
+        mut events,
+        server,
+        iroh.BLOCK_ALPN,
+        deadline,
+    )
+
+    let req_deadline = host.mono_ns(clock) + BLOCK_SHORT_DEADLINE
+    let mut stalled = iroh.fetch(c, d_small, 65536)
+    match direct.drive_fetch(
+        mut client,
+        clock,
+        mut sock,
+        mut events,
+        mut stalled,
+        req_deadline,
+        false,
+    ) {
+        TimedOut => (),
+        _ => fail("stalled block fetch did not time out at its deadline"),
+    }
+    let after_timeout = host.mono_ns(clock)
+    assert(after_timeout >= req_deadline && after_timeout < deadline)
+    assert(iroh.fetch_stream(stalled) != None)
+    iroh.fetch_cancel(mut stalled, mut client)
+
+    let mut retry = iroh.fetch(c, d_small, 65536)
+    match direct.drive_fetch(mut client, clock, mut sock, mut events, mut retry, deadline, false) {
+        Finished(Block(got)) => assert(got == expected_small),
+        _ => fail("subsequent fetch after deadline cancel did not complete"),
+    }
+
+    direct.close_and_drain(mut client, clock, mut sock, mut events, c, 3, closed_rx, deadline)
+    let out = result.unwrap(task.join(take srv))
+    assert(out.counts == (1, 0, 0, 0, 1))
+    assert(out.in_flight == 0)
+    assert(out.refused == 0)
     Ok(())
 }
