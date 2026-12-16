@@ -104,3 +104,54 @@ fn wrong_upload_content_closes_the_connection(tasks: Tasks, n: Net, clock: Clock
         },
     }
 }
+
+/// bug: a client task that ends before reporting its key leaves the driver waiting for that key
+/// forever.
+/// oracle: client 0 of 2 quits at once; the run names it Silent(0) well inside a 60 s deadline.
+@test
+fn client_ending_before_its_key_is_named(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let mut plan = bench.plan(2, 1, 1, 1000, 1000, false, 1452)
+    plan.first_client = Quits
+    plan.limit_ns = 60000000000
+    let began = host.mono_ns(clock)
+    match bench.run(tasks, n, clock, r, take plan) {
+        Error(Silent(0)) => if host.mono_ns(clock) - began < 30000000000 {
+            Ok(())
+        } else {
+            fail("the run waited for the deadline to name the client")
+        },
+        Ok(_) => fail("the run completed"),
+        Error(f) => {
+            let mut text = string.new()
+            bench.push_failure(mut text, f)
+            fail(take text)
+        },
+    }
+}
+
+/// bug: a client that never reports its key and never ends keeps the run, or an orphaned task,
+/// alive past its deadline.
+/// oracle: with a 1 s limit and a client that waits until cancelled, the run returns
+/// TimedOut(Start) after the deadline and before the deadline, the 2 s grace and 3 s of slack.
+@test
+fn client_never_reporting_its_key_times_out(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[(), ()] waits {
+    let mut plan = bench.plan(2, 1, 1, 1000, 1000, false, 1452)
+    plan.first_client = Hangs
+    plan.limit_ns = 1000000000
+    let began = host.mono_ns(clock)
+    match bench.run(tasks, n, clock, r, take plan) {
+        Error(TimedOut(Start)) => {
+            let took = host.mono_ns(clock) - began
+            if took < 1000000000 || took > 6000000000 {
+                fail("the run returned after \(took) ns")
+            }
+            Ok(())
+        },
+        Ok(_) => fail("the run completed"),
+        Error(f) => {
+            let mut text = string.new()
+            bench.push_failure(mut text, f)
+            fail(take text)
+        },
+    }
+}

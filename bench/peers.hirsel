@@ -1,9 +1,16 @@
 // The n0/iroh-bench/0 workload between one server endpoint and its client endpoints, each in
 // its own task on its own loopback UDP socket. Every client dials the server by its key, runs
 // its streams with a bounded number open at once, and checks every byte it downloads; the
-// server checks every byte it uploads.
+// server checks every byte it uploads. Every wait of a run ends by one monotonic deadline;
+// tasks still running a grace after it are cancelled and joined.
 
 const SLICE_NS: u64 = 20000000
+
+/// A run's bound when the caller sets none: 600 s.
+pub const DEFAULT_LIMIT_NS: u64 = 600000000000
+
+/// How long past the deadline the run waits for a task to end before cancelling it.
+const GRACE_NS: u64 = 2000000000
 
 /// Read room per stream read.
 const READ_BYTES: u64 = 65536
@@ -27,6 +34,14 @@ pub type Side: send {
     fill: u8
 }
 
+/// How a client reports its key before dialing. Anything but Reports is a negative control.
+pub type Report: send =
+    Reports
+    /// The client task ends without reporting.
+    | Quits
+    /// The client never reports and waits until it is cancelled.
+    | Hangs
+
 pub type Run: send {
     clients: u64,
     /// Streams each client runs.
@@ -36,7 +51,11 @@ pub type Run: send {
     v6: bool,
     max_mtu: u16,
     client: Side,
-    server: Side
+    server: Side,
+    /// Every wait of the run ends by its start plus this.
+    limit_ns: u64,
+    /// How client 0 reports its key.
+    first_client: Report
 }
 
 /// A run where both sides agree on the sizes and write FILL.
@@ -50,7 +69,17 @@ pub fn plan(
     max_mtu: u16,
 ) -> Run noalloc {
     let side = Side(upload, download, fill: exchange.FILL)
-    Run(clients, streams, max_streams, v6, max_mtu, client: side, server: side)
+    Run(
+        clients,
+        streams,
+        max_streams,
+        v6,
+        max_mtu,
+        client: side,
+        server: side,
+        limit_ns: DEFAULT_LIMIT_NS,
+        first_client: Reports,
+    )
 }
 
 pub type Failure: send =
@@ -64,6 +93,21 @@ pub type Failure: send =
     | Ended(String)
     /// The peer was not the endpoint the run expected.
     | Peer(String)
+    /// This client's task ended before it reported its key.
+    | Silent(u64)
+    /// The run reached its deadline at this stage.
+    | TimedOut(Stage)
+
+/// Where a run was when it reached its deadline.
+pub type Stage: send =
+    /// Waiting for an endpoint's key or for the go to dial.
+    Start
+    /// A client's handshake.
+    | Connect
+    /// Streams in flight.
+    | Transfer
+    /// A task still ran a grace after the deadline and was cancelled.
+    | Shutdown
 
 /// One client's streams: upload, download and whole round trips, opened to done.
 pub type ClientResult: send {
@@ -85,23 +129,36 @@ pub type Outcome: send {
     served: Served
 }
 
-/// Runs the workload to its end. A client failure is returned after every task has ended.
+/// Runs the workload to its end or its deadline. A client failure is returned after every
+/// task has ended or been cancelled.
 pub fn run(tasks: Tasks, n: Net, clock: Clock, r: Random, take plan: Run) -> Result[Outcome, Failure] waits {
+    let deadline = host.mono_ns(clock) + plan.limit_ns
     let (take server_sock, server_at) = bind(n, plan.v6)?
     let (ids_tx, ids_rx): (Sender[Option[List[Bytes]]], Receiver[Option[List[Bytes]]]) = channel.new(1)
     let (ready_tx, ready_rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
     let (stop_tx, stop_rx): (Sender[()], Receiver[()]) = channel.new(1)
-    let server_task = task.spawn(
+    let mut server_task = task.spawn(
         tasks,
         bytes SERVER_TASK_BYTES + plan.clients * SERVER_BYTES_PER_CLIENT,
-        ServerPlan(clock, r, sock: take server_sock, run: clone(plan), ids: take ids_rx, ready: take ready_tx, stop: take stop_rx),
+        ServerPlan(
+            clock,
+            r,
+            sock: take server_sock,
+            run: clone(plan),
+            deadline,
+            ids: take ids_rx,
+            ready: take ready_tx,
+            stop: take stop_rx,
+        ),
         server,
     )
-    let (key_tx, key_rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(plan.clients)
+    // Each task holds the only sender of its report channel until it ends, so the channel
+    // closes when the task ends, whether or not it reported.
+    let mut reports: List[Receiver[Option[Bytes]]] = list.with_capacity(plan.clients)
     let mut gos: List[Sender[Option[Bytes]]] = list.with_capacity(plan.clients)
     let mut clients: List[Task[Result[ClientResult, Failure]]] = list.with_capacity(plan.clients)
     let mut failure: Option[Failure] = None
-    for _ in 0u64 .. plan.clients {
+    for i in 0u64 .. plan.clients {
         let (take sock, _) = match bind(n, plan.v6) {
             Ok(take bound) => take bound,
             Error(f) => {
@@ -109,30 +166,62 @@ pub fn run(tasks: Tasks, n: Net, clock: Clock, r: Random, take plan: Run) -> Res
                 break
             },
         }
+        let (key_tx, key_rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
         let (go_tx, go_rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
+        list.push(mut reports, take key_rx)
         list.push(mut gos, take go_tx)
+        let report = if i == 0 {
+            plan.first_client
+        } else {
+            Reports
+        }
         list.push(
             mut clients,
             task.spawn(
                 tasks,
                 bytes CLIENT_TASK_BYTES + plan.streams * BYTES_PER_STREAM,
-                ClientPlan(clock, r, sock: take sock, server_at, run: clone(plan), key: channel.sender(key_tx), go: take go_rx),
+                ClientPlan(
+                    clock,
+                    r,
+                    sock: take sock,
+                    server_at,
+                    run: clone(plan),
+                    deadline,
+                    report,
+                    key: take key_tx,
+                    go: take go_rx,
+                ),
                 client,
             ),
         )
     }
     // Every endpoint reports its key or its failure to start before any dial.
-    let server_key: Option[Bytes] = match channel.receive(ready_rx) {
+    let server_key: Option[Bytes] = match channel.receive_until(ready_rx, At(clock, deadline)) {
         Ok(take k) => take k,
+        Error(Empty) => {
+            if unset(failure) {
+                failure = Some(TimedOut(Start))
+            }
+            None
+        },
         Error(_) => None,
     }
     let mut keys: List[Bytes] = list.with_capacity(plan.clients)
     let mut started = true
-    for _ in 0u64 .. list.len(clients) {
-        match channel.receive(key_rx) {
+    for i in 0u64 .. list.len(reports) {
+        if !unset(failure) {
+            break
+        }
+        match channel.receive_until(reports[i], At(clock, deadline)) {
             Ok(Some(take k)) => list.push(mut keys, take k),
-            _ => {
+            Ok(None) => {
                 started = false
+            },
+            Error(Empty) => {
+                failure = Some(TimedOut(Start))
+            },
+            Error(_) => {
+                failure = Some(Silent(i))
             },
         }
     }
@@ -157,6 +246,22 @@ pub fn run(tasks: Tasks, n: Net, clock: Clock, r: Random, take plan: Run) -> Res
             }
         },
     }
+    // Clients end by the deadline; any still running a grace after it are cancelled.
+    let mut settled = true
+    for i in 0u64 .. list.len(reports) {
+        if !ended(reports[i], clock, deadline + GRACE_NS) {
+            settled = false
+            break
+        }
+    }
+    if !settled {
+        for k in 0u64 .. list.len(clients) {
+            task.cancel(mut clients[k])
+        }
+        if unset(failure) {
+            failure = Some(TimedOut(Shutdown))
+        }
+    }
     let mut results: List[ClientResult] = list.with_capacity(list.len(clients))
     while let Some(take h) = list.pop(mut clients) {
         match task.join(take h) {
@@ -170,15 +275,33 @@ pub fn run(tasks: Tasks, n: Net, clock: Clock, r: Random, take plan: Run) -> Res
         }
     }
     let _ = channel.try_send(stop_tx, ())
+    // The server sees the stop within a slice; past the deadline it ends on its own.
+    let server_settled = ended(ready_rx, clock, order.max(deadline, host.mono_ns(clock)) + GRACE_NS)
+    if !server_settled {
+        task.cancel(mut server_task)
+    }
     let served = match task.join(take server_task) {
         Ok(Ok(take s)) => take s,
-        Ok(Error(take f)) => return Error(take f),
-        Error(_) => return Error(Ended("the server task failed")),
+        Ok(Error(take f)) => return Error(earlier(take failure, take f)),
+        Error(_) if !server_settled => return Error(earlier(take failure, TimedOut(Shutdown))),
+        Error(_) => return Error(earlier(take failure, Ended("the server task failed"))),
     }
     if let Some(take f) = take failure {
         return Error(take f)
     }
     Ok(Outcome(clients: take results, served: take served))
+}
+
+/// Waits until every sender of `rx` is gone, which for a task's report channel is the task's
+/// end. False if `until` passes first.
+fn ended(rx: Receiver[Option[Bytes]], clock: Clock, until: u64) -> bool waits {
+    loop {
+        match channel.receive_until(rx, At(clock, until)) {
+            Ok(_) => (),
+            Error(Empty) => return false,
+            Error(_) => return true,
+        }
+    }
 }
 
 /// One line naming a failure.
@@ -189,6 +312,27 @@ pub fn push_failure(mut out: String, f: Failure) {
         PeerClosed(code) => string.push(mut out, "the peer closed the connection with code \(code)"),
         Ended(text) => string.push(mut out, text),
         Peer(text) => string.push(mut out, text),
+        Silent(i) => string.push(mut out, "client \(i) ended before reporting its key"),
+        TimedOut(stage) => {
+            string.push(mut out, "the run reached its deadline ")
+            string.push(
+                mut out,
+                match stage {
+                    Start => "before every endpoint started",
+                    Connect => "during a handshake",
+                    Transfer => "with streams in flight",
+                    Shutdown => "and cancelled a task that had not ended",
+                },
+            )
+        },
+    }
+}
+
+/// The failure already recorded, else `later`.
+fn earlier(take f: Option[Failure], take later: Failure) -> Failure {
+    match take f {
+        Some(take first) => take first,
+        None => take later,
     }
 }
 
@@ -330,6 +474,8 @@ type ClientPlan: send {
     sock: UdpSocket,
     server_at: Addr,
     run: Run,
+    deadline: u64,
+    report: Report,
     key: Sender[Option[Bytes]],
     go: Receiver[Option[Bytes]]
 }
@@ -345,7 +491,17 @@ type Call {
 }
 
 fn client(take p: ClientPlan) -> Result[ClientResult, Failure] waits {
-    let ClientPlan(clock, r, sock: take given, server_at, run: take run, key: take key, go: take go) = take p
+    let ClientPlan(
+        clock,
+        r,
+        sock: take given,
+        server_at,
+        run: take run,
+        deadline,
+        report,
+        key: take key,
+        go: take go,
+    ) = take p
     let mut sock = take given
     let made = iroh.create_with(r, exchange.ALPN, settings(run, 1))
     let mut e = match take made {
@@ -355,9 +511,22 @@ fn client(take p: ClientPlan) -> Result[ClientResult, Failure] waits {
             return Error(Endpoint(label(err)))
         },
     }
-    let _ = channel.send(key, Some(iroh.id(e)))
-    let target = match channel.receive(go) {
+    match report {
+        Reports => {
+            let _ = channel.send(key, Some(iroh.id(e)))
+        },
+        Quits => return Error(Ended("the client quit before reporting its key")),
+        Hangs => {
+            // Waits on a channel only it holds, so nothing but cancellation ends the wait.
+            let (hold, held): (Sender[()], Receiver[()]) = channel.new(1)
+            let _ = channel.receive(held)
+            let _ = channel.try_send(hold, ())
+            return Error(Ended("the client hung before reporting its key"))
+        },
+    }
+    let target = match channel.receive_until(go, At(clock, deadline)) {
         Ok(Some(take t)) => take t,
+        Error(Empty) => return Error(TimedOut(Start)),
         _ => return Error(Ended("the run stopped before dialing")),
     }
     let dialed_at = host.mono_ns(clock)
@@ -381,7 +550,15 @@ fn client(take p: ClientPlan) -> Result[ClientResult, Failure] waits {
     while done < run.streams {
         let mut failed: Option[Failure] = None
         let now = host.mono_ns(clock)
-        if let Error(err) = iroh.drive(mut e, clock, mut sock, mut events, now + SLICE_NS) {
+        if now >= deadline {
+            iroh.close(mut e, c, 0)
+            flush(mut e, clock, mut sock)
+            return Error(TimedOut(match connected_at {
+                Some(_) => Transfer,
+                None => Connect,
+            }))
+        }
+        if let Error(err) = iroh.drive(mut e, clock, mut sock, mut events, order.min(now + SLICE_NS, deadline)) {
             return Error(Endpoint(label(err)))
         }
         let at = host.mono_ns(clock)
@@ -535,6 +712,7 @@ type ServerPlan: send {
     r: Random,
     sock: UdpSocket,
     run: Run,
+    deadline: u64,
     ids: Receiver[Option[List[Bytes]]],
     ready: Sender[Option[Bytes]],
     stop: Receiver[()]
@@ -550,7 +728,16 @@ type Answer {
 }
 
 fn server(take p: ServerPlan) -> Result[Served, Failure] waits {
-    let ServerPlan(clock, r, sock: take given, run: take run, ids: take ids, ready: take ready, stop: take stop) = take p
+    let ServerPlan(
+        clock,
+        r,
+        sock: take given,
+        run: take run,
+        deadline,
+        ids: take ids,
+        ready: take ready,
+        stop: take stop,
+    ) = take p
     let mut sock = take given
     let made = iroh.create_with(r, exchange.ALPN, settings(run, run.clients))
     let mut e = match take made {
@@ -561,8 +748,9 @@ fn server(take p: ServerPlan) -> Result[Served, Failure] waits {
         },
     }
     let _ = channel.send(ready, Some(iroh.id(e)))
-    let peers = match channel.receive(ids) {
+    let peers = match channel.receive_until(ids, At(clock, deadline)) {
         Ok(Some(take keys)) => take keys,
+        Error(Empty) => return Error(TimedOut(Start)),
         _ => return Ok(Served(connections: 0, streams: 0, faults: list.new())),
     }
     for k in peers {
@@ -581,7 +769,11 @@ fn server(take p: ServerPlan) -> Result[Served, Failure] waits {
             break
         }
         let now = host.mono_ns(clock)
-        if let Error(err) = iroh.drive(mut e, clock, mut sock, mut events, now + SLICE_NS) {
+        if now >= deadline {
+            flush(mut e, clock, mut sock)
+            return Error(TimedOut(Transfer))
+        }
+        if let Error(err) = iroh.drive(mut e, clock, mut sock, mut events, order.min(now + SLICE_NS, deadline)) {
             return Error(Endpoint(label(err)))
         }
         let at = host.mono_ns(clock)
