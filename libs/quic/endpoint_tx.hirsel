@@ -61,6 +61,17 @@ fn level_wants_send(
     }
 }
 
+/// Work a 1-RTT packet carries ahead of a PMTU probe: an owed ACK, PATH_CHALLENGE,
+/// HANDSHAKE_DONE, retransmission or CRYPTO, and the multipath control frames.
+fn probe_waits(c: Connection, done: bool) -> bool {
+    (c.application.ack_pending && !c.application.ack_staged)
+        || list.len(c.application.challenge_out) > 0
+        || done
+        || list.len(c.application.resend) > 0
+        || list.len(c.application.crypto_out) > c.application.crypto_committed
+        || path_frames_pending(c.streams)
+}
+
 /// Stage packets for `c` into the current batch. Returns true when staging stopped
 /// because `out` or `tx` reached capacity while `c` still had runnable work.
 fn staged_connection(
@@ -131,6 +142,12 @@ fn staged_connection(
     // and how many of them were probes.
     let mut followed = false
     let mut follow_probed = 0u64
+    // At most one PMTU probe per poll. The early check runs once, at the first 1-RTT
+    // pass with nothing above it waiting, ahead of the stream data that would otherwise
+    // spend the window and pacer first. The late check after the loop runs only when the
+    // early one staged nothing, so a poll checks twice at most and sends one probe.
+    let mut early_mtu = true
+    let mut late_mtu = true
     while level < 3 {
         if level == 2 && c.path0_closed {
             break
@@ -150,6 +167,16 @@ fn staged_connection(
         let probe = probed < level_probes
         if level == 2 && probe && probed > 0 && !has_pending_streams(c.streams) {
             probe_streams(mut c.streams)
+        }
+        if level == 2 && early_mtu && !probe && !probe_waits(c, done) {
+            early_mtu = false
+            if let ProbeSent(
+                sent,
+            ) = stage_mtu_probe(mut staged, mut c, now, slot, mtu, pending, room, ecn, mut out, mut tx) {
+                late_mtu = false
+                pending += sent
+                room -= order.min(room, sent)
+            }
         }
         let before = list.len(out)
         let before_staged = list.len(staged)
@@ -357,8 +384,16 @@ fn staged_connection(
     recovery.set_app_limited(mut c.recovery, limited)
     c.datagram_due = datagram_wake(c.streams)
     c.release_due = gate_wake(c.streams, now)
-    if stage_mtu_probe(mut staged, mut c, now, slot, mtu, pending, ecn, mut out, mut tx) {
-        return true
+    if late_mtu {
+        match stage_mtu_probe(mut staged, mut c, now, slot, mtu, pending, room, ecn, mut out, mut tx) {
+            ProbePaced(at) => {
+                c.wake = earliest(c.wake, Some(at))
+            },
+            ProbeFull => {
+                return true
+            },
+            _ => (),
+        }
     }
     stage_paths(
         mut staged,

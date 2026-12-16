@@ -24,7 +24,11 @@ type Net {
     alt_log: List[Bytes],
     alt_bytes: u64,
     main_bytes: u64,
-    sent: u64
+    sent: u64,
+    /// Datagrams over this many bytes are lost on the main link; zero loses none.
+    main_mtu: u64,
+    /// The largest server datagram sent to the client's main address.
+    main_largest_from_server: u64
 }
 
 fn open_net() -> Net {
@@ -38,6 +42,8 @@ fn open_net() -> Net {
         alt_bytes: 0,
         main_bytes: 0,
         sent: 0,
+        main_mtu: 0,
+        main_largest_from_server: 0,
     )
 }
 
@@ -48,17 +54,24 @@ fn mp_transport(alpn: String) -> quic.TransportConfig {
     take t
 }
 
-fn mp_raw_server(random: Random, max_paths: u32) -> quic.Endpoint {
+fn mp_config(max_mtu: u16, reprobe_ns: u64) -> quic.EndpointConfig {
+    let mut config = endpoint_config()
+    config.max_mtu = max_mtu
+    config.path.reprobe_ns = reprobe_ns
+    take config
+}
+
+fn mp_raw_server(random: Random, max_paths: u32, take config: quic.EndpointConfig) -> quic.Endpoint {
     let mut profiles: List[quic.ListenerProfile] = list.with_capacity(1)
     list.push(mut profiles, quic.ListenerProfile(identity: None, transport: mp_transport("raw")))
-    let mut e = result.unwrap(quic.endpoint(random, endpoint_config(), take profiles))
+    let mut e = result.unwrap(quic.endpoint(random, take config, take profiles))
     result.unwrap(quic.listen_raw(mut e, "raw", server_public(), server_key("tls_serve")))
     result.unwrap(quic.set_multipath(mut e, max_paths))
     take e
 }
 
-fn mp_dialer(random: Random, max_paths: u32) -> quic.Endpoint {
-    let mut e = result.unwrap(quic.endpoint(random, endpoint_config(), list.new()))
+fn mp_dialer(random: Random, max_paths: u32, take config: quic.EndpointConfig) -> quic.Endpoint {
+    let mut e = result.unwrap(quic.endpoint(random, take config, list.new()))
     result.unwrap(quic.set_multipath(mut e, max_paths))
     take e
 }
@@ -116,7 +129,10 @@ fn flow(
             }
         } else if main {
             net.main_bytes += len
-            lost = net.cut_main
+            lost = net.cut_main || (net.main_mtu > 0 && len > net.main_mtu)
+            if !from_client {
+                net.main_largest_from_server = order.max(net.main_largest_from_server, len)
+            }
         }
         if !lost {
             quic.receive_datagram(mut receiver, mut events, now, from, 0, mut wire, at, len)
@@ -269,8 +285,22 @@ fn raw_pair(
     mut at_client: List[quic.Event],
     mut at_server: List[quic.Event],
 ) -> (quic.Endpoint, quic.Endpoint, quic.ConnectionHandle, quic.ConnectionHandle, u64) {
-    let mut server = mp_raw_server(random, max_paths)
-    let mut client = mp_dialer(random, max_paths)
+    let reprobe_ns = quic.path_defaults().reprobe_ns
+    raw_pair_sized(random, max_paths, 1200, reprobe_ns, mut net, mut at_client, mut at_server)
+}
+
+/// raw_pair with both ends at `max_mtu` and PMTU_RAISE_TIMER `reprobe_ns`.
+fn raw_pair_sized(
+    random: Random,
+    max_paths: u32,
+    max_mtu: u16,
+    reprobe_ns: u64,
+    mut net: Net,
+    mut at_client: List[quic.Event],
+    mut at_server: List[quic.Event],
+) -> (quic.Endpoint, quic.Endpoint, quic.ConnectionHandle, quic.ConnectionHandle, u64) {
+    let mut server = mp_raw_server(random, max_paths, mp_config(max_mtu, reprobe_ns))
+    let mut client = mp_dialer(random, max_paths, mp_config(max_mtu, reprobe_ns))
     let c = result
         .unwrap(quic.connect_raw(
         mut client,
@@ -524,6 +554,88 @@ fn one_stream_survives_route_changes(random: Random) -> Result[(), ()] {
     if quic.drop_count(server, PacketProtection) != 0
         || quic.drop_count(client, PacketProtection) != 0 {
         fail("a packet on some path failed to open")
+    }
+    Ok(())
+}
+
+/// bug: the server keeps searching path 0's MTU after its peer abandoned path 0: a probe
+/// leaves on the abandoned path, or a due PMTU_RAISE_TIMER that can no longer fire stays
+/// in the past and the server's next deadline never moves past now.
+/// oracle: draft-ietf-quic-multipath §3.4: no new packet is sent on an abandoned path,
+/// and RFC 8899 §5.1.1 probes only the path under search. The main link carries 1,599
+/// bytes, so path 0 converges there with its 500 ms raise timer pending and nothing in
+/// flight. Path 1 carries nothing above 1,200 bytes, and the law writes no more after
+/// the abandon.
+@test
+fn abandoned_path_zero_ends_its_mtu_search(random: Random) -> Result[(), ()] {
+    let mut net = open_net()
+    net.main_mtu = 1599
+    let mut at_client: List[quic.Event] = list.new()
+    let mut at_server: List[quic.Event] = list.new()
+    let (client0, server0, c, s, t0) = raw_pair_sized(
+        random,
+        4,
+        1600,
+        500 * MS,
+        mut net,
+        mut at_client,
+        mut at_server,
+    )
+    let mut client = client0
+    let mut server = server0
+    let mut t = open_alt(mut client, mut server, mut net, c, s, t0, mut at_client, mut at_server)
+    // The search ends with a 1,599-byte probe once the 1,600-byte ceiling is refuted,
+    // while a trickle of server data keeps path 0 in use.
+    let trickle = result.unwrap(quic.open(mut server, s, false))
+    for _ in 0u64 .. 400 {
+        net.main_largest_from_server = 0
+        let _ = result.unwrap(quic.write(mut server, s, trickle, pattern(64, 9), false))
+        step(mut client, mut server, mut net, t, mut at_client, mut at_server)
+        t += 5 * MS
+        if net.main_largest_from_server == 1599 {
+            break
+        }
+    }
+    if net.main_largest_from_server != 1599 {
+        fail("the server's search did not settle on the 1,599-byte main link")
+    }
+    result.unwrap(quic.send_frames(mut client, c, b"\x7e\x75\x00\x00"))
+    net.main_largest_from_server = 0
+    t = run_for(mut client, mut server, mut net, t, 30, 50 * MS, mut at_client, mut at_server)
+    let Some(zero) = path_of(quic.paths(server, s), 0) else {
+        fail("the server stopped reporting path 0")
+    }
+    if !zero.closing {
+        fail("the server did not take PATH_ABANDON for path 0")
+    }
+    if net.main_largest_from_server > 1200 {
+        fail("the server probed path 0 after its peer abandoned it")
+    }
+    quic.timeout(mut server, mut at_server, t)
+    let mut wire: Bytes = list.with_capacity(64 * 1200)
+    let mut packets: List[quic.Output] = list.with_capacity(65)
+    for _ in 0u64 .. 64 {
+        list.clear(mut wire)
+        list.clear(mut packets)
+        let wake = quic.poll(mut server, mut wire, mut packets, t)
+        let mut count = 0u64
+        for output in packets {
+            if let Transmit(..) = output {
+                count += 1
+            }
+        }
+        quic.committed(mut server, t, count)
+        if count == 0 {
+            if let Some(at) = wake {
+                if at <= t {
+                    fail("the server's next deadline after a quiet poll is not in the future")
+                }
+            }
+            break
+        }
+    }
+    if closed(at_client) || closed(at_server) {
+        fail("abandoning path 0 closed a connection that still had path 1")
     }
     Ok(())
 }
