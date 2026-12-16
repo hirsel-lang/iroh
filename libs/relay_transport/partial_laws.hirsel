@@ -431,12 +431,22 @@ fn short_udp_sends_commit_exactly_what_left(n: Net, c: Clock, r: Random, tasks: 
     let (
         take a_sock,
         _,
-    ) = result.unwrap(host.udp_bind(shorted, std.net.localhost(0), net.udp_defaults()))
+    ) = result
+        .unwrap(host.udp_bind(
+        shorted,
+        std.net.localhost(0),
+        iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu),
+    ))
     let mut a_udp = take a_sock
     let (
         take d_sock,
         d_addr,
-    ) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    ) = result
+        .unwrap(host.udp_bind(
+        n,
+        std.net.localhost(0),
+        iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu),
+    ))
     let mut d_udp = take d_sock
     let mut d = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
     let mut d_events: List[quic.Event] = list.new()
@@ -516,12 +526,22 @@ fn stalled_relay_leaves_a_direct_stream_flowing(n: Net, c: Clock, r: Random, tas
     let (
         take a_sock,
         _,
-    ) = result.unwrap(host.udp_bind(shorted, std.net.localhost(0), net.udp_defaults()))
+    ) = result
+        .unwrap(host.udp_bind(
+        shorted,
+        std.net.localhost(0),
+        iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu),
+    ))
     let mut a_udp = take a_sock
     let (
         take d_sock,
         d_addr,
-    ) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    ) = result
+        .unwrap(host.udp_bind(
+        n,
+        std.net.localhost(0),
+        iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu),
+    ))
     let mut d_udp = take d_sock
     let mut d = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
     let mut d_events: List[quic.Event] = list.new()

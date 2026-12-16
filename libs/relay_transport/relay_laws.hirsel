@@ -444,9 +444,25 @@ fn keepalive_notices_a_silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks) w
 fn dead_relay_leaves_direct_udp_working(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
     let hub = start_relay(n, c, tasks, 1, 20000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
-    let (take a_sock, _) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    let (
+        take a_sock,
+        _,
+    ) = result
+        .unwrap(host.udp_bind(
+        n,
+        std.net.localhost(0),
+        iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu),
+    ))
     let mut a_udp = take a_sock
-    let (take c_sock, c_addr) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    let (
+        take c_sock,
+        c_addr,
+    ) = result
+        .unwrap(host.udp_bind(
+        n,
+        std.net.localhost(0),
+        iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu),
+    ))
     let mut c_udp = take c_sock
     let mut direct = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
     let mut direct_events: List[quic.Event] = list.new()
