@@ -1,0 +1,779 @@
+// Public key of the Ed25519 secret [42; 32], as the stock relay tests use it.
+const KEY42: String = "197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61"
+
+// y = 2 has no x on edwards25519: (4 - 1) / (4d + 1) is not a square mod p.
+const OFF_CURVE: String = "0200000000000000000000000000000000000000000000000000000000000000"
+
+fn hex(s: String) -> Bytes {
+    let src = string.as_bytes(s)
+    let mut out: Bytes = list.new()
+    let mut high = 0u8
+    let mut half = false
+    for c in src {
+        if c == b' ' || c == b'\n' {
+            continue
+        }
+        let d = match int.ascii_digit(c, 16) {
+            Some(d) => d,
+            None => fail("bad hex digit"),
+        }
+        if half {
+            list.push(mut out, (high << 4) | d)
+        } else {
+            high = d
+        }
+        half = !half
+    }
+    assert(!half)
+    out
+}
+
+fn text(s: String) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, string.as_bytes(s))
+    out
+}
+
+fn hexs(parts: List[String]) -> Bytes {
+    let mut out: Bytes = list.new()
+    for p in parts {
+        list.append(mut out, hex(p))
+    }
+    out
+}
+
+fn dr(msg: Bytes, v: relay_wire.Version) -> Result[relay_wire.RelayMsg, relay_wire.WireError] {
+    let mut ids = relay_wire.id_cache(0)
+    relay_wire.decode_relay(msg, v, mut ids)
+}
+
+fn dc(msg: Bytes) -> Result[relay_wire.ClientMsg, relay_wire.WireError] {
+    let mut ids = relay_wire.id_cache(0)
+    relay_wire.decode_client(msg, mut ids)
+}
+
+fn ok[T](take r: Result[T, relay_wire.WireError]) -> T {
+    match take r {
+        Ok(v) => v,
+        Error(_) => fail("unexpected wire error"),
+    }
+}
+
+fn refused[T](r: Result[T, relay_wire.WireError]) -> Option[relay_wire.WireError] {
+    match r {
+        Ok(_) => None,
+        Error(e) => Some(e),
+    }
+}
+
+fn whole(contents: Bytes, ecn: u8, segment: u16) -> relay_wire.Batch {
+    relay_wire.Batch(ecn, segment, at: 0, len: list.len(contents))
+}
+
+fn span(msg: Bytes, at: u64, len: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    list.append(mut out, list.slice(msg, at, at + len))
+    out
+}
+
+// The relay-to-client encodings the stock relay pins, checked byte for byte, and each
+// decoded back to the same frame under the version that allows it.
+@test
+fn relay_to_client_snapshot() -> Result[(), ()] {
+    let key = hex(KEY42)
+    let hello = text("Hello World!")
+    let mut out: Bytes = list.new()
+
+    ok(relay_wire.put_health(mut out, text("Hello? Yes this is dog.")))
+    assert(out == hex("0b 48 65 6c 6c 6f 3f 20 59 65 73 20 74 68 69 73 20 69 73 20 64 6f 67 2e"))
+    assert(dr(out, V1) == Ok(Health(at: 1, len: 23)))
+
+    out = list.new()
+    ok(relay_wire.put_endpoint_gone(mut out, key))
+    assert(out == hex("08 197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61"))
+    assert(dr(out, V3) == Ok(EndpointGone(id: 1)))
+
+    out = list.new()
+    ok(relay_wire.put_ping(mut out, 0x2a2a2a2a2a2a2a2a))
+    assert(out == hex("09 2a 2a 2a 2a 2a 2a 2a 2a"))
+    assert(dr(out, V3) == Ok(Ping(0x2a2a2a2a2a2a2a2a)))
+
+    out = list.new()
+    ok(relay_wire.put_pong(mut out, 0x2a2a2a2a2a2a2a2a))
+    assert(out == hex("0a 2a 2a 2a 2a 2a 2a 2a 2a"))
+    assert(dr(out, V3) == Ok(Pong(0x2a2a2a2a2a2a2a2a)))
+
+    out = list.new()
+    ok(relay_wire.put_relay_datagrams(mut out, key, whole(hello, 3, 6), hello))
+    assert(out == hex("07 197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61 03 00 06 48 65 6c 6c 6f 20 57 6f 72 6c 64 21"))
+    assert(
+        dr(out, V3)
+            == Ok(Datagrams(src: 1, batch: relay_wire.Batch(ecn: 3, segment: 6, at: 36, len: 12)))
+    )
+
+    out = list.new()
+    ok(relay_wire.put_relay_datagrams(mut out, key, whole(hello, 3, 0), hello))
+    assert(out == hex("06 197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61 03 48 65 6c 6c 6f 20 57 6f 72 6c 64 21"))
+    assert(
+        dr(out, V3)
+            == Ok(Datagrams(src: 1, batch: relay_wire.Batch(ecn: 3, segment: 0, at: 34, len: 12)))
+    )
+
+    out = list.new()
+    ok(relay_wire.put_restarting(mut out, 10, 20))
+    assert(out == hex("0c 00 00 00 0a 00 00 00 14"))
+    assert(dr(out, V3) == Ok(Restarting(reconnect_in_ms: 10, try_for_ms: 20)))
+
+    out = list.new()
+    ok(relay_wire.put_status(mut out, SameEndpointIdConnected))
+    assert(out == hex("0d 01"))
+    assert(dr(out, V2) == Ok(RelayStatus(SameEndpointIdConnected)))
+
+    out = list.new()
+    ok(relay_wire.put_status(mut out, RateLimited))
+    assert(out == hex("0d 02"))
+    assert(dr(out, V3) == Ok(RelayStatus(RateLimited)))
+    Ok(())
+}
+
+@test
+fn client_to_relay_snapshot() -> Result[(), ()] {
+    let key = hex(KEY42)
+    let hello = text("Hello World!")
+    let mut out: Bytes = list.new()
+
+    ok(relay_wire.put_ping(mut out, 0x2a2a2a2a2a2a2a2a))
+    assert(out == hex("09 2a 2a 2a 2a 2a 2a 2a 2a"))
+    assert(dc(out) == Ok(Ping(0x2a2a2a2a2a2a2a2a)))
+
+    out = list.new()
+    ok(relay_wire.put_pong(mut out, 0x2a2a2a2a2a2a2a2a))
+    assert(out == hex("0a 2a 2a 2a 2a 2a 2a 2a 2a"))
+    assert(dc(out) == Ok(Pong(0x2a2a2a2a2a2a2a2a)))
+
+    out = list.new()
+    ok(relay_wire.put_client_datagrams(mut out, key, whole(hello, 3, 6), hello))
+    assert(out == hex("05 197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61 03 00 06 48 65 6c 6c 6f 20 57 6f 72 6c 64 21"))
+    assert(
+        dc(out)
+            == Ok(Datagrams(dst: 1, batch: relay_wire.Batch(ecn: 3, segment: 6, at: 36, len: 12)))
+    )
+
+    out = list.new()
+    ok(relay_wire.put_client_datagrams(mut out, key, whole(hello, 3, 0), hello))
+    assert(out == hex("04 197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d61 03 48 65 6c 6c 6f 20 57 6f 72 6c 64 21"))
+    assert(
+        dc(out)
+            == Ok(Datagrams(dst: 1, batch: relay_wire.Batch(ecn: 3, segment: 0, at: 34, len: 12)))
+    )
+    Ok(())
+}
+
+// Hand-built messages, independent of the encoders: a frame type in any QUIC varint
+// width, the ECN byte reduced to its two low bits, a zero segment size, and a Status byte
+// that no version names.
+@test
+fn hand_built_messages() -> Result[(), ()] {
+    let two_byte = hexs(["40 06 ", KEY42, " 02 ff"])
+    assert(
+        dr(two_byte, V3)
+            == Ok(Datagrams(src: 2, batch: relay_wire.Batch(ecn: 2, segment: 0, at: 35, len: 1)))
+    )
+    let eight_byte = hex("c0 00 00 00 00 00 00 0d 07 99")
+    assert(dr(eight_byte, V2) == Ok(RelayStatus(Unknown(7))))
+    let four_byte_ping = hex("80 00 00 09 01 02 03 04 05 06 07 08")
+    assert(dc(four_byte_ping) == Ok(Ping(0x0102030405060708)))
+    let high_ecn = hexs(["04 ", KEY42, " fd 41 42"])
+    assert(
+        dc(high_ecn)
+            == Ok(Datagrams(dst: 1, batch: relay_wire.Batch(ecn: 1, segment: 0, at: 34, len: 2)))
+    )
+    let zero_segment = hexs(["07 ", KEY42, " 00 00 00 aa bb"])
+    assert(
+        dr(zero_segment, V3)
+            == Ok(Datagrams(src: 1, batch: relay_wire.Batch(ecn: 0, segment: 0, at: 36, len: 2)))
+    )
+    // An empty datagram is valid relay traffic and holds no QUIC packet.
+    let empty = hexs(["06 ", KEY42, " 00"])
+    let got = dr(empty, V3)
+    assert(got == Ok(Datagrams(src: 1, batch: relay_wire.Batch(ecn: 0, segment: 0, at: 34, len: 0))))
+    if let Ok(Datagrams(batch, ..)) = got {
+        assert(relay_wire.datagram_count(batch) == 0)
+    }
+    // Status reads its first byte and ignores the rest, as the stock client does.
+    assert(dr(hex("0d 00 ff ff"), V3) == Ok(RelayStatus(Healthy)))
+    let restart = hex("0c ff ff ff ff 00 00 00 01")
+    assert(dr(restart, V1) == Ok(Restarting(reconnect_in_ms: 4294967295, try_for_ms: 1)))
+    Ok(())
+}
+
+@test
+fn frame_type_refusals() -> Result[(), ()] {
+    assert(dr(list.new(), V3) == Error(TypeTruncated))
+    assert(dc(list.new()) == Error(TypeTruncated))
+    assert(dr(hex("40"), V3) == Error(TypeTruncated))
+    assert(dc(hex("c0 00 00 00 00 00 00")) == Error(TypeTruncated))
+    assert(dr(hex("0e"), V3) == Error(UnknownFrameType(14)))
+    assert(dc(hex("7f ff")) == Error(UnknownFrameType(16383)))
+    assert(dr(hex("ff ff ff ff ff ff ff ff"), V3) == Error(UnknownFrameType(0x3fffffffffffffff)))
+    // Each direction refuses the other's frames and the handshake frames.
+    let to_relay = hexs(["04 ", KEY42, " 00 01"])
+    assert(dr(to_relay, V3) == Error(InvalidFrameType(ClientToRelayDatagram)))
+    let from_relay = hexs(["06 ", KEY42, " 00 01"])
+    assert(dc(from_relay) == Error(InvalidFrameType(RelayToClientDatagram)))
+    assert(dr(hex("00 01 02"), V3) == Error(InvalidFrameType(ServerChallenge)))
+    assert(dc(hex("01")) == Error(InvalidFrameType(ClientAuth)))
+    assert(dc(hex("0d 00")) == Error(InvalidFrameType(Status)))
+    assert(dc(hex("08")) == Error(InvalidFrameType(EndpointGone)))
+    Ok(())
+}
+
+@test
+fn fixed_lengths_and_short_bodies() -> Result[(), ()] {
+    // A datagram frame of only its type used to be an out-of-range slice upstream.
+    assert(dc(hex("04")) == Error(InvalidFrame))
+    assert(dc(hex("05")) == Error(InvalidFrame))
+    assert(dr(hex("06 00 00"), V3) == Error(InvalidFrame))
+    // The id alone, then the id with too little batch header.
+    assert(dr(hexs(["06 ", KEY42]), V3) == Error(InvalidFrame))
+    assert(dc(hexs(["05 ", KEY42, " 00 00"])) == Error(InvalidFrame))
+    assert(
+        dc(hexs(["05 ", KEY42, " 00 00 04"]))
+            == Ok(Datagrams(dst: 1, batch: relay_wire.Batch(ecn: 0, segment: 4, at: 36, len: 0)))
+    )
+    assert(dr(hex("09 01 02 03 04 05 06 07"), V3) == Error(InvalidFrame))
+    assert(dr(hex("0a 01 02 03 04 05 06 07 08 09"), V3) == Error(InvalidFrame))
+    assert(dc(hex("09")) == Error(InvalidFrame))
+    assert(dr(hex("0c 00 00 00 01 00 00 00"), V3) == Error(InvalidFrame))
+    assert(dr(hex("0d"), V3) == Error(InvalidFrame))
+    let short_id = hex("08 197f6b23e16c8532c6abc838facd5ea789be0c76b2920334039bfa8b3d368d")
+    assert(dr(short_id, V3) == Error(InvalidFrame))
+    let long_id = hexs(["08 ", KEY42, " 00"])
+    assert(dr(long_id, V3) == Error(InvalidFrame))
+    Ok(())
+}
+
+// Health exists only in version 1 and Status only from version 2. The version is checked
+// before the body, so an empty Status in version 1 is refused for its version.
+@test
+fn version_gates() -> Result[(), ()] {
+    let health = hex("0b 6f 6b")
+    assert(dr(health, V1) == Ok(Health(at: 1, len: 2)))
+    assert(dr(health, V2) == Error(FrameNotAllowedInVersion))
+    assert(dr(health, V3) == Error(FrameNotAllowedInVersion))
+    assert(dr(hex("0b ff"), V1) == Error(InvalidHealthText))
+    assert(dr(hex("0b ff"), V2) == Error(FrameNotAllowedInVersion))
+    assert(dr(hex("0b"), V1) == Ok(Health(at: 1, len: 0)))
+    assert(dr(hex("0d 02"), V1) == Error(FrameNotAllowedInVersion))
+    assert(dr(hex("0d"), V1) == Error(FrameNotAllowedInVersion))
+    assert(dr(hex("0d 02"), V2) == Ok(RelayStatus(RateLimited)))
+    let mut out: Bytes = list.new()
+    assert(relay_wire.put_health(mut out, hex("c3 28")) == Error(InvalidHealthText))
+    assert(out == list.new())
+
+    assert(relay_wire.version_of(string.as_bytes("iroh-relay-v3")) == Some(V3))
+    assert(relay_wire.version_of(string.as_bytes("iroh-relay-v2")) == Some(V2))
+    assert(relay_wire.version_of(string.as_bytes("iroh-relay-v1")) == Some(V1))
+    assert(relay_wire.version_of(string.as_bytes("iroh-relay-v4")) == None)
+    assert(relay_wire.version_of(string.as_bytes("iroh-relay-v3 ")) == None)
+    assert(relay_wire.version_of(string.as_bytes("IROH-RELAY-V3")) == None)
+    let all: List[relay_wire.Version] = [V1, V2, V3]
+    for v in all {
+        assert(relay_wire.version_of(string.as_bytes(relay_wire.protocol(v))) == Some(v))
+    }
+    Ok(())
+}
+
+fn client_frame_of_len(len: u64, batch: bool) -> Bytes {
+    let mut out = hex(if batch {
+        "05"
+    } else {
+        "04"
+    })
+    list.append(mut out, hex(KEY42))
+    list.push(mut out, 0u8)
+    if batch {
+        list.put_word_be(mut out, 1200u16)
+    }
+    while list.len(out) < len {
+        list.push(mut out, 0u8)
+    }
+    out
+}
+
+// Client to relay counts the whole message: 64 KiB passes and one more byte is refused,
+// for both datagram types, on decode and on encode.
+@test
+fn client_to_relay_size_limit() -> Result[(), ()] {
+    for batch in [false, true] {
+        let at_limit = client_frame_of_len(65536, batch)
+        let head: u64 = if batch {
+            36
+        } else {
+            34
+        }
+        let segment: u16 = if batch {
+            1200
+        } else {
+            0
+        }
+        assert(
+            dc(at_limit)
+                == Ok(Datagrams(dst: 1, batch: relay_wire.Batch(ecn: 0, segment, at: head, len: 65536 - head)))
+        )
+        assert(dc(client_frame_of_len(65537, batch)) == Error(FrameTooLarge(65537)))
+
+        let payload = list.filled(65536 - head + 1, 0u8)
+        let mut out: Bytes = list.new()
+        let fits = relay_wire.Batch(ecn: 0, segment, at: 1, len: 65536 - head)
+        ok(relay_wire.put_client_datagrams(mut out, hex(KEY42), fits, payload))
+        assert(out == at_limit)
+        let mut refused = text("kept")
+        let over = relay_wire.Batch(ecn: 0, segment, at: 0, len: 65536 - head + 1)
+        assert(relay_wire.put_client_datagrams(mut refused, hex(KEY42), over, payload) == Error(FrameTooLarge(65537)))
+        assert(refused == text("kept"))
+    }
+    Ok(())
+}
+
+// Relay to client counts only the body after the type, so a message one byte longer than
+// 64 KiB still decodes, and the encoder allows the same.
+@test
+fn relay_to_client_size_limit() -> Result[(), ()] {
+    for batch in [false, true] {
+        let head: u64 = if batch {
+            35
+        } else {
+            33
+        }
+        let segment: u16 = if batch {
+            1200
+        } else {
+            0
+        }
+        let payload = list.filled(65536 - head + 1, 7u8)
+        let mut out: Bytes = list.new()
+        let fits = relay_wire.Batch(ecn: 2, segment, at: 0, len: 65536 - head)
+        ok(relay_wire.put_relay_datagrams(mut out, hex(KEY42), fits, payload))
+        assert(list.len(out) == 65537)
+        assert(
+            dr(out, V3)
+                == Ok(Datagrams(src: 1, batch: relay_wire.Batch(ecn: 2, segment, at: head + 1, len: 65536 - head)))
+        )
+        list.push(mut out, 7u8)
+        assert(dr(out, V3) == Error(FrameTooLarge(65537)))
+        let over = relay_wire.Batch(ecn: 2, segment, at: 0, len: 65536 - head + 1)
+        let mut refused: Bytes = list.new()
+        assert(relay_wire.put_relay_datagrams(mut refused, hex(KEY42), over, payload) == Error(FrameTooLarge(65537)))
+        assert(refused == list.new())
+    }
+    // Health counts the same way, and the limit applies before the version gate.
+    let mut health = hex("0b")
+    list.append(mut health, list.filled(65536, b'a'))
+    assert(dr(health, V1) == Ok(Health(at: 1, len: 65536)))
+    list.push(mut health, b'a')
+    assert(dr(health, V3) == Error(FrameTooLarge(65537)))
+    Ok(())
+}
+
+@test
+fn encoder_refusals() -> Result[(), ()] {
+    let payload = text("abc")
+    let mut out = text("x")
+    let short_key = list.filled(31, 1u8)
+    assert(relay_wire.put_client_datagrams(mut out, short_key, whole(payload, 0, 0), payload) == Error(InvalidPublicKey))
+    assert(relay_wire.put_relay_datagrams(mut out, hex(KEY42), whole(payload, 4, 0), payload) == Error(EcnBits(4)))
+    let outside = relay_wire.Batch(ecn: 0, segment: 0, at: 2, len: 2)
+    assert(relay_wire.put_client_datagrams(mut out, hex(KEY42), outside, payload) == Error(Bounds))
+    assert(relay_wire.put_endpoint_gone(mut out, short_key) == Error(InvalidPublicKey))
+    assert(out == text("x"))
+    // Encoders append one message after what the buffer already holds.
+    ok(relay_wire.put_ping(mut out, 1))
+    ok(relay_wire.put_status(mut out, Unknown(9)))
+    assert(out == hex("78 09 00 00 00 00 00 00 00 01 0d 09"))
+    Ok(())
+}
+
+// Expected validity from Euler's criterion on (y^2 - 1)(d y^2 + 1) computed independently
+// with arbitrary-precision integers, after reducing y mod p and clearing the sign bit.
+@test
+fn endpoint_id_curve_check() -> Result[(), ()] {
+    let expected = [true, true, false, true, true, true, true, false, false, true, true, false]
+    for y in 0u64 .. 12 {
+        let mut id = list.filled(32, 0u8)
+        let _ = list.set(mut id, 0, int.narrow(y))
+        assert(relay_wire.valid_endpoint_id(id) == expected[y])
+    }
+    let cases = [
+        ("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a", true),
+        (KEY42, true),
+        // p, p + 1 and p + 2: noncanonical encodings of 0, 1 and 2.
+        ("edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", true),
+        ("eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", true),
+        ("efffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", false),
+        ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f", true),
+        // y = 1 with the sign bit set: x = 0, and the stock parser ignores the sign.
+        ("0100000000000000000000000000000000000000000000000000000000000080", true),
+        ("0200000000000000000000000000000000000000000000000000000000000080", false),
+        ("ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", true),
+        ("0101010101010101010101010101010101010101010101010101010101010101", true),
+    ]
+    for (h, ok) in cases {
+        assert(relay_wire.valid_endpoint_id(hex(h)) == ok)
+    }
+    assert(!relay_wire.valid_endpoint_id(list.filled(31, 0u8)))
+    assert(!relay_wire.valid_endpoint_id(list.filled(33, 0u8)))
+    Ok(())
+}
+
+// Every id a datagram or EndpointGone carries is checked; a cached slot never admits a
+// different id that maps to it.
+@test
+fn endpoint_ids_on_the_wire() -> Result[(), ()] {
+    assert(dr(hexs(["08 ", OFF_CURVE]), V3) == Error(InvalidPublicKey))
+    assert(dr(hexs(["06 ", OFF_CURVE, " 00"]), V3) == Error(InvalidPublicKey))
+    assert(dc(hexs(["05 ", OFF_CURVE, " 00 00 01"])) == Error(InvalidPublicKey))
+    // The id is checked before the batch header.
+    assert(dc(hexs(["05 ", OFF_CURVE])) == Error(InvalidPublicKey))
+
+    let mut one_slot = relay_wire.id_cache(1)
+    let good = hexs(["04 ", KEY42, " 00"])
+    let off = hexs(["04 ", OFF_CURVE, " 00"])
+    let y3 = hex("04 0300000000000000000000000000000000000000000000000000000000000000 00")
+    for _ in 0u64 .. 2 {
+        assert(relay_wire.decode_client(good, mut one_slot) == Ok(Datagrams(dst: 1, batch: relay_wire.Batch(ecn: 0, segment: 0, at: 34, len: 0))))
+        assert(relay_wire.decode_client(off, mut one_slot) == Error(InvalidPublicKey))
+        assert(relay_wire.decode_client(y3, mut one_slot) == Ok(Datagrams(dst: 1, batch: relay_wire.Batch(ecn: 0, segment: 0, at: 34, len: 0))))
+    }
+    // Ids that differ only after the first eight bytes share a slot.
+    let mut wide = relay_wire.id_cache(64)
+    let valid_y9 = hex("04 0900000000000000000000000000000000000000000000000000000000000000 00")
+    let invalid_y = hex("04 0900000000000000000000000000000000000000000000000000000000000001 00")
+    assert(relay_wire.decode_client(valid_y9, mut wide) != Error(InvalidPublicKey))
+    let mut id = list.filled(32, 0u8)
+    let _ = list.set(mut id, 0, 9u8)
+    let _ = list.set(mut id, 31, 1u8)
+    let collide_ok = relay_wire.valid_endpoint_id(id)
+    assert((relay_wire.decode_client(invalid_y, mut wide) == Error(InvalidPublicKey)) == !collide_ok)
+    assert(relay_wire.decode_client(valid_y9, mut wide) != Error(InvalidPublicKey))
+    Ok(())
+}
+
+fn datagrams(contents: Bytes, b: relay_wire.Batch) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    for i in 0u64 .. relay_wire.datagram_count(b) {
+        let d = relay_wire.datagram_at(b, i)
+        assert(d.ecn == b.ecn && d.segment == 0)
+        list.push(mut out, span(contents, d.at, d.len))
+    }
+    out
+}
+
+@test
+fn batch_datagrams() -> Result[(), ()] {
+    let hello = text("Hello World!")
+    let by6 = datagrams(hello, whole(hello, 1, 6))
+    assert(by6 == [text("Hello "), text("World!")])
+    let by5 = datagrams(hello, whole(hello, 1, 5))
+    assert(by5 == [text("Hello"), text(" Worl"), text("d!")])
+    let by20 = datagrams(hello, whole(hello, 1, 20))
+    assert(by20 == [text("Hello World!")])
+    let single = datagrams(hello, whole(hello, 1, 0))
+    assert(single == [text("Hello World!")])
+    assert(relay_wire.datagram_count(relay_wire.Batch(ecn: 0, segment: 3, at: 9, len: 0)) == 0)
+    Ok(())
+}
+
+// The splitting a stock receiver applies to fit a batch into its buffers.
+@test
+fn take_segments_splits() -> Result[(), ()] {
+    // Fifteen datagrams of 10 bytes, at most ten at a time.
+    let mut b = relay_wire.Batch(ecn: 2, segment: 10, at: 100, len: 150)
+    let first = relay_wire.take_segments(mut b, 10)
+    assert(first == relay_wire.Batch(ecn: 2, segment: 10, at: 100, len: 100))
+    assert(b == relay_wire.Batch(ecn: 2, segment: 10, at: 200, len: 50))
+    let rest = relay_wire.take_segments(mut b, 10)
+    assert(rest == relay_wire.Batch(ecn: 2, segment: 10, at: 200, len: 50))
+    assert(b == relay_wire.Batch(ecn: 2, segment: 0, at: 250, len: 0))
+
+    // A single datagram comes back whole and empties the batch.
+    let mut one = relay_wire.Batch(ecn: 1, segment: 0, at: 5, len: 1400)
+    assert(relay_wire.take_segments(mut one, 1) == relay_wire.Batch(ecn: 1, segment: 0, at: 5, len: 1400))
+    assert(one == relay_wire.Batch(ecn: 1, segment: 0, at: 1405, len: 0))
+
+    // Taking one datagram returns it without a segment size; once only one remains,
+    // the batch drops its own.
+    let mut two = relay_wire.Batch(ecn: 0, segment: 6, at: 0, len: 11)
+    assert(relay_wire.take_segments(mut two, 1) == relay_wire.Batch(ecn: 0, segment: 0, at: 0, len: 6))
+    assert(two == relay_wire.Batch(ecn: 0, segment: 0, at: 6, len: 5))
+
+    // A last short datagram is part of the taken batch.
+    let mut short = relay_wire.Batch(ecn: 0, segment: 6, at: 0, len: 11)
+    assert(relay_wire.take_segments(mut short, 5) == relay_wire.Batch(ecn: 0, segment: 6, at: 0, len: 11))
+    assert(short == relay_wire.Batch(ecn: 0, segment: 0, at: 11, len: 0))
+
+    // A buffer too small for one segment takes nothing, and the batch stays as it was.
+    let mut wide = relay_wire.Batch(ecn: 0, segment: 2000, at: 0, len: 4000)
+    let none = relay_wire.take_segments(mut wide, 1472 / 2000)
+    assert(none == relay_wire.Batch(ecn: 0, segment: 0, at: 0, len: 0))
+    assert(wide == relay_wire.Batch(ecn: 0, segment: 2000, at: 0, len: 4000))
+
+    // A huge count takes the rest without overflowing.
+    let mut all = relay_wire.Batch(ecn: 0, segment: 65535, at: 0, len: 131071)
+    let got = relay_wire.take_segments(mut all, 0xffffffffffffffff)
+    assert(got == relay_wire.Batch(ecn: 0, segment: 65535, at: 0, len: 131071))
+    Ok(())
+}
+
+fn numbered(n: u64, len: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len)
+    for i in 0u64 .. len {
+        list.push(mut out, int.truncate((n * 31 + i) & 0xff))
+    }
+    out
+}
+
+// Packing equal datagrams and one short last one, then decoding the result back to the
+// same datagrams in order.
+@test
+fn client_batch_packs_and_decodes() -> Result[(), ()] {
+    let key = hex(KEY42)
+    let mut out = text("prefix")
+    let mut b = ok(relay_wire.open_batch(mut out, key, 2))
+    let mut sent: List[Bytes] = list.new()
+    for n in 0u64 .. 3 {
+        let d = numbered(n, 1200)
+        assert(ok(relay_wire.add_datagram(mut b, mut out, d, 0, 1200, 2)))
+        list.push(mut sent, take d)
+    }
+    let last = numbered(3, 500)
+    // Different ECN bits or a longer datagram start a new message.
+    assert(!ok(relay_wire.add_datagram(mut b, mut out, numbered(9, 1200), 0, 1200, 3)))
+    assert(!ok(relay_wire.add_datagram(mut b, mut out, numbered(9, 1201), 0, 1201, 2)))
+    assert(ok(relay_wire.add_datagram(mut b, mut out, last, 0, 500, 2)))
+    list.push(mut sent, take last)
+    // Nothing follows a short datagram.
+    assert(!ok(relay_wire.add_datagram(mut b, mut out, numbered(9, 100), 0, 100, 2)))
+    assert(relay_wire.add_datagram(mut b, mut out, list.new(), 0, 0, 2) == Error(EmptyDatagram))
+    assert(relay_wire.close_batch(b, mut out) == 4)
+
+    assert(span(out, 0, 6) == text("prefix"))
+    let msg = span(out, 6, list.len(out) - 6)
+    assert(msg[0] == 5u8 && msg[33] == 2u8 && msg[34] == 0x04u8 && msg[35] == 0xb0u8 && list.len(msg) == 36 + 3 * 1200 + 500)
+    match dc(msg) {
+        Ok(Datagrams(dst, batch)) => {
+            assert(span(msg, dst, 32) == key)
+            assert(batch.ecn == 2 && batch.segment == 1200)
+            assert(datagrams(msg, batch) == sent)
+        },
+        _ => fail("the packed batch must decode"),
+    }
+    Ok(())
+}
+
+// One datagram is sent as the single type, byte for byte what the direct encoder writes;
+// no datagram leaves no message.
+@test
+fn client_batch_single_and_empty() -> Result[(), ()] {
+    let key = hex(KEY42)
+    let d = numbered(5, 1350)
+    let mut out: Bytes = list.new()
+    let mut b = ok(relay_wire.open_batch(mut out, key, 1))
+    assert(ok(relay_wire.add_datagram(mut b, mut out, d, 100, 1000, 1)))
+    assert(relay_wire.close_batch(b, mut out) == 1)
+    let mut direct: Bytes = list.new()
+    ok(relay_wire.put_client_datagrams(mut direct, key, relay_wire.Batch(ecn: 1, segment: 0, at: 100, len: 1000), d))
+    assert(out == direct)
+
+    let mut kept = text("abc")
+    let empty = ok(relay_wire.open_batch(mut kept, key, 0))
+    assert(relay_wire.close_batch(empty, mut kept) == 0)
+    assert(kept == text("abc"))
+    assert(refused(relay_wire.open_batch(mut kept, key, 4)) == Some(EcnBits(4)))
+    assert(refused(relay_wire.open_batch(mut kept, list.filled(33, 0u8), 0)) == Some(InvalidPublicKey))
+    assert(kept == text("abc"))
+
+    // The largest lone datagram uses the room the segment size would have taken.
+    let big = numbered(1, 65502)
+    let mut lone: Bytes = list.new()
+    let mut lb = ok(relay_wire.open_batch(mut lone, key, 0))
+    assert(ok(relay_wire.add_datagram(mut lb, mut lone, big, 0, 65502, 0)))
+    assert(relay_wire.close_batch(lb, mut lone) == 1)
+    assert(list.len(lone) == 65536)
+    assert(dc(lone) == Ok(Datagrams(dst: 1, batch: relay_wire.Batch(ecn: 0, segment: 0, at: 34, len: 65502))))
+    let mut too_big: Bytes = list.new()
+    let mut tb = ok(relay_wire.open_batch(mut too_big, key, 0))
+    assert(!ok(relay_wire.add_datagram(mut tb, mut too_big, numbered(1, 65503), 0, 65503, 0)))
+    Ok(())
+}
+
+// A batch takes datagrams until the next would pass 64 KiB, and every packed message
+// stays within the limit a stock relay enforces.
+@test
+fn client_batch_fills_to_the_limit() -> Result[(), ()] {
+    let key = hex(KEY42)
+    for size in [1u64, 1200u64, 1452u64, 9000u64, 32750u64, 65500u64] {
+        let d = numbered(size, size)
+        let mut out: Bytes = list.new()
+        let mut b = ok(relay_wire.open_batch(mut out, key, 0))
+        let mut n = 0u64
+        while ok(relay_wire.add_datagram(mut b, mut out, d, 0, size, 0)) {
+            n += 1
+        }
+        assert(n == relay_wire.batch_capacity(size))
+        assert(n == (65536 - 36) / size)
+        assert(relay_wire.close_batch(b, mut out) == n)
+        assert(list.len(out) <= 65536)
+        match dc(out) {
+            Ok(Datagrams(batch, ..)) => assert(relay_wire.datagram_count(batch) == n),
+            _ => fail("a full batch must decode"),
+        }
+    }
+    assert(relay_wire.batch_capacity(0) == 0)
+    assert(relay_wire.batch_capacity(65536) == 0)
+    Ok(())
+}
+
+fn reencode_relay(msg: Bytes, m: relay_wire.RelayMsg) -> Bytes {
+    let mut out: Bytes = list.new()
+    match m {
+        Datagrams(src, batch) => ok(relay_wire.put_relay_datagrams(mut out, span(msg, src, 32), batch, msg)),
+        EndpointGone(id) => ok(relay_wire.put_endpoint_gone(mut out, span(msg, id, 32))),
+        Ping(x) => ok(relay_wire.put_ping(mut out, x)),
+        Pong(x) => ok(relay_wire.put_pong(mut out, x)),
+        Health(at, len) => ok(relay_wire.put_health(mut out, span(msg, at, len))),
+        Restarting(reconnect_in_ms, try_for_ms) => ok(relay_wire.put_restarting(mut out, reconnect_in_ms, try_for_ms)),
+        RelayStatus(s) => ok(relay_wire.put_status(mut out, s)),
+    }
+    out
+}
+
+fn reencode_client(msg: Bytes, m: relay_wire.ClientMsg) -> Bytes {
+    let mut out: Bytes = list.new()
+    match m {
+        Datagrams(dst, batch) => ok(relay_wire.put_client_datagrams(mut out, span(msg, dst, 32), batch, msg)),
+        Ping(x) => ok(relay_wire.put_ping(mut out, x)),
+        Pong(x) => ok(relay_wire.put_pong(mut out, x)),
+    }
+    out
+}
+
+// Every prefix and every single-byte change of canonical messages either is refused or
+// decodes to a frame whose encoding is exactly those bytes.
+@test
+fn mutations_decode_exactly_or_refuse() -> Result[(), ()] {
+    let relay = [
+        hexs(["07 ", KEY42, " 03 00 06 48 65 6c 6c 6f 20 57 6f 72 6c 64 21"]),
+        hexs(["06 ", KEY42, " 01 aa bb"]),
+        hexs(["08 ", KEY42]),
+        hex("09 2a 2a 2a 2a 2a 2a 2a 2a"),
+        hex("0c 00 00 00 0a 00 00 00 14"),
+        hex("0d 01"),
+        hex("0b 6f 6b"),
+    ]
+    let client = [
+        hexs(["05 ", KEY42, " 03 00 06 48 65 6c 6c 6f 20 57 6f 72 6c 64 21"]),
+        hexs(["04 ", KEY42, " 02 cc"]),
+        hex("0a 01 02 03 04 05 06 07 08"),
+    ]
+    let mut cache = relay_wire.id_cache(16)
+    let mut accepted = 0u64
+    for m in relay {
+        let versions: List[relay_wire.Version] = [V1, V3]
+        for v in versions {
+            for cut in 0u64 .. list.len(m) + 1 {
+                let p = span(m, 0, cut)
+                if let Ok(f) = relay_wire.decode_relay(p, v, mut cache) {
+                    assert(reencode_relay(p, f) == p)
+                    accepted += 1
+                }
+            }
+            for at in 0u64 .. list.len(m) {
+                for x in [0x01u8, 0x40u8, 0x80u8, 0xffu8] {
+                    let mut p = span(m, 0, list.len(m))
+                    let _ = list.set(mut p, at, p[at] ^ x)
+                    if let Ok(f) = relay_wire.decode_relay(p, v, mut cache) {
+                        // A changed ECN byte keeps only its two low bits.
+                        let mut want = span(p, 0, list.len(p))
+                        if let Datagrams(batch, ..) = f {
+                            let ecn_at: u64 = if batch.segment == 0 && (p[0] == 6u8) {
+                                33
+                            } else {
+                                batch.at - 3
+                            }
+                            if ecn_at < list.len(want) && (p[0] == 6u8 || p[0] == 7u8) {
+                                let _ = list.set(mut want, ecn_at, p[ecn_at] & 3)
+                            }
+                        }
+                        if p[0] == 0x0du8 {
+                            want = span(p, 0, 2)
+                        }
+                        assert(reencode_relay(p, f) == want)
+                        accepted += 1
+                    }
+                }
+            }
+        }
+    }
+    for m in client {
+        for cut in 0u64 .. list.len(m) + 1 {
+            let p = span(m, 0, cut)
+            if let Ok(f) = relay_wire.decode_client(p, mut cache) {
+                assert(reencode_client(p, f) == p)
+                accepted += 1
+            }
+        }
+    }
+    assert(accepted > 100)
+    Ok(())
+}
+
+// Seeded random frames of every kind survive encode and decode unchanged.
+@test
+fn random_frames_round_trip() -> Result[(), ()] {
+    let key = hex(KEY42)
+    let mut state = 0x9e3779b97f4a7c15u64
+    let mut cache = relay_wire.id_cache(8)
+    for round in 0u64 .. 400 {
+        state = state ^ (state << 13)
+        state = state ^ (state >> 7)
+        state = state ^ (state << 17)
+        let len = state % 3000
+        let ecn: u8 = int.truncate((state >> 20) & 3)
+        let seg_pick = (state >> 24) % 4
+        let segment: u16 = if seg_pick == 0 || len == 0 {
+            0
+        } else {
+            int.truncate(1 + (state >> 32) % len)
+        }
+        let contents = numbered(round, len + 7)
+        let b = relay_wire.Batch(ecn, segment, at: 7, len)
+        let mut c: Bytes = list.new()
+        ok(relay_wire.put_client_datagrams(mut c, key, b, contents))
+        let head: u64 = if segment == 0 {
+            34
+        } else {
+            36
+        }
+        assert(relay_wire.decode_client(c, mut cache) == Ok(Datagrams(dst: 1, batch: relay_wire.Batch(ecn, segment, at: head, len))))
+        assert(span(c, head, len) == span(contents, 7, len))
+        let mut r: Bytes = list.new()
+        ok(relay_wire.put_relay_datagrams(mut r, key, b, contents))
+        assert(relay_wire.decode_relay(r, V3, mut cache) == Ok(Datagrams(src: 1, batch: relay_wire.Batch(ecn, segment, at: head, len))))
+        let x = state
+        let mut p: Bytes = list.new()
+        ok(relay_wire.put_ping(mut p, x))
+        ok(relay_wire.put_restarting(mut p, int.truncate(x), int.truncate(x >> 32)))
+        assert(relay_wire.decode_relay(span(p, 0, 9), V2, mut cache) == Ok(Ping(x)))
+        assert(relay_wire.decode_client(span(p, 0, 9), mut cache) == Ok(Ping(x)))
+        assert(
+            relay_wire.decode_relay(span(p, 9, 9), V1, mut cache)
+                == Ok(Restarting(reconnect_in_ms: int.truncate(x), try_for_ms: int.truncate(x >> 32)))
+        )
+        let s = relay_wire.status_of(int.truncate(x >> 40))
+        let mut st: Bytes = list.new()
+        ok(relay_wire.put_status(mut st, s))
+        assert(relay_wire.decode_relay(st, V3, mut cache) == Ok(RelayStatus(s)))
+    }
+    Ok(())
+}

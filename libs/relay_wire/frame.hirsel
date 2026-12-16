@@ -1,0 +1,190 @@
+// Relay session frames after login. Each frame is one WebSocket binary message: a QUIC
+// variable-length frame type followed by its body. Datagram bodies are a 32-byte endpoint
+// id, one ECN byte, a big-endian u16 segment size on the batch types only, and the
+// datagram contents.
+
+/// The relay limit on one message. A client-to-relay message counts its frame type; a
+/// relay-to-client message counts only the body after the type.
+pub const MAX_PACKET_SIZE: u64 = 65536
+
+/// The WebSocket message limit both stock ends configure. It is larger than any valid
+/// relay frame, so the session layer refuses above it before this codec sees the bytes.
+pub const MAX_FRAME_SIZE: u64 = 1048576
+
+pub const ENDPOINT_ID_LEN: u64 = 32
+
+// Type, endpoint id, ECN and segment size.
+const BATCH_HEAD: u64 = 36
+
+/// The relay protocol version the WebSocket upgrade selected in `Sec-WebSocket-Protocol`.
+pub type Version: key = V1 | V2 | V3
+
+/// The subprotocol token for `v`.
+pub fn protocol(v: Version) -> String {
+    match v {
+        V1 => "iroh-relay-v1",
+        V2 => "iroh-relay-v2",
+        V3 => "iroh-relay-v3",
+    }
+}
+
+/// The version named by an exact subprotocol token, or None for any other value.
+pub fn version_of(token: Bytes) -> Option[Version] noalloc {
+    if token == string.as_bytes("iroh-relay-v3") {
+        Some(V3)
+    } else if token == string.as_bytes("iroh-relay-v2") {
+        Some(V2)
+    } else if token == string.as_bytes("iroh-relay-v1") {
+        Some(V1)
+    } else {
+        None
+    }
+}
+
+/// 1, 2 or 3.
+pub fn version_number(v: Version) -> u8 noalloc {
+    match v {
+        V1 => 1,
+        V2 => 2,
+        V3 => 3,
+    }
+}
+
+/// A relay's connection status notice, version 2 and later. A status byte this codec does
+/// not name is kept, not refused.
+pub type Status: key = Healthy | SameEndpointIdConnected | RateLimited | Unknown(u8)
+
+pub fn status_byte(s: Status) -> u8 noalloc {
+    match s {
+        Healthy => 0,
+        SameEndpointIdConnected => 1,
+        RateLimited => 2,
+        Unknown(n) => n,
+    }
+}
+
+pub fn status_of(byte: u8) -> Status noalloc {
+    match byte {
+        0 => Healthy,
+        1 => SameEndpointIdConnected,
+        2 => RateLimited,
+        n => Unknown(n),
+    }
+}
+
+/// Every frame type of the handshake and the relay protocol. The handshake types share
+/// the numbering so a stray handshake frame is named, not unknown.
+pub type FrameType: key =
+    ServerChallenge
+    | ClientAuth
+    | ServerConfirmsAuth
+    | ServerDeniesAuth
+    | ClientToRelayDatagram
+    | ClientToRelayDatagramBatch
+    | RelayToClientDatagram
+    | RelayToClientDatagramBatch
+    | EndpointGone
+    | Ping
+    | Pong
+    | Health
+    | Restarting
+    | Status
+
+pub fn frame_type_code(t: FrameType) -> u8 noalloc {
+    match t {
+        ServerChallenge => 0,
+        ClientAuth => 1,
+        ServerConfirmsAuth => 2,
+        ServerDeniesAuth => 3,
+        ClientToRelayDatagram => 4,
+        ClientToRelayDatagramBatch => 5,
+        RelayToClientDatagram => 6,
+        RelayToClientDatagramBatch => 7,
+        EndpointGone => 8,
+        Ping => 9,
+        Pong => 10,
+        Health => 11,
+        Restarting => 12,
+        Status => 13,
+    }
+}
+
+pub fn frame_type_of(code: u64) -> Option[FrameType] noalloc {
+    match code {
+        0 => Some(ServerChallenge),
+        1 => Some(ClientAuth),
+        2 => Some(ServerConfirmsAuth),
+        3 => Some(ServerDeniesAuth),
+        4 => Some(ClientToRelayDatagram),
+        5 => Some(ClientToRelayDatagramBatch),
+        6 => Some(RelayToClientDatagram),
+        7 => Some(RelayToClientDatagramBatch),
+        8 => Some(EndpointGone),
+        9 => Some(Ping),
+        10 => Some(Pong),
+        11 => Some(Health),
+        12 => Some(Restarting),
+        13 => Some(Status),
+        _ => None,
+    }
+}
+
+pub type WireError: key =
+    /// The message ends inside its frame type, or is empty.
+    TypeTruncated
+    /// A frame type no version defines, with its decoded value.
+    | UnknownFrameType(u64)
+    /// The counted length under this direction's rule.
+    | FrameTooLarge(u64)
+    /// A datagram or EndpointGone id that is no point on edwards25519, or an id argument
+    /// that is not 32 bytes.
+    | InvalidPublicKey
+    /// A body too short or the wrong fixed length for its type.
+    | InvalidFrame
+    /// A defined type that this direction never carries.
+    | InvalidFrameType(FrameType)
+    /// Health text that is not UTF-8.
+    | InvalidHealthText
+    /// Health after version 1, or Status in version 1.
+    | FrameNotAllowedInVersion
+    /// An ECN codepoint above two bits passed to an encoder.
+    | EcnBits(u8)
+    /// A span outside the caller's buffer.
+    | Bounds
+    /// A zero-length datagram offered to a batch.
+    | EmptyDatagram
+    /// The output buffer could not grow.
+    | NoCapacity
+
+/// One or more datagrams as a span of the buffer they were decoded from or will be encoded
+/// from. `segment` 0 means one datagram of `len` bytes. Otherwise every datagram is
+/// `segment` bytes except a shorter last one. `ecn` holds the two ECN bits.
+pub type Batch: key {
+    ecn: u8,
+    segment: u16,
+    at: u64,
+    len: u64
+}
+
+/// A frame a relay sends to a client. Offsets index the decoded message.
+pub type RelayMsg: key =
+    /// Datagrams from the endpoint whose id is at `src`.
+    Datagrams(src: u64, batch: Batch)
+    /// The endpoint whose id is at `id` disconnected after sending to this client.
+    | EndpointGone(id: u64)
+    /// Eight bytes, big-endian, to echo in a Pong.
+    | Ping(u64)
+    | Pong(u64)
+    /// Version 1 only: UTF-8 text at `at`.
+    | Health(at: u64, len: u64)
+    /// Advisory milliseconds before reconnecting and how long to keep trying.
+    | Restarting(reconnect_in_ms: u32, try_for_ms: u32)
+    /// Version 2 and later.
+    | RelayStatus(Status)
+
+/// A frame a client sends to a relay. Offsets index the decoded message.
+pub type ClientMsg: key =
+    /// Datagrams for the endpoint whose id is at `dst`.
+    Datagrams(dst: u64, batch: Batch)
+    | Ping(u64)
+    | Pong(u64)

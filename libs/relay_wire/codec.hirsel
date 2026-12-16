@@ -1,0 +1,267 @@
+// Decoding returns spans into the message instead of copies. Encoding appends exactly one
+// message to the caller's buffer and leaves the buffer unchanged on any refusal.
+
+// The frame type and the offset of the body. Any of the four varint widths is accepted.
+fn read_type(msg: Bytes) -> Result[(u64, u64), WireError] noalloc {
+    let n = list.len(msg)
+    if n == 0 {
+        return Error(TypeTruncated)
+    }
+    let first = msg[0]
+    let top: u64 = int.widen(first >> 6)
+    let width = 1u64 << top
+    if n < width {
+        return Error(TypeTruncated)
+    }
+    let mut tag: u64 = int.widen(first & 0x3f)
+    for i in 1u64 .. width {
+        let byte: u64 = int.widen(msg[i])
+        tag = (tag << 8) | byte
+    }
+    Ok((tag, width))
+}
+
+fn known_type(tag: u64) -> Result[FrameType, WireError] noalloc {
+    match frame_type_of(tag) {
+        Some(t) => Ok(t),
+        None => Error(UnknownFrameType(tag)),
+    }
+}
+
+fn fixed8(msg: Bytes, at: u64) -> Result[u64, WireError] noalloc {
+    if list.len(msg) - at != 8 {
+        return Error(InvalidFrame)
+    }
+    let data: u64 = list.word_be(msg, at)
+    Ok(data)
+}
+
+fn endpoint(msg: Bytes, at: u64, mut ids: IdCache) -> Result[(), WireError] noalloc {
+    if list.len(msg) - at < ENDPOINT_ID_LEN {
+        return Error(InvalidFrame)
+    }
+    if !admit_id(mut ids, msg, at) {
+        return Error(InvalidPublicKey)
+    }
+    Ok(())
+}
+
+// The datagram tail after the endpoint id: ECN, the segment size on a batch, contents.
+fn batch_at(msg: Bytes, at: u64, batch: bool) -> Result[Batch, WireError] noalloc {
+    let rest = list.len(msg) - at
+    let head: u64 = if batch {
+        3
+    } else {
+        1
+    }
+    if rest < head {
+        return Error(InvalidFrame)
+    }
+    let segment: u16 = if batch {
+        list.word_be(msg, at + 1)
+    } else {
+        0
+    }
+    Ok(Batch(ecn: msg[at] & 3, segment: segment, at: at + head, len: rest - head))
+}
+
+/// Decodes one relay-to-client message under the negotiated version. The 64 KiB limit
+/// counts the body after the frame type, so the frame type is read first. Ids pass through
+/// `ids` as a stock client checks them.
+pub fn decode_relay(msg: Bytes, version: Version, mut ids: IdCache) -> Result[RelayMsg, WireError] noalloc {
+    let (tag, body) = read_type(msg)?
+    let t = known_type(tag)?
+    let body_len = list.len(msg) - body
+    if body_len > MAX_PACKET_SIZE {
+        return Error(FrameTooLarge(body_len))
+    }
+    match t {
+        RelayToClientDatagram | RelayToClientDatagramBatch => {
+            endpoint(msg, body, mut ids)?
+            let batch = batch_at(msg, body + ENDPOINT_ID_LEN, t == RelayToClientDatagramBatch)?
+            Ok(Datagrams(src: body, batch: batch))
+        },
+        EndpointGone => {
+            if body_len != ENDPOINT_ID_LEN {
+                return Error(InvalidFrame)
+            }
+            endpoint(msg, body, mut ids)?
+            Ok(EndpointGone(id: body))
+        },
+        Ping => Ok(Ping(fixed8(msg, body)?)),
+        Pong => Ok(Pong(fixed8(msg, body)?)),
+        Health => {
+            if version != V1 {
+                return Error(FrameNotAllowedInVersion)
+            }
+            std.utf8.validate(list.slice(msg, body, body + body_len)) ?=> InvalidHealthText
+            Ok(Health(at: body, len: body_len))
+        },
+        Restarting => {
+            if body_len != 8 {
+                return Error(InvalidFrame)
+            }
+            let reconnect_in_ms: u32 = list.word_be(msg, body)
+            let try_for_ms: u32 = list.word_be(msg, body + 4)
+            Ok(Restarting(reconnect_in_ms, try_for_ms))
+        },
+        Status => {
+            if version == V1 {
+                return Error(FrameNotAllowedInVersion)
+            }
+            if body_len == 0 {
+                return Error(InvalidFrame)
+            }
+            Ok(RelayStatus(status_of(msg[body])))
+        },
+        other => Error(InvalidFrameType(other)),
+    }
+}
+
+/// Decodes one client-to-relay message. The 64 KiB limit counts the whole message,
+/// frame type included, and applies before the type is read.
+pub fn decode_client(msg: Bytes, mut ids: IdCache) -> Result[ClientMsg, WireError] noalloc {
+    let n = list.len(msg)
+    if n > MAX_PACKET_SIZE {
+        return Error(FrameTooLarge(n))
+    }
+    let (tag, body) = read_type(msg)?
+    let t = known_type(tag)?
+    match t {
+        ClientToRelayDatagram | ClientToRelayDatagramBatch => {
+            endpoint(msg, body, mut ids)?
+            let batch = batch_at(msg, body + ENDPOINT_ID_LEN, t == ClientToRelayDatagramBatch)?
+            Ok(Datagrams(dst: body, batch: batch))
+        },
+        Ping => Ok(Ping(fixed8(msg, body)?)),
+        Pong => Ok(Pong(fixed8(msg, body)?)),
+        other => Error(InvalidFrameType(other)),
+    }
+}
+
+fn reserve(mut out: Bytes, n: u64) -> Result[(), WireError] {
+    list.try_reserve(mut out, n) ?=> NoCapacity
+    Ok(())
+}
+
+fn check_batch(id: Bytes, b: Batch, contents: Bytes) -> Result[u64, WireError] noalloc {
+    if list.len(id) != ENDPOINT_ID_LEN {
+        return Error(InvalidPublicKey)
+    }
+    if b.ecn > 3 {
+        return Error(EcnBits(b.ecn))
+    }
+    let n = list.len(contents)
+    if b.at > n || n - b.at < b.len {
+        return Error(Bounds)
+    }
+    // Endpoint id, ECN, and the segment size when there is one.
+    let head: u64 = if b.segment == 0 {
+        ENDPOINT_ID_LEN + 1
+    } else {
+        ENDPOINT_ID_LEN + 3
+    }
+    Ok(head + b.len)
+}
+
+fn put_batch(mut out: Bytes, tag: u8, id: Bytes, b: Batch, contents: Bytes) {
+    list.push(mut out, tag)
+    list.append(mut out, id)
+    list.push(mut out, b.ecn)
+    if b.segment != 0 {
+        list.put_word_be(mut out, b.segment)
+    }
+    list.append(mut out, list.slice(contents, b.at, b.at + b.len))
+}
+
+/// Appends a client-to-relay datagram message for `dst` carrying `contents[b.at ..
+/// b.at + b.len]`. A nonzero segment size selects the batch type. The whole message must
+/// fit in MAX_PACKET_SIZE, as a stock client checks before sending.
+pub fn put_client_datagrams(mut out: Bytes, dst: Bytes, b: Batch, contents: Bytes) -> Result[(), WireError] {
+    let body = check_batch(dst, b, contents)?
+    let total = 1 + body
+    if total > MAX_PACKET_SIZE {
+        return Error(FrameTooLarge(total))
+    }
+    reserve(mut out, total)?
+    let tag = if b.segment == 0 {
+        frame_type_code(ClientToRelayDatagram)
+    } else {
+        frame_type_code(ClientToRelayDatagramBatch)
+    }
+    put_batch(mut out, tag, dst, b, contents)
+    Ok(())
+}
+
+/// Appends a relay-to-client datagram message from `src`. The body after the type must
+/// fit in MAX_PACKET_SIZE; a stock relay drops a larger packet instead of sending it.
+pub fn put_relay_datagrams(mut out: Bytes, src: Bytes, b: Batch, contents: Bytes) -> Result[(), WireError] {
+    let body = check_batch(src, b, contents)?
+    if body > MAX_PACKET_SIZE {
+        return Error(FrameTooLarge(body))
+    }
+    reserve(mut out, 1 + body)?
+    let tag = if b.segment == 0 {
+        frame_type_code(RelayToClientDatagram)
+    } else {
+        frame_type_code(RelayToClientDatagramBatch)
+    }
+    put_batch(mut out, tag, src, b, contents)
+    Ok(())
+}
+
+fn put_fixed8(mut out: Bytes, t: FrameType, data: u64) -> Result[(), WireError] {
+    reserve(mut out, 9)?
+    list.push(mut out, frame_type_code(t))
+    list.put_word_be(mut out, data)
+    Ok(())
+}
+
+/// Appends a Ping with eight payload bytes, big-endian. Both directions use this type.
+pub fn put_ping(mut out: Bytes, data: u64) -> Result[(), WireError] {
+    put_fixed8(mut out, Ping, data)
+}
+
+/// Appends a Pong echoing a Ping's payload. Both directions use this type.
+pub fn put_pong(mut out: Bytes, data: u64) -> Result[(), WireError] {
+    put_fixed8(mut out, Pong, data)
+}
+
+pub fn put_endpoint_gone(mut out: Bytes, id: Bytes) -> Result[(), WireError] {
+    if list.len(id) != ENDPOINT_ID_LEN {
+        return Error(InvalidPublicKey)
+    }
+    reserve(mut out, 1 + ENDPOINT_ID_LEN)?
+    list.push(mut out, frame_type_code(EndpointGone))
+    list.append(mut out, id)
+    Ok(())
+}
+
+/// Appends a version 1 Health message.
+pub fn put_health(mut out: Bytes, problem: Bytes) -> Result[(), WireError] {
+    std.utf8.validate(problem) ?=> InvalidHealthText
+    let n = list.len(problem)
+    if n > MAX_PACKET_SIZE {
+        return Error(FrameTooLarge(n))
+    }
+    reserve(mut out, 1 + n)?
+    list.push(mut out, frame_type_code(Health))
+    list.append(mut out, problem)
+    Ok(())
+}
+
+pub fn put_restarting(mut out: Bytes, reconnect_in_ms: u32, try_for_ms: u32) -> Result[(), WireError] {
+    reserve(mut out, 9)?
+    list.push(mut out, frame_type_code(Restarting))
+    list.put_word_be(mut out, reconnect_in_ms)
+    list.put_word_be(mut out, try_for_ms)
+    Ok(())
+}
+
+/// Appends a version 2 or later Status message.
+pub fn put_status(mut out: Bytes, s: Status) -> Result[(), WireError] {
+    reserve(mut out, 2)?
+    list.push(mut out, frame_type_code(Status))
+    list.push(mut out, status_byte(s))
+    Ok(())
+}

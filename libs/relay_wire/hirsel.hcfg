@@ -1,0 +1,25 @@
+pkg_v1.Package(
+    name: "hirsel.ai/relay_wire",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("iroh relay protocol v1-v3 session frames after login: datagram batches, ECN, pings, status and restart notices."),
+    topics: Some(["iroh", "relay", "networking", "codec"]),
+    charge: ChargeV1,
+    sources: [
+        ("frame.hirsel", "relay_wire"),
+        ("endpoint_id.hirsel", "relay_wire"),
+        ("codec.hirsel", "relay_wire"),
+        ("batch.hirsel", "relay_wire"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+    ],
+    tests: Some(Tests(
+        sources: [
+            ("laws.hirsel", "laws"),
+        ],
+        root_limit: Some(67108864),
+        grants: [],
+        runs: [],
+    )),
+)

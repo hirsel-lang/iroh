@@ -1,0 +1,216 @@
+// An endpoint id is a compressed Ed25519 point: y little-endian in bits 0..254 and the
+// parity of x in bit 255 (RFC 8032 section 5.1.2). A stock relay and a stock client parse
+// every id they read off the wire and refuse one whose y has no x on the curve. They reduce
+// a noncanonical y mod p, ignore the sign bit and accept small-order points, so this check
+// does the same and nothing more.
+//
+// Field elements are four little-endian u64 words holding any value below 2^256. They are
+// reduced below p = 2^255 - 19 only to compare. Every input is public.
+type Fe {
+    w: Inline[u64, 4]
+}
+
+const ZERO: Fe = Fe(w: [0, 0, 0, 0])
+
+const ONE: Fe = Fe(w: [1, 0, 0, 0])
+
+// d = -121665 / 121666 mod p.
+const D: Fe = Fe(w: [0x75eb4dca135978a3, 0x00700a4d4141d8ab, 0x8cc740797779e898, 0x52036cee2b6ffe73])
+
+fn carry_word(c: bool) -> u64 noalloc {
+    if c {
+        1
+    } else {
+        0
+    }
+}
+
+// Adds k * 2^256 back as 38k, since 2^256 = 38 mod p. For k below 2^7 the first pass can
+// carry out at most once, and the value left after that carry is below 38 * 2^7, so the
+// second pass cannot carry.
+fn fold(a: Fe, k: u64) -> Fe noalloc {
+    let mut out = a
+    let mut add = k * 38
+    for j in 0u64 .. 4 {
+        let (s, c) = int.add_carry(out.w[j], add, false)
+        out.w[j] = s
+        add = carry_word(c)
+    }
+    out.w[0] = out.w[0] + add * 38
+    out
+}
+
+fn add(a: Fe, b: Fe) -> Fe noalloc {
+    let mut out = ZERO
+    let mut c = false
+    for j in 0u64 .. 4 {
+        let (s, next) = int.add_carry(a.w[j], b.w[j], c)
+        out.w[j] = s
+        c = next
+    }
+    fold(out, carry_word(c))
+}
+
+// A borrow out of the top word added 2^256, which is 38 too many mod p. Taking 38 off can
+// borrow once more only from a value below 38, which leaves the low word near 2^64.
+fn sub(a: Fe, b: Fe) -> Fe noalloc {
+    let mut out = ZERO
+    let mut borrow = false
+    for j in 0u64 .. 4 {
+        let (s, next) = int.sub_borrow(a.w[j], b.w[j], borrow)
+        out.w[j] = s
+        borrow = next
+    }
+    let mut back = carry_word(borrow) * 38
+    for j in 0u64 .. 4 {
+        let (s, next) = int.sub_borrow(out.w[j], back, false)
+        out.w[j] = s
+        back = carry_word(next)
+    }
+    out.w[0] = out.w[0] - back * 38
+    out
+}
+
+// The 512-bit product folds its high half in as 38 times itself. Each word of t + a * b +
+// carry stays below 2^128, so the high word plus both carry bits fits in 64 bits.
+fn mul(a: Fe, b: Fe) -> Fe noalloc {
+    let mut t: Inline[u64, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u64 .. 4 {
+        let mut carry = 0u64
+        for j in 0u64 .. 4 {
+            let (hi, lo) = int.mul_wide(a.w[i], b.w[j])
+            let (s, c1) = int.add_carry(t[i + j], lo, false)
+            let (s2, c2) = int.add_carry(s, carry, false)
+            t[i + j] = s2
+            carry = hi + carry_word(c1) + carry_word(c2)
+        }
+        t[i + 4] = carry
+    }
+    let mut out = ZERO
+    let mut carry = 0u64
+    for j in 0u64 .. 4 {
+        let (hi, lo) = int.mul_wide(t[j + 4], 38)
+        let (s, c1) = int.add_carry(t[j], lo, false)
+        let (s2, c2) = int.add_carry(s, carry, false)
+        out.w[j] = s2
+        carry = hi + carry_word(c1) + carry_word(c2)
+    }
+    fold(out, carry)
+}
+
+fn squares(a: Fe, k: u64) -> Fe noalloc {
+    let mut x = a
+    for _ in 0u64 .. k {
+        x = mul(x, x)
+    }
+    x
+}
+
+// The residue below p. Folding bit 255 leaves a value below 2^255 + 19, and adding 19
+// reaches bit 255 exactly when that value is at least p.
+fn canonical(a: Fe) -> Fe noalloc {
+    let mut x = a
+    let top = x.w[3] >> 63
+    x.w[3] &= 0x7fffffffffffffff
+    let mut add = top * 19
+    for j in 0u64 .. 4 {
+        let (s, c) = int.add_carry(x.w[j], add, false)
+        x.w[j] = s
+        add = carry_word(c)
+    }
+    let mut y = x
+    add = 19
+    for j in 0u64 .. 4 {
+        let (s, c) = int.add_carry(y.w[j], add, false)
+        y.w[j] = s
+        add = carry_word(c)
+    }
+    if y.w[3] >> 63 == 1 {
+        y.w[3] &= 0x7fffffffffffffff
+        return y
+    }
+    x
+}
+
+fn is_small(a: Fe, n: u64) -> bool noalloc {
+    let x = canonical(a)
+    x.w[0] == n && x.w[1] == 0 && x.w[2] == 0 && x.w[3] == 0
+}
+
+// Euler's criterion: z^((p - 1) / 2) = z^(2^254 - 10) is 0, 1 or p - 1. The chain builds
+// z^(2^250 - 1), shifts it to z^(2^254 - 16) and multiplies in z^6.
+fn legendre(z: Fe) -> Fe noalloc {
+    let z2 = mul(z, z)
+    let z4 = mul(z2, z2)
+    let z6 = mul(z4, z2)
+    let z9 = mul(mul(z4, z4), z)
+    let z11 = mul(z9, z2)
+    let z31 = mul(mul(z11, z11), z9)
+    let z10 = mul(squares(z31, 5), z31)
+    let z20 = mul(squares(z10, 10), z10)
+    let z40 = mul(squares(z20, 20), z20)
+    let z50 = mul(squares(z40, 10), z10)
+    let z100 = mul(squares(z50, 50), z50)
+    let z200 = mul(squares(z100, 100), z100)
+    let z250 = mul(squares(z200, 50), z50)
+    mul(squares(z250, 4), z6)
+}
+
+/// Whether `id` is 32 bytes whose y coordinate, reduced mod p with the sign bit ignored,
+/// lies on edwards25519: (y^2 - 1) / (d y^2 + 1) is a square or zero. This is the rule a
+/// stock iroh peer applies when it parses an endpoint id.
+pub fn valid_endpoint_id(id: Bytes) -> bool noalloc {
+    if list.len(id) != ENDPOINT_ID_LEN {
+        return false
+    }
+    let mut y = ZERO
+    for i in 0u64 .. 32 {
+        let byte: u64 = int.widen(id[i])
+        y.w[i / 8] |= byte << ((i % 8) * 8)
+    }
+    y.w[3] &= 0x7fffffffffffffff
+    let yy = mul(y, y)
+    let u = sub(yy, ONE)
+    let v = add(mul(D, yy), ONE)
+    // v is never zero: -1/d is not a square mod p. So u / v is a square exactly when
+    // u v is, and u = 0 gives the two points with x = 0.
+    let r = legendre(mul(u, v))
+    is_small(r, 0) || is_small(r, 1)
+}
+
+/// A bounded direct-mapped cache of endpoint ids that passed `valid_endpoint_id`. Each id
+/// has one slot chosen by its first eight bytes, so a colliding id only costs another
+/// check. A cache with no slots checks every id.
+pub opaque type IdCache {
+    slots: u64,
+    ids: Bytes,
+    live: Bytes
+}
+
+/// An empty cache of `slots` entries. It holds 33 bytes per slot.
+pub fn id_cache(slots: u64) -> IdCache {
+    IdCache(slots: slots, ids: list.filled(slots * ENDPOINT_ID_LEN, 0u8), live: list.filled(slots, 0u8))
+}
+
+/// Checks `id[at .. at + 32]` as `valid_endpoint_id` does and remembers a valid one.
+pub fn admit_id(mut cache: IdCache, msg: Bytes, at: u64) -> bool noalloc {
+    if at > list.len(msg) || list.len(msg) - at < ENDPOINT_ID_LEN {
+        return false
+    }
+    let id = list.slice(msg, at, at + ENDPOINT_ID_LEN)
+    if cache.slots == 0 {
+        return valid_endpoint_id(id)
+    }
+    let first: u64 = list.word_le(id, 0)
+    let slot = first % cache.slots
+    let base = slot * ENDPOINT_ID_LEN
+    if cache.live[slot] == 1 && list.slice(cache.ids, base, base + ENDPOINT_ID_LEN) == id {
+        return true
+    }
+    if !valid_endpoint_id(id) {
+        return false
+    }
+    list.copy_from_slice(mut cache.ids, base, id)
+    let _ = list.set(mut cache.live, slot, 1u8)
+    true
+}

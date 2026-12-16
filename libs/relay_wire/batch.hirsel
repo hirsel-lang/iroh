@@ -1,0 +1,167 @@
+// Splitting received batches into datagrams and packing outgoing datagrams into batches.
+
+/// The number of datagrams in `b`. Empty contents hold none, which a receiver skips.
+pub fn datagram_count(b: Batch) -> u64 noalloc {
+    if b.len == 0 {
+        0
+    } else if b.segment == 0 {
+        1
+    } else {
+        let s: u64 = int.widen(b.segment)
+        (b.len + s - 1) / s
+    }
+}
+
+/// Datagram `i` of `b` as a single-datagram batch with the same ECN bits.
+pub fn datagram_at(b: Batch, i: u64) -> Batch noalloc {
+    if b.segment == 0 {
+        return b
+    }
+    let s: u64 = int.widen(b.segment)
+    let at = i * s
+    let len = if b.len - at < s {
+        b.len - at
+    } else {
+        s
+    }
+    Batch(ecn: b.ecn, segment: 0, at: b.at + at, len: len)
+}
+
+/// Splits up to `n` datagrams off the front of `b` and returns them, leaving the rest in
+/// `b`. A single datagram is returned whole and leaves `b` empty. A part holding one
+/// datagram carries no segment size, so a returned part has one only when it holds
+/// several, and `b` keeps one only while more than one datagram remains.
+pub fn take_segments(mut b: Batch, n: u64) -> Batch noalloc {
+    if b.segment == 0 {
+        let whole = b
+        b.at += b.len
+        b.len = 0
+        return whole
+    }
+    let s: u64 = int.widen(b.segment)
+    let cut = if n > b.len / s + 1 {
+        b.len
+    } else if n * s < b.len {
+        n * s
+    } else {
+        b.len
+    }
+    let segment = if n > 1 && s < cut {
+        b.segment
+    } else {
+        0
+    }
+    let part = Batch(ecn: b.ecn, segment, at: b.at, len: cut)
+    b.at += cut
+    b.len -= cut
+    if b.len <= s {
+        b.segment = 0
+    }
+    part
+}
+
+/// The most datagrams of `segment` bytes one client-to-relay batch message carries.
+pub fn batch_capacity(segment: u64) -> u64 noalloc {
+    if segment == 0 || segment > 65535 {
+        0
+    } else {
+        (MAX_PACKET_SIZE - BATCH_HEAD) / segment
+    }
+}
+
+/// A client-to-relay message being filled in place at the end of an output buffer. The
+/// first datagram fixes the segment size; later ones must match it except a shorter last.
+pub opaque type ClientBatch {
+    start: u64,
+    ecn: u8,
+    segment: u64,
+    count: u64,
+    payload: u64,
+    ended: bool
+}
+
+/// Starts a datagram message for `dst` with ECN bits `ecn` at the end of `out`.
+pub fn open_batch(mut out: Bytes, dst: Bytes, ecn: u8) -> Result[ClientBatch, WireError] {
+    if list.len(dst) != ENDPOINT_ID_LEN {
+        return Error(InvalidPublicKey)
+    }
+    if ecn > 3 {
+        return Error(EcnBits(ecn))
+    }
+    list.try_reserve(mut out, BATCH_HEAD) ?=> NoCapacity
+    let start = list.len(out)
+    list.push(mut out, frame_type_code(ClientToRelayDatagramBatch))
+    list.append(mut out, dst)
+    list.push(mut out, ecn)
+    list.put_word_be(mut out, 0u16)
+    Ok(ClientBatch(start: start, ecn: ecn, segment: 0, count: 0, payload: 0, ended: false))
+}
+
+/// Datagrams added so far.
+pub fn batch_count(b: ClientBatch) -> u64 noalloc {
+    b.count
+}
+
+/// Appends `data[at .. at + len]` as the next datagram. Ok(false) leaves everything
+/// unchanged and means the datagram belongs in a new message: its ECN bits differ, it is
+/// longer than the segment size, a shorter datagram already ended the batch, or the message
+/// would pass MAX_PACKET_SIZE.
+pub fn add_datagram(
+    mut b: ClientBatch,
+    mut out: Bytes,
+    data: Bytes,
+    at: u64,
+    len: u64,
+    ecn: u8,
+) -> Result[bool, WireError] {
+    if len == 0 {
+        return Error(EmptyDatagram)
+    }
+    let n = list.len(data)
+    if at > n || n - at < len {
+        return Error(Bounds)
+    }
+    if list.len(out) != b.start + BATCH_HEAD + b.payload {
+        return Error(Bounds)
+    }
+    if ecn != b.ecn || b.ended {
+        return Ok(false)
+    }
+    if b.count == 0 {
+        // Alone it is sent without the segment size.
+        if BATCH_HEAD - 2 + len > MAX_PACKET_SIZE {
+            return Ok(false)
+        }
+    } else if len > b.segment || BATCH_HEAD + b.payload + len > MAX_PACKET_SIZE {
+        return Ok(false)
+    }
+    list.try_reserve(mut out, len) ?=> NoCapacity
+    list.append(mut out, list.slice(data, at, at + len))
+    if b.count == 0 {
+        b.segment = len
+    } else if len < b.segment {
+        b.ended = true
+    }
+    b.count += 1
+    b.payload += len
+    Ok(true)
+}
+
+/// Finishes the message and returns its datagram count. No datagram removes the message;
+/// one datagram rewrites it as the single type without a segment size.
+pub fn close_batch(b: ClientBatch, mut out: Bytes) -> u64 {
+    if b.count == 0 {
+        list.truncate(mut out, b.start)
+        return 0
+    }
+    let seg_at = b.start + 1 + ENDPOINT_ID_LEN + 1
+    if b.count == 1 {
+        let _ = list.set(mut out, b.start, frame_type_code(ClientToRelayDatagram))
+        list.copy_within(mut out, seg_at + 2, seg_at, b.payload)
+        list.truncate(mut out, seg_at + b.payload)
+        return 1
+    }
+    let segment: u16 = int.narrow(b.segment)
+    list.set_word_be(mut out, seg_at, segment)
+    b.count
+}
