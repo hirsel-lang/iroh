@@ -1,0 +1,482 @@
+// A loopback relay for the laws: TLS under the pinned law CA, the iroh-relay-v3 upgrade,
+// the challenge login checked with Ed25519 against the canonical URL, then datagram
+// forwarding between the logged-in clients under the ID each login proved.
+
+const MS: u64 = 1000000
+
+const SECOND: u64 = 1000000000
+
+const CHALLENGE: String = "relay transport!"
+
+/// What a law asks of the running relay.
+type Command: send =
+    /// Send a relay frame to client `i`.
+    Inject(u64, Bytes)
+    /// Forward client `i`'s datagrams as if they came from this ID, and send client `i` the
+    /// datagrams addressed to it.
+    | Relabel(u64, Bytes)
+    /// Clear the ECN bits of every forwarded datagram.
+    | Bleach
+    /// Stop reading from client `i` and stop forwarding to it.
+    | Mute(u64)
+    /// Drop client `i`'s TCP connection without a Close.
+    | Cut(u64)
+    | Stop
+
+/// What the relay saw from one client.
+type Seen: send {
+    id: Bytes,
+    datagrams: u64,
+    /// Datagrams that arrived with ECT(0) or ECT(1) or CE set.
+    marked: u64,
+    /// The ECN bits of the last datagram batch.
+    last_ecn: u8,
+    forwarded: u64,
+    unknown_dst: u64,
+    pings: u64,
+    pongs: List[u64],
+    trouble: Option[String]
+}
+
+type Client: send {
+    input: ReadHalf,
+    output: WriteHalf,
+    decoder: std.websocket.Decoder,
+    encoder: std.websocket.ServerEncoder,
+    buffer: Bytes,
+    at: u64
+}
+
+type Job: send {
+    listener: Listener,
+    clock: Clock,
+    deadline: u64,
+    chain: List[Bytes],
+    key: Secret,
+    port: u16,
+    clients: u64,
+    commands: Receiver[Command]
+}
+
+/// The relay task, its URL, the roots that verify it and the command channel.
+type Fixture {
+    job: Task[List[Seen]],
+    url: String,
+    roots: Bytes,
+    commands: Sender[Command]
+}
+
+// The CA and leaf std's loopback TLS laws draw from provide.random(6455); the Tls grant
+// pins the SHA-256 of this CA's PEM, so the draw order must not change.
+fn identity() -> (List[Bytes], Secret, Bytes) {
+    let v = provide.random(6455)
+    let mut ca_public: Bytes = list.with_capacity(65)
+    let ca_key = result.unwrap(secret.sign_key(P256, v, "sign(p256)", mut ca_public))
+    let issuer = std.x509_build.Issuer(
+        key: take ca_key,
+        public: take ca_public,
+        common_name: string.from("wss law CA"),
+    )
+    let mut ca: Bytes = list.new()
+    result
+        .unwrap(std.x509_build.ca_p256(
+        mut ca,
+        issuer,
+        v,
+        1,
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = list.new()
+    result.unwrap(std.pem.write(mut roots, Certificate, ca, 65536))
+    let mut public: Bytes = list.with_capacity(65)
+    let key = result.unwrap(secret.sign_key(P256, v, "tls_serve sign(p256)", mut public))
+    let mut sans: List[std.x509_build.San] = list.new()
+    list.push(mut sans, Address(V4(127, 0, 0, 1)))
+    let mut leaf: Bytes = list.new()
+    result
+        .unwrap(std.x509_build.leaf_p256(
+        mut leaf,
+        issuer,
+        v,
+        public,
+        2,
+        string.from("loopback"),
+        sans,
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut chain: List[Bytes] = list.new()
+    list.push(mut chain, take leaf)
+    (take chain, take key, take roots)
+}
+
+fn relay_url(port: u16) -> String {
+    let mut out = string.from("https://127.0.0.1:")
+    string.push(mut out, "\((int.widen(port): u64))")
+    take out
+}
+
+/// Start a relay that logs in `clients` clients, in the order they connect, then forwards
+/// until Stop or `ms` milliseconds pass.
+fn start_relay(n: Net, c: Clock, tasks: Tasks, clients: u64, ms: u64) -> Fixture waits {
+    let (take chain, take key, take roots) = identity()
+    let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
+    let (take tx, take rx): (Sender[Command], Receiver[Command]) = channel.new(64)
+    let job = task.spawn(
+        tasks,
+        bytes 33554432,
+        Job(
+            listener: take listener,
+            clock: c,
+            deadline: host.mono_ns(c) + ms * MS,
+            chain: take chain,
+            key: take key,
+            port: address.port,
+            clients: clients,
+            commands: take rx,
+        ),
+        serve,
+    )
+    Fixture(job: take job, url: relay_url(address.port), roots: take roots, commands: take tx)
+}
+
+fn command(r: Fixture, take c: Command) waits {
+    if let Error(_) = channel.send(r.commands, take c) {
+        fail("the relay stopped before a command")
+    }
+}
+
+fn stop_relay(take r: Fixture) -> List[Seen] waits {
+    let Fixture(job: take job, commands: take commands, ..) = take r
+    let _ = channel.send(commands, Stop)
+    match task.join(take job) {
+        Ok(take seen) => take seen,
+        Error(_) => fail("the relay task failed"),
+    }
+}
+
+fn seen(take id: Bytes) -> Seen {
+    Seen(
+        id: take id,
+        datagrams: 0,
+        marked: 0,
+        last_ecn: 0,
+        forwarded: 0,
+        unknown_dst: 0,
+        pings: 0,
+        pongs: list.new(),
+        trouble: None,
+    )
+}
+
+fn frame(mut e: std.websocket.ServerEncoder, payload: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(payload) + 10)
+    result.unwrap(std.websocket.encode_server(mut e, mut out, true, 2, payload))
+    take out
+}
+
+fn read_more(mut input: ReadHalf, mut buffer: Bytes, until: Until) -> Result[u64, NetError] waits {
+    list.reserve(mut buffer, list.len(buffer) + 65536)
+    host.recv_bounded(mut input, mut buffer, 65536, until)
+}
+
+fn verifies(auth: Bytes, canonical: String) -> bool {
+    if list.len(auth) != 98 || auth[0] != 1 || auth[33] != 64 {
+        return false
+    }
+    let mut bound: Bytes = list.new()
+    list.append(mut bound, string.as_bytes(CHALLENGE))
+    list.append(mut bound, string.as_bytes(canonical))
+    let digest = blake3.derive_key(b"iroh-relay handshake v3 challenge signature", bound)
+    ed25519.verify(clone(list.slice(auth, 1, 33)), digest, clone(list.slice(auth, 34, 98)))
+}
+
+/// Accept one client through TLS, the v3 upgrade and a verified login. Returns the client
+/// and the endpoint ID its signature proved.
+fn login(
+    mut listening: Listener,
+    clock: Clock,
+    deadline: u64,
+    chain: List[Bytes],
+    key: Secret,
+    canonical: String,
+) -> Result[(Client, Bytes), String] waits {
+    let until = At(clock, deadline)
+    let Ok((take socket, _)) = host.accept(mut listening, until) else {
+        return Error(string.from("no connection"))
+    }
+    let Ok(take hello) = tls.hello(take socket, until) else {
+        return Error(string.from("no ClientHello"))
+    }
+    let mut alpn: List[String] = list.new()
+    list.push(mut alpn, string.from("http/1.1"))
+    let Ok((take r, take w, _)) = tls.accept(take hello, chain, key, alpn, until) else {
+        return Error(string.from("TLS refused"))
+    }
+    let mut input = take r
+    let mut output = take w
+    let mut request: Bytes = list.new()
+    let mut head = std.http1.head()
+    let mut cursor = std.http1.cursor()
+    loop {
+        match read_more(mut input, mut request, until) {
+            Ok(0) => return Error(string.from("opening ended early")),
+            Ok(_) => {},
+            Error(_) => return Error(string.from("opening ended early")),
+        }
+        match std.http1.resume(request, mut head, mut cursor) {
+            Complete => break,
+            Partial => {},
+            _ => return Error(string.from("invalid opening")),
+        }
+    }
+    let mut nonce: Bytes = list.new()
+    let mut offered = false
+    for i in 0 .. head.count {
+        let field = head.fields[i]
+        let name = list.slice(request, field.name.start, field.name.end)
+        let value = list.slice(request, field.value.start, field.value.end)
+        if std.http1.equal_ascii(name, b"sec-websocket-protocol") {
+            offered = value == b"iroh-relay-v3"
+        } else if std.http1.equal_ascii(name, b"sec-websocket-key") {
+            nonce = clone(value)
+        }
+    }
+    if !offered {
+        return Error(string.from("the client did not offer exactly iroh-relay-v3"))
+    }
+    let mut encoder = std.websocket.server_encoder(1048576)
+    let mut response: Bytes = list.new()
+    list.append(
+        mut response,
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ",
+    )
+    std.websocket.accept(mut response, nonce)
+    list.append(mut response, b"\r\nSec-WebSocket-Protocol: iroh-relay-v3\r\n\r\n")
+    let mut challenge: Bytes = list.new()
+    list.push(mut challenge, 0u8)
+    list.append(mut challenge, string.as_bytes(CHALLENGE))
+    list.append(mut response, frame(mut encoder, challenge))
+    if let Error(_) = std.http.write_wire(mut output, response, b"", clock, deadline) {
+        return Error(string.from("opening reply failed"))
+    }
+    let mut decoder = std.websocket.decoder(Server, 1048576)
+    let mut buffer: Bytes = list.new()
+    let mut at = 0u64
+    loop {
+        match std.websocket.next(mut decoder, buffer, mut at) {
+            Need => {
+                list.clear(mut buffer)
+                at = 0
+                match read_more(mut input, mut buffer, until) {
+                    Ok(0) => return Error(string.from("closed before login")),
+                    Ok(_) => {},
+                    Error(_) => return Error(string.from("closed before login")),
+                }
+            },
+            Message(take m) => {
+                if !verifies(m, canonical) {
+                    return Error(string.from("login signature invalid"))
+                }
+                let id = clone(list.slice(m, 1, 33))
+                let confirm = frame(mut encoder, b"\x02")
+                if let Error(_) = std.http.write_wire(mut output, confirm, b"", clock, deadline) {
+                    return Error(string.from("confirmation failed"))
+                }
+                let client = Client(
+                    input: take input,
+                    output: take output,
+                    decoder: take decoder,
+                    encoder: take encoder,
+                    buffer: take buffer,
+                    at: at,
+                )
+                return Ok((take client, take id))
+            },
+            _ => return Error(string.from("unexpected frame before login")),
+        }
+    }
+}
+
+fn serve(take job: Job) -> List[Seen] waits {
+    let Job(
+        listener: take listener,
+        clock,
+        deadline,
+        chain: take chain,
+        key: take key,
+        port,
+        clients: count,
+        commands: take commands,
+    ) = take job
+    let mut listening = take listener
+    let mut canonical = relay_url(port)
+    string.push(mut canonical, "/")
+    let mut clients: List[Option[Client]] = list.new()
+    let mut seen_by: List[Seen] = list.new()
+    let mut labels: List[Bytes] = list.new()
+    let mut muted: List[bool] = list.new()
+    for _ in 0 .. count {
+        match login(mut listening, clock, deadline, chain, key, canonical) {
+            Ok((take client, take id)) => {
+                list.push(mut clients, Some(take client))
+                list.push(mut labels, clone(id))
+                list.push(mut muted, false)
+                list.push(mut seen_by, seen(take id))
+            },
+            Error(take why) => {
+                let mut s = seen(list.new())
+                s.trouble = Some(take why)
+                list.push(mut seen_by, take s)
+                return take seen_by
+            },
+        }
+    }
+    let mut cache = relay_wire.id_cache(16)
+    let mut bleach = false
+    let mut outbox: List[(u64, Bytes)] = list.new()
+    while host.mono_ns(clock) < deadline {
+        loop {
+            match channel.try_receive(commands) {
+                Ok(Inject(i, take body)) => list.push(mut outbox, (i, take body)),
+                Ok(Relabel(i, take id)) => {
+                    labels[i] = take id
+                },
+                Ok(Bleach) => {
+                    bleach = true
+                },
+                Ok(Mute(i)) => {
+                    muted[i] = true
+                },
+                Ok(Cut(i)) => {
+                    let _ = replace(mut clients[i], None)
+                },
+                Ok(Stop) => return take seen_by,
+                Error(_) => break,
+            }
+        }
+        for i in 0 .. list.len(clients) {
+            if muted[i] {
+                continue
+            }
+            let mut ended = false
+            if let Some(mut c) = clients[i] {
+                ended = pump(mut c, mut seen_by[i], i, labels, mut cache, bleach, mut outbox, clock)
+            }
+            if ended {
+                let _ = replace(mut clients[i], None)
+            }
+        }
+        for (j, body) in outbox {
+            if muted[j] {
+                continue
+            }
+            let mut failed = false
+            if let Some(mut c) = clients[j] {
+                let framed = frame(mut c.encoder, body)
+                let until = host.mono_ns(clock) + SECOND
+                if let Error(_) = std.http.write_wire(mut c.output, framed, b"", clock, until) {
+                    failed = true
+                }
+            }
+            if failed {
+                let _ = replace(mut clients[j], None)
+            }
+        }
+        list.clear(mut outbox)
+    }
+    take seen_by
+}
+
+/// Read what client `i` sent within a short slice and act on each message. True when the
+/// client's connection ended.
+fn pump(
+    mut c: Client,
+    mut s: Seen,
+    i: u64,
+    labels: List[Bytes],
+    mut cache: relay_wire.IdCache,
+    bleach: bool,
+    mut outbox: List[(u64, Bytes)],
+    clock: Clock,
+) -> bool waits {
+    let until = At(clock, host.mono_ns(clock) + MS / 4)
+    loop {
+        match std.websocket.next(mut c.decoder, c.buffer, mut c.at) {
+            Need => {
+                list.clear(mut c.buffer)
+                c.at = 0
+                match read_more(mut c.input, mut c.buffer, until) {
+                    Ok(0) => return true,
+                    Ok(_) => {},
+                    Error(TimedOut) => return false,
+                    Error(_) => return true,
+                }
+            },
+            Message(take m) => on_client(m, mut s, i, labels, mut cache, bleach, mut outbox),
+            Text(_) => {
+                s.trouble = Some(string.from("text message from a client"))
+            },
+            Closed(_) => return true,
+            Reject(_) => {
+                s.trouble = Some(string.from("invalid client frame"))
+                return true
+            },
+            Ended => return true,
+            _ => {},
+        }
+    }
+}
+
+fn on_client(
+    m: Bytes,
+    mut s: Seen,
+    i: u64,
+    labels: List[Bytes],
+    mut cache: relay_wire.IdCache,
+    bleach: bool,
+    mut outbox: List[(u64, Bytes)],
+) {
+    match relay_wire.decode_client(m, mut cache) {
+        Ok(Datagrams(dst: d, batch: b)) => {
+            let k = relay_wire.datagram_count(b)
+            s.datagrams += k
+            if b.ecn != 0 {
+                s.marked += k
+            }
+            s.last_ecn = b.ecn
+            let dst = list.slice(m, d, d + relay_wire.ENDPOINT_ID_LEN)
+            let mut to: Option[u64] = None
+            for j in 0 .. list.len(labels) {
+                if labels[j] == dst {
+                    to = Some(j)
+                }
+            }
+            let Some(j) = to else {
+                s.unknown_dst += 1
+                return
+            }
+            let ecn: u8 = if bleach {
+                0
+            } else {
+                b.ecn
+            }
+            let out = relay_wire.Batch(ecn: ecn, segment: b.segment, at: b.at, len: b.len)
+            let mut body: Bytes = list.new()
+            result.unwrap(relay_wire.put_relay_datagrams(mut body, labels[i], out, m))
+            list.push(mut outbox, (j, take body))
+            s.forwarded += k
+        },
+        Ok(Ping(data)) => {
+            s.pings += 1
+            let mut body: Bytes = list.new()
+            result.unwrap(relay_wire.put_pong(mut body, data))
+            list.push(mut outbox, (i, take body))
+        },
+        Ok(Pong(data)) => list.push(mut s.pongs, data),
+        Error(_) => {
+            s.trouble = Some(string.from("malformed client frame"))
+        },
+    }
+}

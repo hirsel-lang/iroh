@@ -1,0 +1,426 @@
+// One authenticated iroh-relay-v3 connection carrying an iroh endpoint's QUIC datagrams.
+// The connection arrives from `relay.connect`, already logged in as the endpoint's key. Each
+// relayed peer appears to the endpoint at a synthetic address that names its route, every
+// relayed connection is held to the ID the relay attributes its datagrams to, relay control
+// frames are answered, and every datagram this transport discards is counted.
+
+/// Why the relay session ended. The transport holds no session afterwards until `reattach`.
+pub type Fault =
+    /// The WebSocket failed: a write or read error, a timeout during a write, a deadline
+    /// before the upgrade's bytes left, or a framing violation.
+    Socket(std.websocket.Error)
+    /// The relay closed the WebSocket with this Close payload.
+    | PeerClosed(Bytes)
+    /// Another session authenticated as the same endpoint replaced this one.
+    | Displaced
+    /// A keepalive Ping went unanswered within the Pong deadline.
+    | Unanswered
+    /// The relay sent a frame this client refuses.
+    | Malformed(relay_wire.WireError)
+    /// The relay sent a WebSocket text message; the relay protocol is binary.
+    | TextMessage
+    /// The application closed the session.
+    | Detached
+
+pub type Error =
+    Iroh(iroh.Error)
+    | Net(NetError)
+    /// An endpoint ID that is not 32 bytes.
+    | InvalidId
+    /// A route to the endpoint's own ID.
+    | OwnId
+    /// Every route slot is bound.
+    | RouteLimit
+    /// The endpoint driven or dialed, or a new session, is not the one this transport
+    /// authenticated as.
+    | WrongEndpoint
+    /// A new session logged in to a different relay URL.
+    | WrongRelay
+    /// A setting outside its range.
+    | Config
+    /// The relay session failed during this call, or a relay-bound datagram found none.
+    | Relay(Fault)
+    /// A relay frame could not be built.
+    | Wire(relay_wire.WireError)
+
+/// A datagram the transport discarded, by reason. Each is counted.
+pub type Drop: key =
+    /// Bound for the relay while no session was attached, or in a message whose write failed.
+    RelayDown
+    /// Bound for a relayed address whose route was forgotten or never bound.
+    | Unrouted
+    /// Bound for a direct address in a drive without a UDP socket.
+    | NoUdp
+    /// Relayed from a peer that has no route and no inbound grant.
+    | Unbound
+    /// Relayed from a granted peer while every route slot was bound.
+    | RoutesFull
+    /// Arrived over UDP from inside the relayed prefix.
+    | Spoofed
+    /// Arrived over UDP truncated.
+    | Truncated
+    /// A relayed datagram of zero bytes.
+    | Empty
+
+pub type Settings {
+    /// Routes at once, 1 through MAX_ROUTES.
+    routes: u64,
+    /// Datagrams one drive stages and sends at most, 1 through 256.
+    batch: u64,
+    /// The endpoint's largest datagram; sizes the staging buffers.
+    max_mtu: u16,
+    /// Relay messages one drive receives at most.
+    receive: u64,
+    /// Deadline for writing one relay message.
+    write_ms: u32,
+    /// Silence after which the client pings the relay.
+    ping_ms: u32,
+    /// Time a Ping has to be answered before the session is faulted.
+    pong_ms: u32,
+    /// In a drive with a UDP socket, the longest wait on the relay before UDP is read again.
+    slice_us: u32,
+    /// Endpoint IDs remembered as checked on the curve.
+    id_cache: u64
+}
+
+pub fn defaults() -> Settings {
+    Settings(
+        routes: 256,
+        batch: 64,
+        max_mtu: 1452,
+        receive: 64,
+        write_ms: 5000,
+        ping_ms: 15000,
+        pong_ms: 5000,
+        slice_us: 1000,
+        id_cache: 64,
+    )
+}
+
+const MS: u64 = 1000000
+
+const US: u64 = 1000
+
+type Probe {
+    data: u64,
+    sent: u64
+}
+
+/// The relay's advisory restart notice and when it arrived.
+pub type Restart {
+    reconnect_in_ms: u32,
+    try_for_ms: u32,
+    at: u64
+}
+
+type Counts {
+    relay_down: u64,
+    unrouted: u64,
+    no_udp: u64,
+    unbound: u64,
+    routes_full: u64,
+    spoofed: u64,
+    truncated: u64,
+    empty: u64,
+    messages_out: u64,
+    datagrams_out: u64,
+    datagrams_in: u64,
+    pongs: u64,
+    gone: u64,
+    rate_limited: u64,
+    unknown_status: u64,
+    refused: u64
+}
+
+fn counts() -> Counts {
+    Counts(
+        relay_down: 0,
+        unrouted: 0,
+        no_udp: 0,
+        unbound: 0,
+        routes_full: 0,
+        spoofed: 0,
+        truncated: 0,
+        empty: 0,
+        messages_out: 0,
+        datagrams_out: 0,
+        datagrams_in: 0,
+        pongs: 0,
+        gone: 0,
+        rate_limited: 0,
+        unknown_status: 0,
+        refused: 0,
+    )
+}
+
+type Pending {
+    batch: relay_wire.ClientBatch,
+    slot: u64
+}
+
+pub opaque type Transport {
+    session: Option[std.websocket.Session],
+    fault: Option[Fault],
+    /// Whether a drive has returned the current fault.
+    reported: bool,
+    url: String,
+    own: Bytes,
+    random: Random,
+    s: Settings,
+    routes: Routes,
+    ids: relay_wire.IdCache,
+    /// Admitted connections seen by this transport, checked against their route each drive.
+    conns: List[quic.ConnectionHandle],
+    ping: Option[Probe],
+    pings: u64,
+    last_rx: u64,
+    restart: Option[Restart],
+    rate_limited: bool,
+    last_status: Option[u8],
+    counts: Counts,
+    pending: Option[Pending],
+    out: Bytes,
+    tx: List[quic.Output],
+    msg: Bytes,
+    udp: List[UdpTx],
+    rx: Bytes,
+    packets: List[UdpPacket]
+}
+
+fn checked(s: Settings) -> Result[(), Error] {
+    if s.routes == 0 || s.routes > MAX_ROUTES || s.batch == 0 || s.batch > 256 || s.receive == 0 {
+        return Error(Config)
+    }
+    if s.max_mtu < 1200 || s.write_ms == 0 || s.ping_ms == 0 || s.pong_ms == 0 {
+        return Error(Config)
+    }
+    Ok(())
+}
+
+/// A transport over the logged-in connection `c`. `now` starts the keepalive clock.
+pub fn attach(r: Random, take c: relay.Relay, now: u64, take s: Settings) -> Result[Transport, Error] {
+    checked(s)?
+    let relay.Relay(session: take session, url: take url, endpoint: take own) = take c
+    if list.len(own) != relay_wire.ENDPOINT_ID_LEN {
+        return Error(InvalidId)
+    }
+    let mtu: u64 = int.widen(s.max_mtu)
+    let batch = s.batch
+    Ok(Transport(
+        session: Some(take session),
+        fault: None,
+        reported: false,
+        url: take url,
+        own: take own,
+        random: r,
+        routes: routes(r, s.routes),
+        ids: relay_wire.id_cache(s.id_cache),
+        conns: list.new(),
+        ping: None,
+        pings: 0,
+        last_rx: now,
+        restart: None,
+        rate_limited: false,
+        last_status: None,
+        counts: counts(),
+        pending: None,
+        out: list.with_capacity(batch * mtu),
+        tx: list.with_capacity(batch + 1),
+        msg: list.with_capacity(relay_wire.MAX_PACKET_SIZE),
+        udp: list.with_capacity(batch),
+        rx: list.with_capacity(batch * 1280 + mtu),
+        packets: list.with_capacity(batch),
+        s: take s,
+    ))
+}
+
+/// Replace the session with a new login to the same relay as the same endpoint. Routes,
+/// connections and counters carry over; the keepalive and relay notices start again.
+pub fn reattach(mut t: Transport, take c: relay.Relay, now: u64) -> Result[(), Error] {
+    let relay.Relay(session: take session, url: take url, endpoint: take own) = take c
+    if own != t.own {
+        return Error(WrongEndpoint)
+    }
+    if url != t.url {
+        return Error(WrongRelay)
+    }
+    t.session = Some(take session)
+    t.fault = None
+    t.reported = false
+    t.ping = None
+    t.last_rx = now
+    t.restart = None
+    t.rate_limited = false
+    Ok(())
+}
+
+/// Close the session: a Close 1000 and its echo under `deadline`. The transport then holds
+/// no session and its fault is Detached.
+pub fn detach(mut t: Transport, clock: Clock, deadline: u64) waits {
+    if let Some(take s) = replace(mut t.session, None) {
+        let mut session = take s
+        let mut code: Bytes = list.with_capacity(2)
+        list.push(mut code, 0x03u8)
+        list.push(mut code, 0xe8u8)
+        if let Ok(()) = std.websocket.send(mut session, CloseFrame, code, clock, t.random, deadline) {
+            loop {
+                match std.websocket.receive(mut session, clock, t.random, deadline) {
+                    Ok(PeerClose(_)) => break,
+                    Ok(_) => {},
+                    Error(_) => break,
+                }
+            }
+        }
+    }
+    t.fault = Some(Detached)
+    t.reported = false
+    t.ping = None
+}
+
+/// Why the session ended, or None while it is up.
+pub fn fault(t: Transport) -> Option[Fault] {
+    clone(t.fault)
+}
+
+pub fn is_up(t: Transport) -> bool {
+    match t.session {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// The endpoint ID the session authenticated.
+pub fn own(t: Transport) -> Bytes {
+    clone(t.own)
+}
+
+/// The canonical URL of the relay the session logged in to.
+pub fn url(t: Transport) -> String {
+    clone(t.url)
+}
+
+pub fn drops(t: Transport, d: Drop) -> u64 {
+    let c = t.counts
+    match d {
+        RelayDown => c.relay_down,
+        Unrouted => c.unrouted,
+        NoUdp => c.no_udp,
+        Unbound => c.unbound,
+        RoutesFull => c.routes_full,
+        Spoofed => c.spoofed,
+        Truncated => c.truncated,
+        Empty => c.empty,
+    }
+}
+
+/// Relay messages and datagrams sent, and relayed datagrams received.
+pub fn carried(t: Transport) -> (u64, u64, u64) {
+    (t.counts.messages_out, t.counts.datagrams_out, t.counts.datagrams_in)
+}
+
+/// Relay Pings answered.
+pub fn pongs(t: Transport) -> u64 {
+    t.counts.pongs
+}
+
+/// Relayed connections closed because the ID the relay attributed their datagrams to is not
+/// the key their handshake proved.
+pub fn refused(t: Transport) -> u64 {
+    t.counts.refused
+}
+
+/// Whether the relay reported throttling this session's reads, and how often it has.
+pub fn rate_limited(t: Transport) -> (bool, u64) {
+    (t.rate_limited, t.counts.rate_limited)
+}
+
+/// The last status byte the relay sent that no version names, and how many arrived.
+pub fn unknown_status(t: Transport) -> (Option[u8], u64) {
+    (t.last_status, t.counts.unknown_status)
+}
+
+/// The relay's last restart notice on this session.
+pub fn restarting(t: Transport) -> Option[Restart] {
+    t.restart
+}
+
+/// EndpointGone notices received. The relay can lose them, so routes never depend on them.
+pub fn gone_notices(t: Transport) -> u64 {
+    t.counts.gone
+}
+
+/// Whether the relay reported `peer` gone and nothing has arrived from it since.
+pub fn gone(t: Transport, peer: Bytes) -> bool {
+    match find(t.routes, peer) {
+        Some(s) => t.routes.slots[s].gone,
+        None => false,
+    }
+}
+
+/// Whether `a` lies in this transport's relayed prefix. Such an address is never sent over
+/// UDP, whether or not a route holds it.
+pub fn relayed(t: Transport, a: Addr) -> bool {
+    in_prefix(t.routes, a)
+}
+
+/// The peer a relayed address currently routes to.
+pub fn peer_at(t: Transport, a: Addr) -> Option[Bytes] {
+    match slot_at(t.routes, a) {
+        Some(s) => Some(clone(t.routes.slots[s].id)),
+        None => None,
+    }
+}
+
+/// Routes bound now.
+pub fn routes_bound(t: Transport) -> u64 {
+    live_routes(t.routes)
+}
+
+fn checked_id(t: Transport, peer: Bytes) -> Result[(), Error] {
+    if list.len(peer) != relay_wire.ENDPOINT_ID_LEN {
+        return Error(InvalidId)
+    }
+    if peer == t.own {
+        return Error(OwnId)
+    }
+    Ok(())
+}
+
+/// The relayed address for `peer`, binding a route when it has none. Datagrams from `peer`
+/// are then accepted whether or not the endpoint grants it inbound connections.
+pub fn route(mut t: Transport, peer: Bytes) -> Result[Addr, Error] {
+    checked_id(t, peer)?
+    match bind(mut t.routes, peer) {
+        Some(s) => Ok(address(t.routes, s)),
+        None => Error(RouteLimit),
+    }
+}
+
+/// Release `peer`'s route. Its address stops routing at once, a later route gets a new
+/// address, and its datagrams are accepted again only under an inbound grant.
+pub fn forget(mut t: Transport, peer: Bytes) -> bool {
+    unbind(mut t.routes, peer)
+}
+
+/// Dial `peer` through the relay. The connection reaches the application as Connected only
+/// once the handshake proves `peer`'s key.
+pub fn dial(
+    mut t: Transport,
+    mut e: iroh.Endpoint,
+    now: u64,
+    peer: Bytes,
+) -> Result[quic.ConnectionHandle, Error] {
+    if iroh.id(e) != t.own {
+        return Error(WrongEndpoint)
+    }
+    let to = route(mut t, peer)?
+    Ok(iroh.dial(mut e, now, to, peer) ?=> Iroh)
+}
+
+fn retire(mut t: Transport, take f: Fault) {
+    let _ = replace(mut t.session, None)
+    t.fault = Some(take f)
+    t.reported = false
+    t.ping = None
+    t.pending = None
+}

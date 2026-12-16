@@ -1,0 +1,128 @@
+// A relayed peer appears to the QUIC endpoint as an IPv6 address inside a unique local
+// prefix (RFC 4193) drawn at random for each transport. The last 64 bits name a route slot
+// and the generation it was bound under, so an address that outlives its route never
+// reaches the slot's next peer. No relayed address is handed to a UDP socket, and a UDP
+// datagram whose source lies in the prefix is dropped.
+
+/// The port every relayed address carries.
+pub const RELAY_PORT: u16 = 1
+
+/// The most routes one transport can hold.
+pub const MAX_ROUTES: u64 = 65535
+
+type Slot {
+    id: Bytes,
+    generation: u32,
+    live: bool,
+    /// The relay reported this peer gone and nothing has arrived from it since.
+    gone: bool
+}
+
+type Routes {
+    /// The 48-bit routing prefix: fd00::/8 and 40 random bits. The subnet is zero.
+    prefix: Inline[u16, 3],
+    slots: List[Slot],
+    by_id: Map[Bytes, u64],
+    free: List[u64],
+    max: u64
+}
+
+fn routes(r: Random, max: u64) -> Routes {
+    let mut seed: Bytes = list.with_capacity(8)
+    host.random(r, mut seed)
+    let g0: u16 = int.widen(seed[0])
+    let g1: u16 = int.widen(seed[1])
+    let g2: u16 = int.widen(seed[2])
+    let g3: u16 = int.widen(seed[3])
+    let g4: u16 = int.widen(seed[4])
+    Routes(
+        prefix: [0xfd00 | g0, (g1 << 8) | g2, (g3 << 8) | g4],
+        slots: list.with_capacity(order.min(max, 64u64)),
+        by_id: map.new(),
+        free: list.new(),
+        max: max,
+    )
+}
+
+fn in_prefix(rt: Routes, a: Addr) -> bool noalloc {
+    match a.ip {
+        V6(a0, a1, a2, a3, ..) => a0 == rt.prefix[0] && a1 == rt.prefix[1] && a2 == rt.prefix[2] && a3 == 0,
+        _ => false,
+    }
+}
+
+fn address(rt: Routes, slot: u64) -> Addr {
+    let g = rt.slots[slot].generation
+    let hi: u16 = int.truncate(g >> 16)
+    let lo: u16 = int.truncate(g)
+    let s: u16 = int.truncate(slot)
+    Addr(ip: V6(rt.prefix[0], rt.prefix[1], rt.prefix[2], 0, hi, lo, 0, s), port: RELAY_PORT)
+}
+
+/// The live slot `a` names under its current generation.
+fn slot_at(rt: Routes, a: Addr) -> Option[u64] {
+    if !in_prefix(rt, a) || a.port != RELAY_PORT {
+        return None
+    }
+    let V6(_, _, _, _, hi, lo, zero, s) = a.ip else {
+        return None
+    }
+    let slot: u64 = int.widen(s)
+    if zero != 0 || slot >= list.len(rt.slots) {
+        return None
+    }
+    let h: u32 = int.widen(hi)
+    let l: u32 = int.widen(lo)
+    let at = rt.slots[slot]
+    if !at.live || at.generation != (h << 16) | l {
+        return None
+    }
+    Some(slot)
+}
+
+fn find(rt: Routes, id: Bytes) -> Option[u64] {
+    match map.get(rt.by_id, id) {
+        Some(s) => Some(s),
+        None => None,
+    }
+}
+
+/// The slot for `id`, binding a free one under a fresh generation when it has none.
+fn bind(mut rt: Routes, id: Bytes) -> Option[u64] {
+    if let Some(s) = find(rt, id) {
+        return Some(s)
+    }
+    let slot = if let Some(s) = list.pop(mut rt.free) {
+        let g = rt.slots[s].generation
+        rt.slots[s].generation = if g == 0xffffffff {
+            0
+        } else {
+            g + 1
+        }
+        rt.slots[s].id = clone(id)
+        rt.slots[s].live = true
+        rt.slots[s].gone = false
+        s
+    } else {
+        if list.len(rt.slots) >= rt.max {
+            return None
+        }
+        list.push(mut rt.slots, Slot(id: clone(id), generation: 0, live: true, gone: false))
+        list.len(rt.slots) - 1
+    }
+    map.insert(mut rt.by_id, clone(id), slot)
+    Some(slot)
+}
+
+fn unbind(mut rt: Routes, id: Bytes) -> bool {
+    let Some(slot) = map.remove(mut rt.by_id, id) else {
+        return false
+    }
+    rt.slots[slot].live = false
+    list.push(mut rt.free, slot)
+    true
+}
+
+fn live_routes(rt: Routes) -> u64 {
+    map.len(rt.by_id)
+}

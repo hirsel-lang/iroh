@@ -1,0 +1,493 @@
+// Endpoints that reach each other only through the loopback relay, logged in with
+// relay.connect and driven by this package, and their refusals.
+
+const ECHO: String = "relayed hello, byte for byte"
+
+type Node {
+    e: iroh.Endpoint,
+    t: relay_transport.Transport,
+    events: List[quic.Event]
+}
+
+/// Log a fresh endpoint key in to the fixture and attach the endpoint to the login.
+fn node(n: Net, c: Clock, r: Random, hub: Fixture, take s: relay_transport.Settings) -> Node waits {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut public))
+    let deadline = host.mono_ns(c) + 5 * SECOND
+    let login = match relay.connect(n, c, r, Roots(clone(hub.roots)), hub.url, key, deadline) {
+        Ok(take l) => take l,
+        Error(_) => fail("the fixture refused a login"),
+    }
+    let e = result.unwrap(iroh.from_key(r, iroh.ECHO_ALPN, take key, public))
+    let t = match relay_transport.attach(r, take login, host.mono_ns(c), take s) {
+        Ok(take t) => take t,
+        Error(_) => fail("attach refused a v3 login"),
+    }
+    Node(e: take e, t: take t, events: list.new())
+}
+
+fn drive(mut x: Node, c: Clock) waits {
+    let until = host.mono_ns(c) + MS
+    if let Error(_) = relay_transport.drive(mut x.t, mut x.e, c, mut x.events, until) {
+        fail("a drive failed with the relay up")
+    }
+}
+
+type Echo {
+    server: iroh.EchoServer,
+    conn: quic.ConnectionHandle,
+    call: Option[iroh.EchoCall],
+    accepted: Option[quic.ConnectionHandle],
+    reply: Option[Bytes]
+}
+
+fn echo(conn: quic.ConnectionHandle) -> Echo {
+    Echo(server: iroh.echo_server(4096), conn: conn, call: None, accepted: None, reply: None)
+}
+
+/// Advance the echo from `a`, which dialed, to `b`, which serves it.
+fn step(
+    mut x: Echo,
+    mut a: iroh.Endpoint,
+    mut a_events: List[quic.Event],
+    mut b: iroh.Endpoint,
+    mut b_events: List[quic.Event],
+) {
+    for ev in b_events {
+        if let Connected(c: h, ..) = ev {
+            if iroh.peer(b, h) != Some(iroh.id(a)) {
+                fail("the server admitted a peer other than the dialer")
+            }
+            x.accepted = Some(h)
+        }
+        iroh.echo_event(mut x.server, ev)
+    }
+    list.clear(mut b_events)
+    let _ = iroh.echo_pump(mut x.server, mut b)
+    for ev in a_events {
+        match ev {
+            Connected(c: h, ..) => {
+                if h == x.conn {
+                    x.call = Some(iroh.echo_call(h, clone(string.as_bytes(ECHO))))
+                }
+            },
+            Closed(h, _) => {
+                if h == x.conn {
+                    fail("the dialer's connection closed before its echo")
+                }
+            },
+            _ => {},
+        }
+    }
+    list.clear(mut a_events)
+    if let Some(mut call) = x.call {
+        if let Some(got) = result.unwrap(iroh.echo_step(mut call, mut a)) {
+            x.reply = Some(take got)
+        }
+    }
+}
+
+/// Run the echo between two relayed endpoints, the relay clearing ECN bits when `bleach`.
+/// Returns what the relay saw from each and the reply.
+fn relayed_echo(n: Net, c: Clock, r: Random, tasks: Tasks, bleach: bool) -> (List[Seen], Bytes) waits {
+    let hub = start_relay(n, c, tasks, 2, 20000)
+    if bleach {
+        command(hub, Bleach)
+    }
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    let a_id = iroh.id(a.e)
+    let b_id = iroh.id(b.e)
+    result.unwrap(iroh.allow(mut b.e, a_id))
+    let conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), b_id) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let mut x = echo(conn)
+    let deadline = host.mono_ns(c) + 10 * SECOND
+    while host.mono_ns(c) < deadline {
+        drive(mut a, c)
+        drive(mut b, c)
+        step(mut x, mut a.e, mut a.events, mut b.e, mut b.events)
+        if let Some(_) = x.reply {
+            break
+        }
+    }
+    let Some(reply) = replace(mut x.reply, None) else {
+        fail("no relayed echo before the deadline")
+    }
+    let Some(to) = iroh.route(a.e, conn) else {
+        fail("the dialed connection has no route")
+    }
+    assert(relay_transport.relayed(a.t, to))
+    assert(relay_transport.peer_at(a.t, to) == Some(clone(b_id)))
+    let Some(h) = x.accepted else {
+        fail("the server never admitted the dialer")
+    }
+    let Some(from) = iroh.route(b.e, h) else {
+        fail("the accepted connection has no route")
+    }
+    assert(relay_transport.relayed(b.t, from))
+    assert(relay_transport.peer_at(b.t, from) == Some(clone(a_id)))
+    let (_, a_out, a_in) = relay_transport.carried(a.t)
+    let (_, b_out, b_in) = relay_transport.carried(b.t)
+    host.sleep_until(c, host.mono_ns(c) + 300 * MS)
+    let seen = stop_relay(take hub)
+    assert(seen[0].id == a_id && seen[1].id == b_id)
+    for s in seen {
+        assert(s.trouble == None && s.unknown_dst == 0 && s.forwarded == s.datagrams)
+    }
+    assert(seen[0].datagrams > 0 && seen[0].datagrams == a_out)
+    assert(seen[1].datagrams > 0 && seen[1].datagrams == b_out)
+    assert(a_in > 0 && a_in <= seen[1].forwarded)
+    assert(b_in > 0 && b_in <= seen[0].forwarded)
+    assert(relay_transport.drops(a.t, Unbound) == 0 && relay_transport.drops(b.t, Unbound) == 0)
+    (take seen, take reply)
+}
+
+/// bug: The transport mangles datagrams, routes them to the wrong relay client, attributes
+/// them to the wrong peer, drops their ECN bits either way, or loses them silently.
+/// oracle: The client's own message; the relay's view of each verified login (it forwards
+/// only to the endpoint whose signature it checked); RFC 9000 13.4: a path keeps ECT(0)
+/// only while the receiver reports the marks back.
+@test
+fn relayed_echo_carries_exact_bytes_ecn_and_proven_ids(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    let (seen, reply) = relayed_echo(n, c, r, tasks, false)
+    if reply != string.as_bytes(ECHO) {
+        fail("the relayed echo differs from the message")
+    }
+    assert(seen[0].marked > 0 && seen[0].last_ecn == 2)
+    assert(seen[1].marked > 0 && seen[1].last_ecn == 2)
+}
+
+/// bug: The receiver feeds QUIC ECN bits the relay frame did not carry, so a path that
+/// strips them is never detected.
+/// oracle: RFC 9000 13.4.2: ACKs without ECN counts for marked packets fail validation, and
+/// the sender stops marking. A relay clearing the bits must end with unmarked datagrams.
+@test
+fn stripped_ecn_bits_fail_validation(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let (seen, reply) = relayed_echo(n, c, r, tasks, true)
+    if reply != string.as_bytes(ECHO) {
+        fail("the echo over an ECN-stripping relay differs from the message")
+    }
+    assert(seen[0].last_ecn == 0 && seen[1].last_ecn == 0)
+}
+
+/// bug: Datagrams relayed from a peer the endpoint never dialed and never granted reach
+/// its QUIC endpoint, or are dropped without being counted.
+/// oracle: iroh admission: an endpoint hears only from keys it dialed or allowed.
+@test
+fn ungranted_peer_never_reaches_the_endpoint(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 2, 20000)
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    let conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(b.e)) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let deadline = host.mono_ns(c) + 1500 * MS
+    while host.mono_ns(c) < deadline {
+        drive(mut a, c)
+        drive(mut b, c)
+        if list.len(b.events) != 0 {
+            fail("an ungranted peer's datagrams produced events")
+        }
+        for ev in a.events {
+            if let Connected(..) = ev {
+                fail("a dial to an endpoint that did not grant it connected")
+            }
+        }
+        list.clear(mut a.events)
+    }
+    let drain = host.mono_ns(c) + 300 * MS
+    while host.mono_ns(c) < drain {
+        drive(mut b, c)
+    }
+    let seen = stop_relay(take hub)
+    assert(seen[0].forwarded > 0)
+    assert(list.len(b.events) == 0)
+    assert(relay_transport.drops(b.t, Unbound) == seen[0].forwarded)
+    let (_, _, b_in) = relay_transport.carried(b.t)
+    assert(b_in == 0 && iroh.connections(b.e) == 0)
+    assert(relay_transport.routes_bound(b.t) == 0)
+    iroh.close(mut a.e, conn, 0)
+}
+
+/// bug: A relay that labels one client's datagrams with another's ID gets a connection
+/// admitted whose replies go to the labeled peer, so a granted key speaks as another.
+/// oracle: The relay protocol: the source ID names the sender; the handshake proves the
+/// key. A relayed connection is sound only when the two agree.
+@test
+fn relabeled_datagrams_are_refused(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 3, 20000)
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    let mut m = node(n, c, r, hub, relay_transport.defaults())
+    result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
+    result.unwrap(iroh.allow(mut b.e, iroh.id(m.e)))
+    command(hub, Relabel(2, iroh.id(a.e)))
+    let _ = match relay_transport.dial(mut m.t, mut m.e, host.mono_ns(c), iroh.id(b.e)) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let deadline = host.mono_ns(c) + 5 * SECOND
+    while host.mono_ns(c) < deadline && relay_transport.refused(b.t) == 0 {
+        drive(mut m, c)
+        drive(mut b, c)
+        drive(mut a, c)
+        for ev in b.events {
+            if let Connected(..) = ev {
+                fail("a connection relabeled by the relay reached the application")
+            }
+        }
+        list.clear(mut b.events)
+        list.clear(mut m.events)
+        list.clear(mut a.events)
+    }
+    assert(relay_transport.refused(b.t) == 1)
+    assert(iroh.connections(b.e) == 0)
+    let seen = stop_relay(take hub)
+    assert(seen[2].forwarded > 0 && seen[2].unknown_dst == 0)
+}
+
+/// bug: The transport drives an endpoint other than the one the relay authenticated, so
+/// its datagrams leave under another endpoint's login.
+/// oracle: The login binds the session to one key.
+@test
+fn another_endpoint_cannot_use_the_login(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 1, 20000)
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let mut stranger = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+    let mut peer: Bytes = list.with_capacity(32)
+    let _ = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut peer))
+    match relay_transport.dial(mut a.t, mut stranger, host.mono_ns(c), peer) {
+        Error(WrongEndpoint) => {},
+        _ => fail("a dial through another endpoint's login was accepted"),
+    }
+    let to = match relay_transport.route(mut a.t, peer) {
+        Ok(addr) => addr,
+        Error(_) => fail("route refused a valid peer"),
+    }
+    let _ = result.unwrap(iroh.dial(mut stranger, host.mono_ns(c), to, peer))
+    for _ in 0u64 .. 20 {
+        match relay_transport.drive(mut a.t, mut stranger, c, mut a.events, host.mono_ns(c) + MS) {
+            Error(WrongEndpoint) => {},
+            _ => fail("a drive of another endpoint was accepted"),
+        }
+    }
+    let seen = stop_relay(take hub)
+    assert(seen[0].datagrams == 0)
+}
+
+fn inject(hub: Fixture, i: u64, take body: Bytes) waits {
+    command(hub, Inject(i, take body))
+}
+
+/// Drive `x` for `ms` milliseconds or until `done` holds for its transport.
+fn settle(mut x: Node, c: Clock, ms: u64, done: fn(relay_transport.Transport) -> bool) waits {
+    let deadline = host.mono_ns(c) + ms * MS
+    while host.mono_ns(c) < deadline && !done(x.t) {
+        drive(mut x, c)
+        list.clear(mut x.events)
+    }
+}
+
+fn answered(t: relay_transport.Transport) -> bool {
+    relay_transport.pongs(t) == 1
+}
+
+fn noticed_restart(t: relay_transport.Transport) -> bool {
+    match relay_transport.restarting(t) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn noticed_gone(t: relay_transport.Transport) -> bool {
+    relay_transport.gone_notices(t) == 1
+}
+
+fn limited(t: relay_transport.Transport) -> bool {
+    relay_transport.rate_limited(t) == (true, 1)
+}
+
+fn healthy(t: relay_transport.Transport) -> bool {
+    relay_transport.rate_limited(t) == (false, 1)
+}
+
+fn odd_status(t: relay_transport.Transport) -> bool {
+    let (_, k) = relay_transport.unknown_status(t)
+    k == 1
+}
+
+/// bug: Relay control frames are ignored or misread: a Ping goes unanswered or answered
+/// with other data, restart and gone notices are lost, status is misfiled, or a
+/// displaced session keeps sending into a relay that no longer carries it.
+/// oracle: iroh-relay v3 frames: Pong echoes the Ping's eight bytes; Status 1 means
+/// another session took this endpoint ID and ends this one; 2 reports rate limiting.
+@test
+fn relay_control_frames_take_effect(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 1, 20000)
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let mut other: Bytes = list.with_capacity(32)
+    let _ = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut other))
+    let to = match relay_transport.route(mut a.t, other) {
+        Ok(addr) => addr,
+        Error(_) => fail("route refused a valid peer"),
+    }
+    let mut body: Bytes = list.new()
+    result.unwrap(relay_wire.put_ping(mut body, 0x0102030405060708))
+    inject(hub, 0, take body)
+    settle(mut a, c, 2000, answered)
+    assert(relay_transport.pongs(a.t) == 1)
+    let mut body: Bytes = list.new()
+    result.unwrap(relay_wire.put_restarting(mut body, 1500, 9000))
+    inject(hub, 0, take body)
+    settle(mut a, c, 2000, noticed_restart)
+    let Some(restart) = relay_transport.restarting(a.t) else {
+        fail("the restart notice was lost")
+    }
+    assert(restart.reconnect_in_ms == 1500 && restart.try_for_ms == 9000)
+    let mut body: Bytes = list.new()
+    result.unwrap(relay_wire.put_endpoint_gone(mut body, other))
+    inject(hub, 0, take body)
+    settle(mut a, c, 2000, noticed_gone)
+    assert(relay_transport.gone(a.t, other))
+    assert(relay_transport.peer_at(a.t, to) == Some(clone(other)))
+    let mut body: Bytes = list.new()
+    result.unwrap(relay_wire.put_status(mut body, RateLimited))
+    inject(hub, 0, take body)
+    settle(mut a, c, 2000, limited)
+    assert(relay_transport.rate_limited(a.t) == (true, 1))
+    let mut body: Bytes = list.new()
+    result.unwrap(relay_wire.put_status(mut body, Healthy))
+    inject(hub, 0, take body)
+    settle(mut a, c, 2000, healthy)
+    assert(relay_transport.rate_limited(a.t) == (false, 1))
+    let mut body: Bytes = list.new()
+    result.unwrap(relay_wire.put_status(mut body, Unknown(0x7f)))
+    inject(hub, 0, take body)
+    settle(mut a, c, 2000, odd_status)
+    assert(relay_transport.unknown_status(a.t) == (Some(0x7fu8), 1))
+    assert(!faulted(a.t))
+    let mut body: Bytes = list.new()
+    result.unwrap(relay_wire.put_status(mut body, SameEndpointIdConnected))
+    inject(hub, 0, take body)
+    let deadline = host.mono_ns(c) + 2 * SECOND
+    let mut displaced = false
+    while host.mono_ns(c) < deadline && !displaced {
+        match relay_transport.drive(mut a.t, mut a.e, c, mut a.events, host.mono_ns(c) + MS) {
+            Ok(()) => {},
+            Error(Relay(Displaced)) => {
+                displaced = true
+            },
+            Error(_) => fail("a displaced session failed with another error"),
+        }
+    }
+    assert(displaced && !relay_transport.is_up(a.t))
+    let _ = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), to, other))
+    match relay_transport.drive(mut a.t, mut a.e, c, mut a.events, host.mono_ns(c) + MS) {
+        Error(Relay(Displaced)) => {},
+        _ => fail("a relay-only drive without a session did not fail"),
+    }
+    assert(relay_transport.drops(a.t, RelayDown) > 0)
+    let seen = stop_relay(take hub)
+    assert(list.len(seen[0].pongs) == 1 && seen[0].pongs[0] == 0x0102030405060708)
+    assert(seen[0].trouble == None && seen[0].datagrams == 0)
+}
+
+fn faulted(t: relay_transport.Transport) -> bool {
+    match relay_transport.fault(t) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// bug: The client never pings an idle relay, or keeps a session whose Ping went
+/// unanswered, so a dead relay path is never noticed.
+/// oracle: iroh-relay keepalive: an unanswered Ping ends the session.
+@test
+fn keepalive_notices_a_silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 1, 20000)
+    let mut s = relay_transport.defaults()
+    s.ping_ms = 40
+    s.pong_ms = 80
+    let mut a = node(n, c, r, hub, take s)
+    settle(mut a, c, 300, faulted)
+    assert(!faulted(a.t))
+    command(hub, Mute(0))
+    let deadline = host.mono_ns(c) + 3 * SECOND
+    let mut failed: Option[relay_transport.Error] = None
+    while host.mono_ns(c) < deadline {
+        if let Error(take e) = relay_transport.drive(mut a.t, mut a.e, c, mut a.events, host.mono_ns(c) + MS) {
+            failed = Some(take e)
+            break
+        }
+    }
+    match failed {
+        Some(Relay(Unanswered)) => {},
+        _ => fail("a muted relay did not fault the session as unanswered"),
+    }
+    let seen = stop_relay(take hub)
+    assert(seen[0].pings >= 2 && seen[0].trouble == None)
+}
+
+/// bug: A dead relay stalls or fails the endpoint's direct UDP traffic, a relayed address
+/// is handed to the UDP socket, or datagrams for the dead relay vanish uncounted.
+/// oracle: The client's own message over UDP; the relayed address space never meets UDP.
+@test
+fn dead_relay_leaves_direct_udp_working(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 1, 20000)
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let (take a_sock, _) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    let mut a_udp = take a_sock
+    let (take c_sock, c_addr) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    let mut c_udp = take c_sock
+    let mut direct = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+    let mut direct_events: List[quic.Event] = list.new()
+    result.unwrap(iroh.allow(mut direct, iroh.id(a.e)))
+    let mut far: Bytes = list.with_capacity(32)
+    let _ = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut far))
+    command(hub, Cut(0))
+    let relayed = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), far) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let conn = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), c_addr, iroh.id(direct)))
+    let mut x = echo(conn)
+    let mut faults = 0u64
+    let deadline = host.mono_ns(c) + 10 * SECOND
+    while host.mono_ns(c) < deadline {
+        match relay_transport.drive_udp(mut a.t, mut a.e, c, mut a_udp, mut a.events, host.mono_ns(c) + MS) {
+            Ok(()) => {},
+            Error(Relay(_)) => {
+                faults += 1
+            },
+            Error(_) => fail("the UDP side of a drive failed"),
+        }
+        result.unwrap(iroh.drive(mut direct, c, mut c_udp, mut direct_events, host.mono_ns(c) + MS))
+        step(mut x, mut a.e, mut a.events, mut direct, mut direct_events)
+        if let Some(_) = x.reply {
+            if faulted(a.t) && relay_transport.drops(a.t, RelayDown) > 0 {
+                break
+            }
+        }
+    }
+    let Some(reply) = replace(mut x.reply, None) else {
+        fail("no direct echo beside the dead relay")
+    }
+    if reply != string.as_bytes(ECHO) {
+        fail("the direct echo differs from the message")
+    }
+    assert(faults == 1)
+    assert(relay_transport.drops(a.t, RelayDown) > 0)
+    assert(relay_transport.drops(a.t, Spoofed) == 0 && relay_transport.drops(a.t, NoUdp) == 0)
+    iroh.close(mut a.e, relayed, 0)
+    let seen = stop_relay(take hub)
+    assert(seen[0].trouble == None)
+}

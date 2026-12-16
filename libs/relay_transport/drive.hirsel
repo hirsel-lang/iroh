@@ -1,0 +1,632 @@
+// Moving the endpoint's datagrams. Each drive runs due timers, stages and sends what is ready
+// until the endpoint has nothing left or a send stops short, commits the prefix that left,
+// keeps the relay session alive, then receives. Datagrams for a relayed address go only to
+// the relay; every other datagram goes only to the UDP socket.
+
+/// Staging rounds one drive sends at most before it returns to receiving.
+const ROUNDS: u64 = 8
+
+/// One round for an endpoint reachable only through the relay: due timers, sends, the
+/// keepalive, then relay messages until the endpoint's next deadline or `until`. Appends
+/// admitted events only. Fails with `Relay(fault)` while no session is attached, after the
+/// drive has run the endpoint's timers and counted what it could not send.
+pub fn drive(
+    mut t: Transport,
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut events: List[quic.Event],
+    until: u64,
+) -> Result[(), Error] waits {
+    if iroh.id(e) != t.own {
+        return Error(WrongEndpoint)
+    }
+    let from = list.len(events)
+    let now = host.mono_ns(clock)
+    iroh.tick(mut e, now, mut events)
+    let mut next: Option[u64] = None
+    let mut busy = false
+    let mut rounds = 0u64
+    loop {
+        rounds += 1
+        let (deadline, staged) = stage(mut t, mut e, clock)
+        next = deadline
+        if staged == 0 {
+            break
+        }
+        let mut k = 0u64
+        let wire = send_deadline(t, clock)
+        for i in 0 .. list.len(t.tx) {
+            if let Transmit(to: to, at: at, len: len, ecn: ecn, ..) = t.tx[i] {
+                if in_prefix(t.routes, to) {
+                    match relayed_out(mut t, clock, to, at, len, ecn, wire) {
+                        Ok(n) => {
+                            k += n
+                        },
+                        Error(take err) => return abort(mut t, mut e, clock, k, take err),
+                    }
+                } else {
+                    k += close_message(mut t, clock, wire)
+                    t.counts.no_udp += 1
+                    k += 1
+                }
+            }
+        }
+        k += close_message(mut t, clock, wire)
+        iroh.committed(mut e, host.mono_ns(clock), k)
+        if rounds == ROUNDS {
+            busy = true
+            break
+        }
+    }
+    keepalive(mut t, clock)
+    let wake = wake_at(t, next, until, busy || list.len(events) > from, host.mono_ns(clock))
+    receive_relay(mut t, mut e, clock, mut events, wake)
+    hold(mut t, mut e, mut events, from)
+    verdict(mut t, true)
+}
+
+/// One round for an endpoint with a UDP socket beside the relay: due timers, sends split
+/// between the socket and the relay, the keepalive, then datagrams from both until the
+/// endpoint's next deadline or `until`. While a relay session is attached the wait on it
+/// lasts at most `slice_us` before the socket is read again; without one the drive waits
+/// on the socket alone. Appends admitted events only. A relay fault fails the drive it
+/// happens in once; later drives carry on over UDP and count each relay-bound datagram.
+pub fn drive_udp(
+    mut t: Transport,
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut sock: UdpSocket,
+    mut events: List[quic.Event],
+    until: u64,
+) -> Result[(), Error] waits {
+    if iroh.id(e) != t.own {
+        return Error(WrongEndpoint)
+    }
+    let from = list.len(events)
+    let now = host.mono_ns(clock)
+    iroh.tick(mut e, now, mut events)
+    let mut next: Option[u64] = None
+    let mut busy = false
+    let mut failed: Option[NetError] = None
+    let mut rounds = 0u64
+    loop {
+        rounds += 1
+        let (deadline, staged) = stage(mut t, mut e, clock)
+        next = deadline
+        if staged == 0 {
+            break
+        }
+        let mut k = 0u64
+        let mut stopped = false
+        let wire = send_deadline(t, clock)
+        list.clear(mut t.udp)
+        for i in 0 .. list.len(t.tx) {
+            if let Transmit(to: to, at: at, len: len, ecn: ecn, ..) = t.tx[i] {
+                if in_prefix(t.routes, to) {
+                    if list.len(t.udp) > 0 {
+                        let (sent, err) = flush_udp(mut t, mut sock, clock, wire)
+                        k += sent
+                        if sent < list.len(t.udp) {
+                            failed = err
+                            stopped = true
+                            break
+                        }
+                        list.clear(mut t.udp)
+                    }
+                    match relayed_out(mut t, clock, to, at, len, ecn, wire) {
+                        Ok(n) => {
+                            k += n
+                        },
+                        Error(take err) => return abort(mut t, mut e, clock, k, take err),
+                    }
+                } else {
+                    k += close_message(mut t, clock, wire)
+                    list.push(mut t.udp, UdpTx(to, at: at, len: len, ecn: ecn, dscp: 0))
+                }
+            }
+        }
+        if !stopped {
+            k += close_message(mut t, clock, wire)
+            if list.len(t.udp) > 0 {
+                let (sent, err) = flush_udp(mut t, mut sock, clock, wire)
+                k += sent
+                if sent < list.len(t.udp) {
+                    failed = err
+                    stopped = true
+                }
+            }
+        }
+        list.clear(mut t.udp)
+        iroh.committed(mut e, host.mono_ns(clock), k)
+        if stopped || rounds == ROUNDS {
+            busy = true
+            break
+        }
+    }
+    if let None = failed {
+        keepalive(mut t, clock)
+        let (got, err) = receive_udp(mut t, mut e, clock, mut sock, mut events, None)
+        failed = err
+        let ready = busy || got > 0 || list.len(events) > from
+        let wake = wake_at(t, next, until, ready, host.mono_ns(clock))
+        if let None = failed {
+            if is_up(t) {
+                let slice = host.mono_ns(clock) + int.widen(t.s.slice_us) * US
+                receive_relay(mut t, mut e, clock, mut events, order.min(wake, slice))
+                let (_, err) = receive_udp(mut t, mut e, clock, mut sock, mut events, None)
+                failed = err
+            } else {
+                let (_, err) = receive_udp(mut t, mut e, clock, mut sock, mut events, Some(wake))
+                failed = err
+            }
+        }
+    }
+    hold(mut t, mut e, mut events, from)
+    if let Some(err) = failed {
+        return Error(Net(err))
+    }
+    verdict(mut t, false)
+}
+
+/// A relay-bound datagram could not be framed: commit what left, drop the message being
+/// filled, whose datagrams are staged again, and fail the drive.
+fn abort(mut t: Transport, mut e: iroh.Endpoint, clock: Clock, k: u64, take err: Error) -> Result[(), Error] waits {
+    t.pending = None
+    list.clear(mut t.msg)
+    iroh.committed(mut e, host.mono_ns(clock), k)
+    Error(take err)
+}
+
+fn send_deadline(t: Transport, clock: Clock) -> u64 waits {
+    host.mono_ns(clock) + int.widen(t.s.write_ms) * MS
+}
+
+fn verdict(mut t: Transport, relay_only: bool) -> Result[(), Error] {
+    let Some(f) = t.fault else {
+        return Ok(())
+    }
+    if relay_only || !t.reported {
+        t.reported = true
+        return Error(Relay(clone(f)))
+    }
+    Ok(())
+}
+
+/// Stage one batch into the reusable buffers, waiting for the first datagram the pacer
+/// holds back. Returns the endpoint's next deadline and the datagrams staged.
+fn stage(mut t: Transport, mut e: iroh.Endpoint, clock: Clock) -> (Option[u64], u64) waits {
+    let now = host.mono_ns(clock)
+    list.clear(mut t.out)
+    list.clear(mut t.tx)
+    let next = iroh.transmit(mut e, now, mut t.out, mut t.tx)
+    let mut staged = 0u64
+    let mut wait = now
+    let mut wake = next
+    for o in t.tx {
+        match o {
+            Transmit(send_at: send_at, ..) => {
+                staged += 1
+                if wait == now && send_at > now {
+                    wait = send_at
+                }
+            },
+            Wake(at: at) => {
+                wake = match wake {
+                    Some(w) => Some(order.min(w, at)),
+                    None => Some(at),
+                }
+            },
+        }
+    }
+    if staged > 0 && wait > now {
+        host.sleep_until(clock, wait)
+    }
+    (wake, staged)
+}
+
+/// When the receive wait ends: now when work is ready, else the earliest of the endpoint's
+/// deadline, the keepalive's and `until`.
+fn wake_at(t: Transport, next: Option[u64], until: u64, ready: bool, now: u64) -> u64 {
+    if ready {
+        return order.min(now, until)
+    }
+    let mut wake = until
+    if let Some(at) = next {
+        wake = order.min(wake, at)
+    }
+    if let Some(_) = t.session {
+        let keep = match t.ping {
+            Some(p) => p.sent + int.widen(t.s.pong_ms) * MS,
+            None => t.last_rx + int.widen(t.s.ping_ms) * MS,
+        }
+        wake = order.min(wake, keep)
+    }
+    wake
+}
+
+/// Add one relay-bound datagram to the message being filled, sending the message first when
+/// the datagram cannot join it. Returns the datagrams whose fate this call settled.
+fn relayed_out(
+    mut t: Transport,
+    clock: Clock,
+    to: Addr,
+    at: u64,
+    len: u64,
+    ecn: u8,
+    deadline: u64,
+) -> Result[u64, Error] waits {
+    let Some(slot) = slot_at(t.routes, to) else {
+        let k = close_message(mut t, clock, deadline)
+        t.counts.unrouted += 1
+        return Ok(k + 1)
+    }
+    if !is_up(t) {
+        t.counts.relay_down += 1
+        return Ok(1)
+    }
+    let mut k = 0u64
+    if let Some(p) = t.pending {
+        if p.slot != slot {
+            k += close_message(mut t, clock, deadline)
+        }
+    }
+    if let Some(mut p) = t.pending {
+        if relay_wire.add_datagram(mut p.batch, mut t.msg, t.out, at, len, ecn) ?=> Wire {
+            return Ok(k)
+        }
+    }
+    if let Some(_) = t.pending {
+        k += close_message(mut t, clock, deadline)
+    }
+    if !is_up(t) {
+        t.counts.relay_down += 1
+        return Ok(k + 1)
+    }
+    list.clear(mut t.msg)
+    let mut b = relay_wire.open_batch(mut t.msg, t.routes.slots[slot].id, ecn) ?=> Wire
+    if !(relay_wire.add_datagram(mut b, mut t.msg, t.out, at, len, ecn) ?=> Wire) {
+        return Error(Wire(FrameTooLarge(len)))
+    }
+    t.pending = Some(Pending(batch: b, slot: slot))
+    Ok(k)
+}
+
+/// Send the message being filled. Returns its datagrams: sent, or counted as RelayDown when
+/// the write failed and faulted the session.
+fn close_message(mut t: Transport, clock: Clock, deadline: u64) -> u64 waits {
+    let Some(p) = replace(mut t.pending, None) else {
+        return 0
+    }
+    let n = relay_wire.close_batch(p.batch, mut t.msg)
+    if n == 0 {
+        return 0
+    }
+    if write(mut t, clock, deadline) {
+        t.counts.messages_out += 1
+        t.counts.datagrams_out += n
+    } else {
+        t.counts.relay_down += n
+    }
+    list.clear(mut t.msg)
+    n
+}
+
+/// Write `t.msg` as one binary message. A failed write faults the session.
+fn write(mut t: Transport, clock: Clock, deadline: u64) -> bool waits {
+    let sent = if let Some(mut s) = t.session {
+        std.websocket.send(mut s, BinaryFrame, t.msg, clock, t.random, deadline)
+    } else {
+        return false
+    }
+    match sent {
+        Ok(()) => true,
+        Error(take err) => {
+            retire(mut t, Socket(take err))
+            false
+        },
+    }
+}
+
+/// Hand `t.udp` to the socket. Returns the datagrams it took and why it stopped short.
+fn flush_udp(mut t: Transport, mut sock: UdpSocket, clock: Clock, deadline: u64) -> (u64, Option[NetError]) waits {
+    match host.udp_send(mut sock, t.out, t.udp, At(clock, deadline)) {
+        Ok(k) => (k, None),
+        Error(TimedOut) => (0, None),
+        Error(err) => (0, Some(err)),
+    }
+}
+
+/// Fault an unanswered Ping, or ping a relay that has been silent for `ping_ms`.
+fn keepalive(mut t: Transport, clock: Clock) waits {
+    if !is_up(t) {
+        return
+    }
+    let now = host.mono_ns(clock)
+    if let Some(p) = t.ping {
+        if now >= p.sent + int.widen(t.s.pong_ms) * MS {
+            retire(mut t, Unanswered)
+        }
+        return
+    }
+    if now < t.last_rx + int.widen(t.s.ping_ms) * MS {
+        return
+    }
+    let mut draw: Bytes = list.with_capacity(8)
+    host.random(t.random, mut draw)
+    let data: u64 = list.word_be(draw, 0)
+    list.clear(mut t.msg)
+    if let Error(_) = relay_wire.put_ping(mut t.msg, data) {
+        list.clear(mut t.msg)
+        return
+    }
+    if write(mut t, clock, now + int.widen(t.s.write_ms) * MS) {
+        t.pings += 1
+        t.ping = Some(Probe(data: data, sent: now))
+    }
+    list.clear(mut t.msg)
+}
+
+/// Receive relay messages: the first may wait until `wake`, the rest only drain what has
+/// already arrived, up to `receive` messages.
+fn receive_relay(
+    mut t: Transport,
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut events: List[quic.Event],
+    wake: u64,
+) waits {
+    let mut deadline = wake
+    for _ in 0 .. t.s.receive {
+        let got = if let Some(mut s) = t.session {
+            std.websocket.receive(mut s, clock, t.random, deadline)
+        } else {
+            return
+        }
+        match got {
+            Ok(Binary(take m)) => {
+                let mut msg = take m
+                t.last_rx = host.mono_ns(clock)
+                on_message(mut t, mut e, clock, mut msg, mut events)
+            },
+            Ok(Pong(_)) => {},
+            Ok(Text(_)) => {
+                retire(mut t, TextMessage)
+                return
+            },
+            Ok(PeerClose(take b)) => {
+                retire(mut t, PeerClosed(take b))
+                return
+            },
+            Error(Network(TimedOut)) => return,
+            Error(take err) => {
+                retire(mut t, Socket(take err))
+                return
+            },
+        }
+        deadline = host.mono_ns(clock)
+    }
+}
+
+fn on_message(
+    mut t: Transport,
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut msg: Bytes,
+    mut events: List[quic.Event],
+) waits {
+    let decoded = match relay_wire.decode_relay(msg, V3, mut t.ids) {
+        Ok(d) => d,
+        Error(err) => {
+            retire(mut t, Malformed(err))
+            return
+        },
+    }
+    match decoded {
+        Datagrams(src: src, batch: b) => {
+            let id = clone(list.slice(msg, src, src + relay_wire.ENDPOINT_ID_LEN))
+            let n = relay_wire.datagram_count(b)
+            if n == 0 {
+                t.counts.empty += 1
+                return
+            }
+            let slot = match find(t.routes, id) {
+                Some(s) => s,
+                None => {
+                    if id == t.own || !iroh.allowed(e, id) {
+                        t.counts.unbound += n
+                        return
+                    }
+                    match bind(mut t.routes, id) {
+                        Some(s) => s,
+                        None => {
+                            t.counts.routes_full += n
+                            return
+                        },
+                    }
+                },
+            }
+            t.routes.slots[slot].gone = false
+            let from = address(t.routes, slot)
+            let now = host.mono_ns(clock)
+            for i in 0 .. n {
+                let d = relay_wire.datagram_at(b, i)
+                t.counts.datagrams_in += 1
+                iroh.deliver(mut e, now, from, b.ecn, mut msg, d.at, d.len, mut events)
+            }
+        },
+        EndpointGone(id: at) => {
+            t.counts.gone += 1
+            let id = clone(list.slice(msg, at, at + relay_wire.ENDPOINT_ID_LEN))
+            if let Some(s) = find(t.routes, id) {
+                t.routes.slots[s].gone = true
+            }
+        },
+        Ping(data) => {
+            list.clear(mut t.msg)
+            if let Ok(()) = relay_wire.put_pong(mut t.msg, data) {
+                let deadline = host.mono_ns(clock) + int.widen(t.s.write_ms) * MS
+                if write(mut t, clock, deadline) {
+                    t.counts.pongs += 1
+                }
+            }
+            list.clear(mut t.msg)
+        },
+        Pong(data) => {
+            if let Some(p) = t.ping {
+                if p.data == data {
+                    t.ping = None
+                }
+            }
+        },
+        Health(..) => retire(mut t, Malformed(FrameNotAllowedInVersion)),
+        Restarting(reconnect_in_ms, try_for_ms) => {
+            t.restart = Some(Restart(reconnect_in_ms, try_for_ms, at: host.mono_ns(clock)))
+        },
+        RelayStatus(Healthy) => {
+            t.rate_limited = false
+        },
+        RelayStatus(SameEndpointIdConnected) => retire(mut t, Displaced),
+        RelayStatus(RateLimited) => {
+            t.rate_limited = true
+            t.counts.rate_limited += 1
+        },
+        RelayStatus(Unknown(byte)) => {
+            t.last_status = Some(byte)
+            t.counts.unknown_status += 1
+        },
+    }
+}
+
+/// Read the socket: drain what is queued, or with `wait` block until it. Returns the
+/// datagrams read and the socket's failure.
+fn receive_udp(
+    mut t: Transport,
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut sock: UdpSocket,
+    mut events: List[quic.Event],
+    wait: Option[u64],
+) -> (u64, Option[NetError]) waits {
+    let mut buf = replace(mut t.rx, b"")
+    let mut packets = replace(mut t.packets, list.new())
+    list.clear(mut buf)
+    list.clear(mut packets)
+    let read = match wait {
+        Some(at) => host.udp_recv(mut sock, mut buf, mut packets, At(clock, order.max(at, host.mono_ns(clock) + 1))),
+        None => host.udp_try_recv(mut sock, mut buf, mut packets),
+    }
+    let failed = match read {
+        Ok(_) => None,
+        Error(TimedOut) => None,
+        Error(err) => Some(err),
+    }
+    let now = host.mono_ns(clock)
+    for p in packets {
+        let UdpPacket(peer, at: start, len, truncated, ecn, ..) = p
+        if truncated {
+            t.counts.truncated += 1
+        } else if in_prefix(t.routes, peer) {
+            t.counts.spoofed += 1
+        } else {
+            iroh.deliver(mut e, now, peer, ecn, mut buf, start, len, mut events)
+        }
+    }
+    let n = list.len(packets)
+    t.rx = take buf
+    t.packets = take packets
+    (n, failed)
+}
+
+fn handle_of(ev: quic.Event) -> quic.ConnectionHandle {
+    match ev {
+        Connected(c: c, ..) => c,
+        Opened(c: c, ..) => c,
+        Readable(c: c, ..) => c,
+        EarlyDataRejected(c) => c,
+        Writable(c, _) => c,
+        Acked(c, _) => c,
+        Reset(c: c, ..) => c,
+        Stopped(c: c, ..) => c,
+        Datagram(c: c, ..) => c,
+        DatagramRoomChanged(c: c, ..) => c,
+        Closed(c, _) => c,
+    }
+}
+
+/// Hold every admitted connection on a relayed address to the peer that address routes to.
+/// The relay names the sender of each datagram it forwards; a connection whose proven key
+/// is not that sender is closed with REFUSED. One admitted in this drive is withheld with
+/// all its events; one the application already holds ends with Closed(Refused(Pin)).
+fn hold(mut t: Transport, mut e: iroh.Endpoint, mut events: List[quic.Event], from: u64) {
+    for i in from .. list.len(events) {
+        match events[i] {
+            Connected(c: c, ..) => list.push(mut t.conns, c),
+            Closed(c, _) => untrack(mut t, c),
+            _ => {},
+        }
+    }
+    let mut i = 0u64
+    while i < list.len(t.conns) {
+        let c = t.conns[i]
+        let Some(peer) = iroh.peer(e, c) else {
+            untrack(mut t, c)
+            continue
+        }
+        i += 1
+        let Some(a) = iroh.route(e, c) else {
+            continue
+        }
+        let Some(s) = slot_at(t.routes, a) else {
+            continue
+        }
+        if t.routes.slots[s].id == peer {
+            continue
+        }
+        iroh.close(mut e, c, iroh.REFUSED)
+        t.counts.refused += 1
+        untrack(mut t, c)
+        i -= 1
+        if withhold(mut events, from, c) == 0 {
+            list.push(mut events, Closed(c, Refused(Pin)))
+        }
+    }
+}
+
+fn untrack(mut t: Transport, c: quic.ConnectionHandle) {
+    let n = list.len(t.conns)
+    for i in 0 .. n {
+        if t.conns[i] == c {
+            list.swap(mut t.conns, i, n - 1)
+            list.truncate(mut t.conns, n - 1)
+            return
+        }
+    }
+}
+
+/// Remove `c`'s events from `events[from ..]` when its Connected is among them, keeping
+/// the order of the rest. Returns the events removed.
+fn withhold(mut events: List[quic.Event], from: u64, c: quic.ConnectionHandle) -> u64 {
+    let n = list.len(events)
+    let mut admitted_here = false
+    for i in from .. n {
+        if let Connected(c: h, ..) = events[i] {
+            if h == c {
+                admitted_here = true
+            }
+        }
+    }
+    if !admitted_here {
+        return 0
+    }
+    let mut kept = from
+    for i in from .. n {
+        if handle_of(events[i]) != c {
+            if kept != i {
+                list.swap(mut events, kept, i)
+            }
+            kept += 1
+        }
+    }
+    list.truncate(mut events, kept)
+    n - kept
+}

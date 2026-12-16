@@ -1,0 +1,63 @@
+fn id(b: u8) -> Bytes {
+    list.filled(32, b)
+}
+
+/// bug: A forgotten peer's address keeps routing after its slot is reused, so datagrams a
+/// stale connection sends reach the slot's next peer; the table grows past its bound; or
+/// the generation counter traps when it wraps.
+/// oracle: the route contract: an address routes only to the peer bound when it was issued.
+@test
+fn reused_slots_never_route_stale_addresses(r: Random) -> Result[(), ()] {
+    let mut rt = routes(r, 2)
+    let a = option.unwrap(bind(mut rt, id(1)))
+    let b = option.unwrap(bind(mut rt, id(2)))
+    assert(bind(mut rt, id(3)) == None)
+    assert(bind(mut rt, id(1)) == Some(a))
+    let old = address(rt, a)
+    assert(slot_at(rt, old) == Some(a))
+    assert(unbind(mut rt, id(1)))
+    assert(!unbind(mut rt, id(1)))
+    assert(slot_at(rt, old) == None)
+    let c = option.unwrap(bind(mut rt, id(3)))
+    assert(c == a)
+    let fresh = address(rt, c)
+    assert(fresh != old)
+    assert(slot_at(rt, old) == None)
+    assert(slot_at(rt, fresh) == Some(c))
+    assert(rt.slots[c].id == id(3))
+    assert(slot_at(rt, address(rt, b)) == Some(b))
+    assert(live_routes(rt) == 2)
+    rt.slots[b].generation = 0xffffffff
+    let worn = address(rt, b)
+    assert(unbind(mut rt, id(2)))
+    let d = option.unwrap(bind(mut rt, id(4)))
+    assert(d == b && rt.slots[d].generation == 0)
+    assert(slot_at(rt, worn) == None)
+    assert(slot_at(rt, address(rt, d)) == Some(d))
+    Ok(())
+}
+
+/// bug: An ordinary address is taken for a relayed one and its datagrams go to the relay,
+/// or a relayed address with a wrong port, interface group or slot is accepted.
+/// oracle: RFC 4193 (fd00::/8 with a random 40-bit global ID), the route address layout.
+@test
+fn only_issued_addresses_route(r: Random) -> Result[(), ()] {
+    let mut rt = routes(r, 4)
+    assert(rt.prefix[0] & 0xff00 == 0xfd00)
+    let s = option.unwrap(bind(mut rt, id(7)))
+    let a = address(rt, s)
+    assert(in_prefix(rt, a))
+    assert(!in_prefix(rt, std.net.localhost(4433)))
+    assert(!in_prefix(rt, Addr(ip: V6(0, 0, 0, 0, 0, 0, 0, 1), port: 1)))
+    let V6(p0, p1, p2, _, g0, g1, _, slot) = a.ip else {
+        fail("relayed addresses are IPv6")
+    }
+    assert(!in_prefix(rt, Addr(ip: V6(p0 ^ 1, p1, p2, 0, g0, g1, 0, slot), port: 1)))
+    assert(!in_prefix(rt, Addr(ip: V6(p0, p1, p2, 1, g0, g1, 0, slot), port: 1)))
+    assert(slot_at(rt, Addr(ip: a.ip, port: 2)) == None)
+    assert(slot_at(rt, Addr(ip: V6(p0, p1, p2, 0, g0, g1, 1, slot), port: 1)) == None)
+    assert(slot_at(rt, Addr(ip: V6(p0, p1, p2, 0, g0, g1, 0, slot + 1), port: 1)) == None)
+    let other = routes(r, 4)
+    assert(!in_prefix(other, a) || other.prefix == rt.prefix)
+    Ok(())
+}
