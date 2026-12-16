@@ -1,0 +1,251 @@
+// An endpoint that finds a direct datagram waiting on its UDP socket at every combined drive
+// while the relay has frames for it too.
+
+/// Bytes of each direct datagram these laws put on the socket: more than one receive slot
+/// holds, so the transport counts every one it reads as Truncated and delivers none.
+const OVERSIZE: u64 = 2048
+
+/// A loopback socket that puts one oversize datagram on the endpoint's socket per call.
+type Feed {
+    sock: UdpSocket,
+    to: Addr,
+    data: Bytes,
+    sent: u64
+}
+
+fn feed(n: Net, to: Addr) -> Feed waits {
+    let (take sock, _) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    let mut data: Bytes = list.with_capacity(OVERSIZE)
+    for i in 0 .. OVERSIZE {
+        list.push(mut data, int.truncate(i))
+    }
+    Feed(sock: take sock, to: to, data: take data, sent: 0)
+}
+
+/// Time loopback has to deliver a datagram before the drive that must find it.
+const SETTLE: u64 = 200000
+
+/// One combined drive of `a` with a fresh direct datagram already on its socket, given 5 ms or
+/// an `until` already past. Fails unless the drive read every datagram sent so far, so each
+/// drive starts with UDP work.
+fn crowded(mut a: Node, mut sock: UdpSocket, mut f: Feed, c: Clock, expired: bool) waits {
+    let mut one: List[UdpTx] = list.with_capacity(1)
+    list.push(mut one, UdpTx(to: f.to, at: 0, len: OVERSIZE, ecn: 0, dscp: 0))
+    if result.unwrap(host.udp_send(mut f.sock, f.data, one, At(c, host.mono_ns(c) + SECOND))) != 1 {
+        fail("the loopback socket refused a direct datagram")
+    }
+    f.sent += 1
+    host.sleep_until(c, host.mono_ns(c) + SETTLE)
+    let until = if expired {
+        host.mono_ns(c) - 1
+    } else {
+        host.mono_ns(c) + 5 * MS
+    }
+    let driven = relay_transport.drive_udp(mut a.t, mut a.e, c, mut sock, mut a.events, until)
+    if let Error(_) = driven {
+        fail("a combined drive failed with the relay up")
+    }
+    if relay_transport.drops(a.t, Truncated) != f.sent {
+        fail("a combined drive left a direct datagram unread")
+    }
+}
+
+fn bound(n: Net) -> (UdpSocket, Addr) waits {
+    let options = iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu)
+    result.unwrap(host.udp_bind(n, std.net.localhost(0), options))
+}
+
+fn ping(hub: Fixture, data: u64) waits {
+    let mut body: Bytes = list.new()
+    result.unwrap(relay_wire.put_ping(mut body, data))
+    command(hub, Inject(0, take body))
+}
+
+/// bug: A combined drive that finds UDP work ready gives the relay no read that can wait,
+/// so while direct traffic never pauses a relay frame already at the socket stays unread:
+/// relay Pings go unanswered and relayed handshakes and ACKs never reach the endpoint.
+/// oracle: iroh-relay v3: a Ping is answered by a Pong echoing its eight bytes, and the
+/// fixture records each Pong it receives; the transport's Truncated count shows every drive
+/// read the direct datagram waiting for it; a relayed peer reads exactly the bytes written,
+/// through FIN, which needs the dialer to read the handshake and ACKs off the relay.
+@test
+fn relay_frames_are_served_while_udp_stays_busy(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 2, 40000)
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    let (take sock, at) = bound(n)
+    let mut a_udp = take sock
+    let mut f = feed(n, at)
+    ping(hub, 1)
+    let deadline = host.mono_ns(c) + 2 * SECOND
+    while relay_transport.pongs(a.t) == 0 && host.mono_ns(c) < deadline {
+        let until = host.mono_ns(c) + MS
+        let driven = relay_transport.drive_udp(mut a.t, mut a.e, c, mut a_udp, mut a.events, until)
+        if let Error(_) = driven {
+            fail("an idle combined drive failed with the relay up")
+        }
+    }
+    if relay_transport.pongs(a.t) != 1 {
+        fail("an idle combined drive left a relay Ping unanswered")
+    }
+    for _ in 0 .. 200u64 {
+        crowded(mut a, mut a_udp, mut f, c, false)
+    }
+    assert(relay_transport.pongs(a.t) == 1)
+    ping(hub, 2)
+    host.sleep_until(c, host.mono_ns(c) + 50 * MS)
+    let deadline = host.mono_ns(c) + 2 * SECOND
+    while relay_transport.pongs(a.t) == 1 && host.mono_ns(c) < deadline {
+        crowded(mut a, mut a_udp, mut f, c, false)
+    }
+    if relay_transport.pongs(a.t) != 2 {
+        fail("a relay Ping at the socket went unanswered while every drive found UDP work")
+    }
+    result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
+    let conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(b.e)) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let mut up = upload(conn, 0x0a0b0a0b, BYTES)
+    let mut down = download()
+    let deadline = host.mono_ns(c) + 20 * SECOND
+    while !down.fin && host.mono_ns(c) < deadline {
+        crowded(mut a, mut a_udp, mut f, c, false)
+        drive(mut b, c)
+        for ev in a.events {
+            match ev {
+                Connected(c: h, ..) => {
+                    if h == conn {
+                        up.stream = Some(result.unwrap(iroh.open(mut a.e, h, false)))
+                    }
+                },
+                Closed(..) => fail("the relayed connection closed beside busy UDP"),
+                _ => {},
+            }
+        }
+        list.clear(mut a.events)
+        push(mut up, mut a.e)
+        receiver(mut down, mut b.e, mut b.events)
+    }
+    if !down.fin || down.got != up.data {
+        fail("a relayed stream did not reach FIN while every drive found UDP work")
+    }
+    let seen = stop_relay(take hub)
+    assert(seen[0].trouble == None && seen[1].trouble == None)
+    assert(list.len(seen[0].pongs) == 2 && seen[0].pongs[0] == 1 && seen[0].pongs[1] == 2)
+}
+
+/// The time the deadline cases below read at, and the default `slice_us` in nanoseconds.
+const NOW: u64 = 1000000000
+
+const SLICE: u64 = 1000000
+
+/// The default poll window: 50 microseconds.
+const WINDOW: u64 = 50000
+
+/// bug: A relay read waits past the drive's deadline, the earliest of `until`, the endpoint's
+/// timer and the keepalive's, even one already passed; a drive with work ready waits on the
+/// relay though it had a full poll within `slice_us`; or a read that a passed or near
+/// deadline cut short counts as a full poll, so the next busy drive skips the poll it owes.
+/// oracle: the drive contract: no read waits past its deadline; with work ready the relay
+/// gets one poll of the shorter of 50 microseconds and `slice_us` per `slice_us`; a zero
+/// slice never waits. Values derived by hand from those rules.
+@test
+fn relay_reads_never_wait_past_their_deadline() -> Result[(), ()] {
+    let starved = NOW - SLICE
+    let fresh = NOW - SLICE + 1
+    for limit in [
+        0u64,
+        NOW - 1,
+        NOW,
+        NOW + 1,
+        NOW + WINDOW - 1,
+        NOW + WINDOW,
+        NOW + WINDOW + 1,
+        NOW + 5 * MS,
+    ] {
+        for polled in [starved, fresh, NOW] {
+            for ready in [false, true] {
+                let (at, last) = relay_transport.read_deadline(polled, 1000, limit, ready, NOW)
+                assert(at <= limit)
+                if !ready {
+                    assert(at == limit)
+                } else if polled == starved {
+                    assert(at == order.min(limit, NOW + WINDOW))
+                } else {
+                    assert(at <= NOW)
+                }
+                if at >= NOW + WINDOW {
+                    assert(last == NOW)
+                } else {
+                    assert(last == polled)
+                }
+            }
+        }
+    }
+    let (at, last) = relay_transport.read_deadline(starved, 1000, NOW + 10, true, NOW)
+    assert(at == NOW + 10 && last == starved)
+    let (at, last) = relay_transport.read_deadline(last, 1000, NOW + 5 * MS, true, NOW + 10)
+    assert(at == NOW + 10 + WINDOW && last == NOW + 10)
+    let (at, last) = relay_transport.read_deadline(NOW, 10, NOW + 5 * MS, true, NOW + 10000)
+    assert(at == NOW + 20000 && last == NOW + 10000)
+    let (at, _) = relay_transport.read_deadline(starved, 10, NOW + 5000, true, NOW)
+    assert(at == NOW + 5000)
+    for polled in [0u64, NOW] {
+        for ready in [false, true] {
+            let (at, _) = relay_transport.read_deadline(polled, 0, NOW, ready, NOW)
+            assert(at == NOW)
+            let (at, _) = relay_transport.read_deadline(polled, 0, NOW + 5 * MS, true, NOW)
+            assert(at == NOW)
+        }
+    }
+    Ok(())
+}
+
+/// bug: A drive held to an `until` that has already passed still reads the relay once
+/// `slice_us` has gone without a poll, idle or with UDP work ready; or a poll that the
+/// passed deadline denied counts as a full poll, so the first busy drive with time to spare
+/// leaves a relay frame unread for another `slice_us`.
+/// oracle: std.websocket reads its socket only before the deadline it is given, so a drive
+/// whose deadline has passed answers no relay Ping, which the fixture would record as a Pong;
+/// the Truncated count shows each busy drive still read its direct datagram; a Ping that has
+/// waited at the socket for longer than `slice_us` is answered by the first busy drive given
+/// 5 ms, which must poll because no earlier drive had a full poll.
+@test
+fn relay_reads_stop_at_an_expired_until(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 1, 40000)
+    let mut s = relay_transport.defaults()
+    s.slice_us = 200000
+    let mut a = node(n, c, r, hub, take s)
+    let (take sock, at) = bound(n)
+    let mut a_udp = take sock
+    let mut f = feed(n, at)
+    ping(hub, 7)
+    host.sleep_until(c, host.mono_ns(c) + 250 * MS)
+    for _ in 0 .. 3u64 {
+        let until = host.mono_ns(c) - 1
+        let driven = relay_transport.drive_udp(mut a.t, mut a.e, c, mut a_udp, mut a.events, until)
+        if let Error(_) = driven {
+            fail("an idle combined drive failed with the relay up")
+        }
+        if let Error(_) = relay_transport.drive(mut a.t, mut a.e, c, mut a.events, until) {
+            fail("an idle relay drive failed with the relay up")
+        }
+    }
+    if relay_transport.pongs(a.t) != 0 {
+        fail("an idle drive read the relay after its until had passed")
+    }
+    for _ in 0 .. 3u64 {
+        crowded(mut a, mut a_udp, mut f, c, true)
+    }
+    if relay_transport.pongs(a.t) != 0 {
+        fail("a busy drive read the relay after its until had passed")
+    }
+    crowded(mut a, mut a_udp, mut f, c, false)
+    if relay_transport.pongs(a.t) != 1 {
+        fail("the first busy drive with time left skipped the relay poll it owed")
+    }
+    let seen = stop_relay(take hub)
+    assert(seen[0].trouble == None)
+    assert(list.len(seen[0].pongs) == 1 && seen[0].pongs[0] == 7)
+}

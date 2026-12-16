@@ -65,6 +65,7 @@ pkg_v1.Package(
             ("relay_laws.hirsel", "laws"),
             ("partial_laws.hirsel", "laws"),
             ("pressure_laws.hirsel", "laws"),
+            ("fairness_laws.hirsel", "laws"),
         ],
         root_limit: Some(268435456),
         grants: [

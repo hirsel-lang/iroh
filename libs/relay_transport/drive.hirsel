@@ -7,9 +7,11 @@
 const ROUNDS: u64 = 8
 
 /// One round for an endpoint reachable only through the relay: due timers, sends, the
-/// keepalive, then relay messages until the endpoint's next deadline or `until`. Appends
-/// admitted events only. Fails with `Relay(fault)` while no session is attached, after the
-/// drive has run the endpoint's timers and counted what it could not send.
+/// keepalive, then relay messages until the endpoint's next deadline, the keepalive's or
+/// `until`, whichever comes first; no read waits past it. With work ready it polls the relay
+/// as the combined drive does. Appends admitted events only. Fails
+/// with `Relay(fault)` while no session is attached, after the drive has run the endpoint's
+/// timers and counted what it could not send.
 pub fn drive(
     mut t: Transport,
     mut e: iroh.Endpoint,
@@ -59,19 +61,23 @@ pub fn drive(
         }
     }
     keepalive(mut t, clock)
-    let wake = wake_at(t, next, until, busy || list.len(events) > from, host.mono_ns(clock))
-    receive_relay(mut t, mut e, clock, mut events, wake)
+    let ready = busy || list.len(events) > from
+    let at = relay_read(mut t, ceiling(t, next, until), ready, host.mono_ns(clock))
+    receive_relay(mut t, mut e, clock, mut events, at)
     hold(mut t, mut e, mut events, from)
     verdict(mut t, true)
 }
 
 /// One round for an endpoint with a UDP socket beside the relay: due timers, sends split
 /// between the socket and the relay, the keepalive, then datagrams from both until the
-/// endpoint's next deadline or `until`. While a relay session is attached the wait to read
-/// from it lasts at most `slice_us` before the socket is read again; without one the drive
-/// waits on the socket alone. Each relay write may wait up to `write_ms`, during which the
-/// socket is not served. Appends admitted events only. A relay fault fails the drive it
-/// happens in once; later drives carry on over UDP and count each relay-bound datagram.
+/// endpoint's next deadline, the keepalive's or `until`, whichever comes first; no read waits
+/// past it. While a relay session is attached the wait to read from it lasts at most
+/// `slice_us` before the socket is read again; without one the drive waits on the socket
+/// alone. A drive with work ready still polls the relay for up to 50 microseconds, within
+/// that deadline, once `slice_us` has passed without a full poll. Each relay write may wait
+/// up to `write_ms`, during which the socket is not served. Appends admitted events only. A
+/// relay fault fails the drive it happens in once; later drives carry on over UDP and count
+/// each relay-bound datagram.
 pub fn drive_udp(
     mut t: Transport,
     mut e: iroh.Endpoint,
@@ -149,14 +155,21 @@ pub fn drive_udp(
         let (got, err) = receive_udp(mut t, mut e, clock, mut sock, mut events, None)
         failed = err
         let ready = busy || got > 0 || list.len(events) > from
-        let wake = wake_at(t, next, until, ready, host.mono_ns(clock))
+        let limit = ceiling(t, next, until)
+        let now = host.mono_ns(clock)
         if let None = failed {
             if is_up(t) {
-                let slice = host.mono_ns(clock) + int.widen(t.s.slice_us) * US
-                receive_relay(mut t, mut e, clock, mut events, order.min(wake, slice))
+                let slice = now + int.widen(t.s.slice_us) * US
+                let at = relay_read(mut t, order.min(limit, slice), ready, now)
+                receive_relay(mut t, mut e, clock, mut events, at)
                 let (_, err) = receive_udp(mut t, mut e, clock, mut sock, mut events, None)
                 failed = err
             } else {
+                let wake = if ready {
+                    order.min(limit, now)
+                } else {
+                    limit
+                }
                 let (_, err) = receive_udp(mut t, mut e, clock, mut sock, mut events, Some(wake))
                 failed = err
             }
@@ -232,24 +245,55 @@ fn stage(mut t: Transport, mut e: iroh.Endpoint, clock: Clock) -> (Option[u64], 
     (wake, staged)
 }
 
-/// When the receive wait ends: now when work is ready, else the earliest of the endpoint's
-/// deadline, the keepalive's and `until`.
-fn wake_at(t: Transport, next: Option[u64], until: u64, ready: bool, now: u64) -> u64 {
-    if ready {
-        return order.min(now, until)
-    }
-    let mut wake = until
+/// The latest any receive in a drive may wait until: the earliest of `until`, the endpoint's
+/// deadline and the keepalive's.
+fn ceiling(t: Transport, next: Option[u64], until: u64) -> u64 {
+    let mut limit = until
     if let Some(at) = next {
-        wake = order.min(wake, at)
+        limit = order.min(limit, at)
     }
     if let Some(_) = t.session {
         let keep = match t.ping {
             Some(p) => p.sent + int.widen(t.s.pong_ms) * MS,
             None => t.last_rx + int.widen(t.s.ping_ms) * MS,
         }
-        wake = order.min(wake, keep)
+        limit = order.min(limit, keep)
     }
-    wake
+    limit
+}
+
+/// The longest a drive with work ready waits for relay input.
+const POLL: u64 = 50 * US
+
+fn relay_read(mut t: Transport, limit: u64, ready: bool, now: u64) -> u64 {
+    let (at, polled) = read_deadline(t.polled, t.s.slice_us, limit, ready, now)
+    t.polled = polled
+    at
+}
+
+/// The deadline for one relay read, never later than `limit`, and when the relay last had a
+/// full poll. A drive without work ready reads until `limit`. One with work ready reads only
+/// what the session has decoded, unless `slice_us` has passed since the last full poll; then
+/// it polls for up to 50 microseconds or `slice_us`, whichever is shorter. A read counts as a
+/// full poll only when `limit` left it that whole window, so a drive whose `limit` has passed
+/// or is near leaves the next drive owing the poll. The session reads its socket only before
+/// the deadline: without polls a frame already there would wait for as long as every drive
+/// finds work ready.
+pkg fn read_deadline(polled: u64, slice_us: u32, limit: u64, ready: bool, now: u64) -> (u64, u64) {
+    let slice = int.widen(slice_us) * US
+    let window = order.min(POLL, slice)
+    let mut at = limit
+    if ready {
+        at = if now >= polled + slice {
+            order.min(limit, now + window)
+        } else {
+            order.min(limit, now)
+        }
+    }
+    if at >= now + window {
+        return (at, now)
+    }
+    (at, polled)
 }
 
 /// Add one relay-bound datagram to the message being filled, sending the message first when
