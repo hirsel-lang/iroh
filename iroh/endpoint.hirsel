@@ -306,12 +306,23 @@ pub fn peer(e: Endpoint, c: quic.ConnectionHandle) -> Option[Bytes] {
     }
 }
 
-/// The current remote address of an admitted connection.
+/// The remote address this end sends an admitted connection's stream data to: its
+/// handshake path's current address, or under multipath the address of the path
+/// `select_route` chose, or the path the transport moved the route to when that one closed.
+/// Acknowledgments and path probes still go to every open path.
 pub fn route(e: Endpoint, c: quic.ConnectionHandle) -> Option[Addr] {
     if !is_admitted(e, c) {
         return None
     }
-    quic.peer_addr(e.q, c)
+    if !quic.multipath_negotiated(e.q, c) {
+        return quic.peer_addr(e.q, c)
+    }
+    for p in quic.paths(e.q, c) {
+        if p.route {
+            return Some(p.peer)
+        }
+    }
+    None
 }
 
 /// Whether the peer of admitted connection `c` dialed this endpoint.

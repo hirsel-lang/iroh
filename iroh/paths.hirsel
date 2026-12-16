@@ -1,0 +1,64 @@
+// QUIC multipath (draft-ietf-quic-multipath) on admitted connections. Off until
+// `set_multipath`, and on a connection only when both peers offered it. The application
+// names every address a path goes to; this endpoint opens none by itself and advertises
+// none. Each per-connection call behaves as on an unknown connection until the peer is
+// admitted, and again once `close` or `deny` ends that admission.
+
+/// Offer multipath on connections dialed or accepted from now on, with at most `max_paths`
+/// paths open at once, path 0 included. Zero, the default, offers nothing and keeps every
+/// new connection on its handshake path. More than 256 refuses with Quic(Config).
+pub fn set_multipath(mut e: Endpoint, max_paths: u32) -> Result[(), Error] {
+    quic.set_multipath(mut e.q, max_paths) ?=> Quic
+    Ok(())
+}
+
+/// Whether admitted connection `c` negotiated multipath; false for any other handle.
+pub fn multipath_negotiated(e: Endpoint, c: quic.ConnectionHandle) -> bool {
+    is_admitted(e, c) && quic.multipath_negotiated(e.q, c)
+}
+
+/// The open and closing paths of admitted connection `c`, path 0 first; empty for any
+/// other handle. `peer` is the address that path sends to. Exactly one open path has
+/// `route` set.
+pub fn paths(e: Endpoint, c: quic.ConnectionHandle) -> List[quic.PathState] {
+    if !is_admitted(e, c) {
+        return list.new()
+    }
+    quic.paths(e.q, c)
+}
+
+/// Open the next path of admitted connection `c` to `to` and return its ID. Only the dialer
+/// opens paths, after its handshake is confirmed; the path carries stream data once it has
+/// validated and `select_route` names it. Refusals are Quic(Path(..)) as in `quic.open_path`.
+pub fn open_path(
+    mut e: Endpoint,
+    c: quic.ConnectionHandle,
+    to: Addr,
+    now: u64,
+) -> Result[u32, Error] {
+    admitted(e, c)?
+    Ok(quic.open_path(mut e.q, c, to, now) ?=> Quic)
+}
+
+/// Abandon path `path` of admitted connection `c` with `code`. Its unacknowledged stream
+/// data moves to the route, which moves off `path` if it was there. Path 0 and the last open
+/// path refuse.
+pub fn close_path(
+    mut e: Endpoint,
+    c: quic.ConnectionHandle,
+    path: u32,
+    code: u64,
+    now: u64,
+) -> Result[(), Error] {
+    admitted(e, c)?
+    quic.close_path(mut e.q, c, path, code, now) ?=> Quic
+    Ok(())
+}
+
+/// Send the stream data of admitted connection `c` on `path` from now on. Past path 0 the
+/// path must be open and validated. Each end chooses its own route.
+pub fn select_route(mut e: Endpoint, c: quic.ConnectionHandle, path: u32) -> Result[(), Error] {
+    admitted(e, c)?
+    quic.select_route(mut e.q, c, path) ?=> Quic
+    Ok(())
+}

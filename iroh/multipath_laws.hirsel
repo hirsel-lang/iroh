@@ -1,0 +1,472 @@
+// Multipath on raw-key endpoints: a client and a server joined by a main link (C_MAIN to
+// S_MAIN) and an alternate one (C_ALT to S_ALT) through bounded in-memory batches, each
+// link able to be cut. Datagrams to any other address are lost.
+
+const C_MAIN: Addr = std.net.localhost(5101)
+
+const C_ALT: Addr = std.net.localhost(5102)
+
+const S_MAIN: Addr = std.net.localhost(5201)
+
+const S_ALT: Addr = std.net.localhost(5202)
+
+/// An address nothing answers from.
+const NOWHERE: Addr = std.net.localhost(5299)
+
+const MP_ALPN: String = "hirsel/multipath-law/1"
+
+const ROUND: u64 = 30 * KIB
+
+type Links {
+    cut_main: bool,
+    cut_alt: bool,
+    main_bytes: u64,
+    alt_bytes: u64,
+    /// Bytes sent to an address on neither link.
+    stray_bytes: u64,
+    out: Bytes,
+    tx: List[quic.Output]
+}
+
+type Duo {
+    client: iroh.Endpoint,
+    server: iroh.Endpoint,
+    net: Links,
+    at_client: List[quic.Event],
+    at_server: List[quic.Event],
+    now: u64
+}
+
+fn duo(r: Random, client_paths: u32, server_paths: u32, grant: bool) -> Duo {
+    let mut client = result.unwrap(iroh.create(r, MP_ALPN))
+    let mut server = result.unwrap(iroh.create(r, MP_ALPN))
+    result.unwrap(iroh.set_multipath(mut client, client_paths))
+    result.unwrap(iroh.set_multipath(mut server, server_paths))
+    if grant {
+        result.unwrap(iroh.allow(mut server, iroh.id(client)))
+    }
+    Duo(
+        client: take client,
+        server: take server,
+        net: Links(
+            cut_main: false,
+            cut_alt: false,
+            main_bytes: 0,
+            alt_bytes: 0,
+            stray_bytes: 0,
+            out: list.with_capacity(iroh.WIRE_BATCH * 1452),
+            tx: list.with_capacity(iroh.WIRE_BATCH),
+        ),
+        at_client: list.new(),
+        at_server: list.new(),
+        now: EPOCH,
+    )
+}
+
+/// One transmit batch of `sender`, every datagram committed, then each delivered from the
+/// sender's address on the link its destination names, unless that link is cut.
+fn flow(
+    mut sender: iroh.Endpoint,
+    mut receiver: iroh.Endpoint,
+    from_client: bool,
+    mut n: Links,
+    now: u64,
+    mut events: List[quic.Event],
+) -> u64 {
+    list.clear(mut n.out)
+    list.clear(mut n.tx)
+    let _ = iroh.transmit(mut sender, now, mut n.out, mut n.tx)
+    let mut count = 0u64
+    for output in n.tx {
+        if let Transmit(..) = output {
+            count += 1
+        }
+    }
+    iroh.committed(mut sender, now, count)
+    for k in 0u64 .. list.len(n.tx) {
+        let Transmit(to: dest, at: at, len: len, ecn: ecn, ..) = n.tx[k] else {
+            continue
+        }
+        let alt = dest == S_ALT || dest == C_ALT
+        let main = dest == S_MAIN || dest == C_MAIN
+        let from = if alt && from_client {
+            C_ALT
+        } else if alt {
+            S_ALT
+        } else if from_client {
+            C_MAIN
+        } else {
+            S_MAIN
+        }
+        let delivered = if alt {
+            n.alt_bytes += len
+            !n.cut_alt
+        } else if main {
+            n.main_bytes += len
+            !n.cut_main
+        } else {
+            n.stray_bytes += len
+            false
+        }
+        if delivered {
+            iroh.deliver(mut receiver, now, from, ecn, mut n.out, at, len, mut events)
+        }
+    }
+    count
+}
+
+/// Run due timers on both ends, then move batches both ways until neither has more.
+fn step(mut d: Duo) {
+    iroh.tick(mut d.client, d.now, mut d.at_client)
+    iroh.tick(mut d.server, d.now, mut d.at_server)
+    for _ in 0u64 .. 4000 {
+        let a = flow(mut d.client, mut d.server, true, mut d.net, d.now, mut d.at_server)
+        let b = flow(mut d.server, mut d.client, false, mut d.net, d.now, mut d.at_client)
+        if a == 0 && b == 0 {
+            return
+        }
+    }
+    fail("the endpoints never went quiet")
+}
+
+fn run_for(mut d: Duo, steps: u64, every: u64) {
+    for _ in 0u64 .. steps {
+        step(mut d)
+        d.now += every
+    }
+}
+
+/// Dial the server's main address and run until the client holds an admitted connection
+/// and, when `granted`, the server does too. The pending dial reaches no path call.
+fn connect(mut d: Duo, granted: bool) -> (quic.ConnectionHandle, Option[quic.ConnectionHandle]) {
+    let to_id = iroh.id(d.server)
+    let c = result.unwrap(iroh.dial(mut d.client, d.now, S_MAIN, to_id))
+    if !sealed(mut d.client, c, d.now) {
+        fail("a dial reached multipath before the peer proved its key")
+    }
+    for _ in 0u64 .. 200 {
+        step(mut d)
+        d.now += MS
+        let client_up = connected_handle(d.at_client) == Some(c)
+        let server_up = connected_handle(d.at_server)
+        if client_up && (!granted || server_up != None) {
+            return (c, server_up)
+        }
+    }
+    fail("the connection was not admitted")
+}
+
+/// Write `data` on stream `id` from one end and step until the other has read exactly it.
+fn carry_stream(
+    mut d: Duo,
+    c: quic.ConnectionHandle,
+    s: quic.ConnectionHandle,
+    id: quic.StreamId,
+    client_sends: bool,
+    data: Bytes,
+) {
+    let total = list.len(data)
+    let mut written = 0u64
+    let mut into: Bytes = list.with_capacity(total)
+    for _ in 0u64 .. 6000 {
+        if written < total {
+            let rest = clone(list.slice(data, written, total))
+            written += if client_sends {
+                result.unwrap(iroh.write(mut d.client, c, id, rest, false))
+            } else {
+                result.unwrap(iroh.write(mut d.server, s, id, rest, false))
+            }
+        }
+        step(mut d)
+        let _ = if client_sends {
+            iroh.read(mut d.server, s, id, mut into)
+        } else {
+            iroh.read(mut d.client, c, id, mut into)
+        }
+        d.now += MS
+        if list.len(into) == total {
+            break
+        }
+    }
+    if into != data {
+        fail("stream bytes did not arrive exactly and in order")
+    }
+}
+
+fn path_state(states: List[quic.PathState], id: u32) -> Option[quic.PathState] {
+    for p in states {
+        if p.id == id {
+            return Some(p)
+        }
+    }
+    None
+}
+
+fn path_refused[T](r: Result[T, iroh.Error], expected: quic.PathRefusal) -> bool {
+    match r {
+        Error(Quic(Path(got))) => got == expected,
+        _ => false,
+    }
+}
+
+fn not_admitted[T](r: Result[T, iroh.Error]) -> bool {
+    match r {
+        Error(NotAdmitted) => true,
+        _ => false,
+    }
+}
+
+/// Every multipath call on `c` behaves as on an unknown connection, and the endpoint
+/// reports no path or route for it.
+fn sealed(mut e: iroh.Endpoint, c: quic.ConnectionHandle, now: u64) -> bool {
+    not_admitted(iroh.open_path(mut e, c, S_ALT, now))
+        && not_admitted(iroh.close_path(mut e, c, 1, 0, now))
+        && not_admitted(iroh.select_route(mut e, c, 0))
+        && not_admitted(iroh.select_route(mut e, c, 1))
+        && !iroh.multipath_negotiated(e, c)
+        && list.len(iroh.paths(e, c)) == 0
+        && iroh.route(e, c) == None
+}
+
+fn count_opened(events: List[quic.Event]) -> u64 {
+    let mut n = 0u64
+    for ev in events {
+        if let Opened(..) = ev {
+            n += 1
+        }
+    }
+    n
+}
+
+fn count_connected(events: List[quic.Event]) -> u64 {
+    let mut n = 0u64
+    for ev in events {
+        if let Connected(..) = ev {
+            n += 1
+        }
+    }
+    n
+}
+
+fn any_closed(events: List[quic.Event]) -> bool {
+    for ev in events {
+        if let Closed(..) = ev {
+            return true
+        }
+    }
+    false
+}
+
+/// Open path 1 from the client to S_ALT and run until both ends validated it on the
+/// alternate link.
+fn open_alt(mut d: Duo, c: quic.ConnectionHandle, s: quic.ConnectionHandle) {
+    let path = result.unwrap(iroh.open_path(mut d.client, c, S_ALT, d.now))
+    if path != 1 {
+        fail("the first path past path 0 is not path 1")
+    }
+    if !path_refused(iroh.select_route(mut d.client, c, 1), Unvalidated) {
+        fail("stream data was routed to a path before it validated")
+    }
+    run_for(mut d, 5, MS)
+    let Some(mine) = path_state(iroh.paths(d.client, c), 1) else {
+        fail("the client lost path 1")
+    }
+    let Some(theirs) = path_state(iroh.paths(d.server, s), 1) else {
+        fail("the server did not admit path 1")
+    }
+    if !mine.validated || !theirs.validated || mine.peer != S_ALT || theirs.peer != C_ALT {
+        fail("path 1 did not validate at both ends on the alternate link")
+    }
+}
+
+/// bug: multipath runs, or a path opens, when only one admitted end opted in; a one-sided
+/// or absent offer disturbs the single-path connection; or a pending dial reaches paths
+/// before the peer proved its key.
+/// oracle: draft-ietf-quic-multipath §2: on only when both ends offered. An endpoint
+/// offers only after set_multipath, so (0, 0) is the default and must carry traffic on the
+/// handshake path alone.
+@test
+fn multipath_needs_both_offers(r: Random) {
+    let offers: List[(u32, u32)] = [(4, 4), (4, 0), (0, 4), (0, 0)]
+    for (client_offer, server_offer) in offers {
+        let mut d = duo(r, client_offer, server_offer, true)
+        let (c, server_side) = connect(mut d, true)
+        let s = option.unwrap(server_side)
+        let both = client_offer > 0 && server_offer > 0
+        if iroh.multipath_negotiated(d.client, c) != both
+            || iroh.multipath_negotiated(d.server, s) != both {
+            fail("multipath negotiation disagrees with the two offers")
+        }
+        let mine = iroh.paths(d.client, c)
+        let theirs = iroh.paths(d.server, s)
+        if list.len(mine) != 1 || list.len(theirs) != 1 {
+            fail("a fresh connection reported other than its handshake path")
+        }
+        if mine[0].id != 0 || !mine[0].route || mine[0].peer != S_MAIN || theirs[0].peer != C_MAIN {
+            fail("path 0 is not the route to the handshake address")
+        }
+        if iroh.route(d.client, c) != Some(S_MAIN) || iroh.route(d.server, s) != Some(C_MAIN) {
+            fail("route differs from the handshake address")
+        }
+        let id = result.unwrap(iroh.open(mut d.client, c, true))
+        carry_stream(mut d, c, s, id, true, pattern(1, ROUND))
+        carry_stream(mut d, c, s, id, false, pattern(2, ROUND))
+        if !both && !path_refused(iroh.open_path(mut d.client, c, S_ALT, d.now), NotNegotiated) {
+            fail("a path opened without both offers")
+        }
+        if list.len(iroh.paths(d.client, c)) != 1
+            || d.net.alt_bytes != 0
+            || d.net.stray_bytes != 0
+            || any_closed(d.at_client)
+            || any_closed(d.at_server) {
+            fail("traffic left path 0 before any path was opened")
+        }
+    }
+}
+
+/// bug: a stream's bytes are lost, duplicated, reordered or reopened when its route moves
+/// between explicitly chosen addresses; data goes to an address no path validated; route
+/// reports the handshake address while data flows elsewhere; or a server opens a path.
+/// oracle: draft-ietf-quic-multipath §3.1 (client opens, PATH_CHALLENGE validates) and
+/// §3.4 (abandon moves the route), against the byte pattern each round wrote.
+@test
+fn one_stream_moves_between_explicit_routes(r: Random) {
+    let mut d = duo(r, 4, 4, true)
+    let (c, server_side) = connect(mut d, true)
+    let s = option.unwrap(server_side)
+    if !path_refused(iroh.open_path(mut d.server, s, C_ALT, d.now), ServerOpen) {
+        fail("a server opened a path")
+    }
+    let id = result.unwrap(iroh.open(mut d.client, c, true))
+    carry_stream(mut d, c, s, id, true, pattern(3, ROUND))
+    open_alt(mut d, c, s)
+    let unreachable = result.unwrap(iroh.open_path(mut d.client, c, NOWHERE, d.now))
+    run_for(mut d, 5, MS)
+    if !path_refused(iroh.select_route(mut d.client, c, unreachable), Unvalidated) {
+        fail("an address that never answered became selectable")
+    }
+    if iroh.route(d.client, c) != Some(S_MAIN) || iroh.route(d.server, s) != Some(C_MAIN) {
+        fail("opening paths moved the route")
+    }
+    result.unwrap(iroh.select_route(mut d.client, c, 1))
+    result.unwrap(iroh.select_route(mut d.server, s, 1))
+    if iroh.route(d.client, c) != Some(S_ALT) || iroh.route(d.server, s) != Some(C_ALT) {
+        fail("route does not report the selected path's address")
+    }
+    d.net.cut_main = true
+    let alt_mark = d.net.alt_bytes
+    let stray_mark = d.net.stray_bytes
+    carry_stream(mut d, c, s, id, true, pattern(4, ROUND))
+    carry_stream(mut d, c, s, id, false, pattern(5, ROUND))
+    if d.net.alt_bytes - alt_mark < 2 * ROUND {
+        fail("the alternate path did not carry both directions with the main link cut")
+    }
+    if d.net.stray_bytes - stray_mark >= ROUND {
+        fail("stream data went to an unvalidated address")
+    }
+    d.net.cut_main = false
+    result.unwrap(iroh.select_route(mut d.client, c, 0))
+    result.unwrap(iroh.select_route(mut d.server, s, 0))
+    if iroh.route(d.client, c) != Some(S_MAIN) || iroh.route(d.server, s) != Some(C_MAIN) {
+        fail("route did not return to the handshake address")
+    }
+    d.net.cut_alt = true
+    carry_stream(mut d, c, s, id, false, pattern(6, ROUND))
+    d.net.cut_alt = false
+    result.unwrap(iroh.select_route(mut d.client, c, 1))
+    result.unwrap(iroh.select_route(mut d.server, s, 1))
+    if !path_refused(iroh.close_path(mut d.client, c, 0, 0, d.now), PathZero) {
+        fail("path 0 was abandoned")
+    }
+    result.unwrap(iroh.close_path(mut d.client, c, 1, 0, d.now))
+    if iroh.route(d.client, c) != Some(S_MAIN) {
+        fail("abandoning the routed path left the route on it")
+    }
+    run_for(mut d, 3, MS)
+    let Some(theirs) = path_state(iroh.paths(d.server, s), 1) else {
+        fail("the server dropped path 1 before its drain")
+    }
+    if !theirs.closing || iroh.route(d.server, s) != Some(C_MAIN) {
+        fail("the server kept routing to the abandoned path")
+    }
+    carry_stream(mut d, c, s, id, true, pattern(7, ROUND))
+    run_for(mut d, 40, 50 * MS)
+    if path_state(iroh.paths(d.client, c), 1) != None || path_state(iroh.paths(d.server, s), 1) != None {
+        fail("an abandoned path outlived its drain")
+    }
+    carry_stream(mut d, c, s, id, false, pattern(8, ROUND))
+    if count_connected(d.at_client) != 1
+        || count_connected(d.at_server) != 1
+        || count_opened(d.at_server) != 1
+        || iroh.connections(d.client) != 1
+        || iroh.connections(d.server) != 1 {
+        fail("route changes took more than one connection or one stream open")
+    }
+    if any_closed(d.at_client) || any_closed(d.at_server) {
+        fail("route changes closed the connection")
+    }
+    if iroh.drops(d.client, PacketProtection) != 0 || iroh.drops(d.server, PacketProtection) != 0 {
+        fail("a packet on some path failed to open")
+    }
+}
+
+/// bug: a peer whose proven key holds no grant, or whose grant was withdrawn, can still
+/// open, abandon or route paths or see path state through a guessed or retained handle,
+/// or its stream data reaches the application over another path.
+/// oracle: Admission precedes every per-connection call. The server never granted the
+/// first client, and `deny` withdraws the second one's grant while it routes over path 1.
+@test
+fn paths_need_an_admitted_peer(r: Random) {
+    let mut refused = duo(r, 4, 4, false)
+    let (c0, _) = connect(mut refused, false)
+    for _ in 0u64 .. 20 {
+        let _ = iroh.open_path(mut refused.client, c0, S_ALT, refused.now)
+        step(mut refused)
+        refused.now += MS
+    }
+    if iroh.refused(refused.server) != 1
+        || iroh.connections(refused.server) != 0
+        || list.len(refused.at_server) != 0 {
+        fail("an ungranted key reached the server's application")
+    }
+    for h in 0u32 .. 16 {
+        if !sealed(mut refused.server, quic.ConnectionHandle(h), refused.now) {
+            fail("a guessed handle reached multipath on an unadmitted connection")
+        }
+    }
+    let mut d = duo(r, 4, 4, true)
+    let (c, server_side) = connect(mut d, true)
+    let s = option.unwrap(server_side)
+    let id = result.unwrap(iroh.open(mut d.client, c, true))
+    open_alt(mut d, c, s)
+    result.unwrap(iroh.select_route(mut d.client, c, 1))
+    result.unwrap(iroh.select_route(mut d.server, s, 1))
+    carry_stream(mut d, c, s, id, true, pattern(9, ROUND))
+    let client_id = iroh.id(d.client)
+    if iroh.deny(mut d.server, client_id, 9) != 1 {
+        fail("deny did not close the multipath connection")
+    }
+    if !sealed(mut d.server, s, d.now) {
+        fail("a withdrawn peer's handle still reached multipath")
+    }
+    list.clear(mut d.at_server)
+    let _ = iroh.write(mut d.client, c, id, pattern(10, ROUND), false)
+    let mut closed = false
+    for _ in 0u64 .. 200 {
+        step(mut d)
+        d.now += MS
+        if let Some(Application(code: 9)) = closed_reason(d.at_client, c) {
+            closed = true
+            break
+        }
+    }
+    if !closed {
+        fail("the withdrawn client did not see the close")
+    }
+    if !sealed(mut d.client, c, d.now) {
+        fail("a closed connection still reached multipath")
+    }
+    if list.len(d.at_server) != 0 {
+        fail("a withdrawn peer's events reached the application")
+    }
+}

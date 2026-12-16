@@ -12,6 +12,14 @@ Keep driving both endpoints while the application is idle. New connections reque
 
 Call `keep_alive(mut e, None)` before dialing or accepting to disable keep-alive for future connections. To choose another interval, pass `Some(ns)` with a positive number of nanoseconds. Existing connections keep their original setting. See [the idle and loss cases](echo_laws.hirsel).
 
+## Multipath
+
+Endpoints start single-path. `set_multipath(mut e, max_paths)` offers draft-ietf-quic-multipath on connections dialed or accepted afterwards, with at most `max_paths` paths, path 0 included. A connection runs multipath only when both ends offered it; `multipath_negotiated` reports which. The endpoint never picks an address by itself. The dialer calls `open_path` with an explicit address once its handshake is confirmed, and the path carries stream data only after it validates and `select_route` names it. Each end selects its own route. `close_path` abandons a path and moves its unacknowledged data, and the route when it was there, to another open path. Path 0 and the last open path cannot be closed. Refusals arrive as `Quic(Path(..))`.
+
+These calls and `paths` act only on admitted connections. A pending dial, a refused peer, a guessed handle and a connection ended by `close` or `deny` get `NotAdmitted`, `false` or an empty list.
+
+`route` returns the address this end sends stream data to. That is path 0's current address on a single-path connection. Under multipath it is the address of the path holding the route: the selected path, or the one the transport chose when that path closed. Acknowledgments and path probes still go to every open path. See [the multipath tests](multipath_laws.hirsel).
+
 ## Fetch a block by digest
 
 The workspace defines a small application protocol called `hirsel/block/1`. Its wire format is independent of iroh-blobs.
