@@ -263,3 +263,29 @@ pub fn append_handshake_crypto(mut e: Endpoint, c: ConnectionHandle, tls: Bytes)
     }
     enqueue_ready(mut e, i)
 }
+
+/// Raw public key dial seam: present `identity` unchecked, so a law can act as a client
+/// whose key proof is wrong or absent, or whose certificate is not a raw key.
+pub fn connect_raw_presenting(
+    mut e: Endpoint,
+    now: u64,
+    to: Addr,
+    expected: Bytes,
+    take identity: handshake.Identity,
+    take t: TransportConfig,
+) -> Result[ConnectionHandle, QuicError] {
+    dial(
+        mut e,
+        now,
+        to,
+        string.new(),
+        list.new(),
+        Some(take identity),
+        take t,
+        None,
+        None,
+        false,
+        handshake.raw_policy(),
+        Some(clone(expected)),
+    )
+}

@@ -158,6 +158,8 @@ type Listener {
     identities: Map[String, handshake.Identity],
     transport: TransportConfig,
     receive_pages: u64,
+    /// Serves an Ed25519 raw public key and requires one from every client.
+    raw: bool,
 }
 
 pub opaque type Endpoint {
@@ -243,6 +245,7 @@ fn listeners(profiles: List[ListenerProfile]) -> Result[List[Listener], QuicErro
                 identities: map.new(),
                 transport: clone(p.transport),
                 receive_pages: pages,
+                raw: false,
             ),
         )
     }
@@ -269,6 +272,15 @@ fn profile_at(e: Endpoint, alpn: String) -> Result[u64, QuicError] {
         }
     }
     Error(Config)
+}
+
+// The X.509 setters do not apply to a raw public key profile.
+fn unraw_profile_at(e: Endpoint, alpn: String) -> Result[u64, QuicError] {
+    let i = profile_at(e, alpn)?
+    if e.profiles[i].raw {
+        return Error(Config)
+    }
+    Ok(i)
 }
 
 /// An endpoint that listens with `profiles`, one per ALPN protocol ID, or only connects
@@ -601,6 +613,7 @@ pub fn connect_with_address_token(
         None,
         false,
         handshake.compatibility(),
+        None,
     )
 }
 
@@ -629,6 +642,7 @@ pub fn connect_resuming(
         Some(take ticket),
         early_data,
         handshake.compatibility(),
+        None,
     )
 }
 
@@ -658,7 +672,74 @@ pub fn connect_with_policy(
         take ticket,
         early_data,
         policy,
+        None,
     )
+}
+
+/// Dial `to` authenticating both ends by Ed25519 raw public key (RFC 7250) under
+/// BridgeHybrid1. The server must present `expected`. This end presents `public`, whose
+/// private half `key` must allow sign(ed25519). `t.alpn` names exactly one protocol. No
+/// server name, ticket, address token or early data is sent. Config when a key is not a
+/// usable Ed25519 key, `key` does not match `public`, or the ALPN list is not one entry.
+pub fn connect_raw(
+    mut e: Endpoint,
+    now: u64,
+    to: Addr,
+    expected: Bytes,
+    public: Bytes,
+    key: Secret,
+    take t: TransportConfig,
+) -> Result[ConnectionHandle, QuicError] {
+    if !handshake.raw_key_valid(expected) || list.len(t.alpn) != 1 {
+        return Error(Config)
+    }
+    let identity = handshake.raw_client_identity(public, key) ?=> |_| Config
+    dial(
+        mut e,
+        now,
+        to,
+        string.new(),
+        list.new(),
+        Some(take identity),
+        take t,
+        None,
+        None,
+        false,
+        handshake.raw_policy(),
+        Some(clone(expected)),
+    )
+}
+
+/// Serve the profile `alpn` with the Ed25519 raw public key `public` (RFC 7250) under
+/// BridgeHybrid1, and require every client to prove its own raw key. `key` must hold
+/// tls_serve and be the private half of `public`. The profile must have been created
+/// without an identity; calling again replaces the key for new handshakes. Config when
+/// the profile is missing or holds an X.509 identity, SNI identities or client pins, or
+/// the key fails those checks. Its identity, SNI, policy and client pin setters then
+/// refuse with Config.
+pub fn listen_raw(
+    mut e: Endpoint,
+    alpn: String,
+    public: Bytes,
+    key: Secret,
+) -> Result[(), QuicError] {
+    let i = profile_at(e, alpn)?
+    if !e.profiles[i].raw {
+        if let Some(_) = e.profiles[i].default_identity {
+            return Error(Config)
+        }
+        if map.len(e.profiles[i].identities) != 0 {
+            return Error(Config)
+        }
+        if let Some(_) = e.profiles[i].transport.client_pins {
+            return Error(Config)
+        }
+    }
+    let identity = handshake.raw_server_identity(e.random, public, key) ?=> |_| Config
+    e.profiles[i].default_identity = Some(take identity)
+    e.profiles[i].policy = handshake.raw_policy()
+    e.profiles[i].raw = true
+    Ok(())
 }
 
 fn dial(
@@ -673,6 +754,7 @@ fn dial(
     take ticket: Option[handshake.ClientSession],
     early_data: bool,
     policy: handshake.TlsPolicy,
+    raw: Option[Bytes],
 ) -> Result[ConnectionHandle, QuicError] {
     let incoming_token = match take token {
         Some(
@@ -703,7 +785,9 @@ fn dial(
         return Error(Config)
     }
     c.initial.token = take incoming_token
-    c.server_name = Some(clone(name))
+    if let None = raw {
+        c.server_name = Some(clone(name))
+    }
     reserve_cids(mut c.streams, e.config.cid.active_cids) ?=> Capacity
     reserve_pool(mut c.streams, pages) ?=> Capacity
     start_client(
@@ -717,6 +801,7 @@ fn dial(
         now,
         early_data,
         policy,
+        raw,
     )?
     let _ = add_connection(mut e, take c)
     Ok(handle)
@@ -807,7 +892,7 @@ pub fn set_tls_policy(
     alpn: String,
     policy: handshake.TlsPolicy,
 ) -> Result[(), QuicError] {
-    let i = profile_at(e, alpn)?
+    let i = unraw_profile_at(e, alpn)?
     e.profiles[i].policy = clone(policy)
     Ok(())
 }
@@ -827,7 +912,7 @@ pub fn set_identity(
     alpn: String,
     take id: Option[handshake.Identity],
 ) -> Result[(), QuicError] {
-    let i = profile_at(e, alpn)?
+    let i = unraw_profile_at(e, alpn)?
     check_identity(id)?
     e.profiles[i].default_identity = take id
     Ok(())
@@ -842,7 +927,7 @@ pub fn set_sni_identity(
     name: String,
     take id: Option[handshake.Identity],
 ) -> Result[(), QuicError] {
-    let i = profile_at(e, alpn)?
+    let i = unraw_profile_at(e, alpn)?
     check_identity(id)?
     let host = match std.string.strip_prefix(name, "*.") {
         Some(suffix) => suffix,
@@ -871,7 +956,7 @@ pub fn set_client_pins(
     alpn: String,
     take pins: Option[List[handshake.Pin]],
 ) -> Result[(), QuicError] {
-    let i = profile_at(e, alpn)?
+    let i = unraw_profile_at(e, alpn)?
     e.profiles[i].transport.client_pins = take pins
     Ok(())
 }
@@ -912,6 +997,21 @@ pub fn peer_evidence(e: Endpoint, id: ConnectionHandle) -> Option[handshake.Peer
         return None
     }
     handshake.peer_evidence(h)
+}
+
+/// The Ed25519 raw public key the peer of connection `id` proved, once connected over a
+/// raw public key route; `None` otherwise.
+pub fn peer_raw_key(e: Endpoint, id: ConnectionHandle) -> Option[Bytes] {
+    let Some(i) = slot_at(e, id) else {
+        return None
+    }
+    let Some(c) = e.connections[i] else {
+        return None
+    }
+    let Some(h) = c.tls else {
+        return None
+    }
+    handshake.peer_raw_key(h)
 }
 
 pub fn peer_pin(e: Endpoint, id: ConnectionHandle) -> Option[handshake.Pin] {
