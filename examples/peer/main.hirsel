@@ -1,5 +1,5 @@
-// A direct echo peer on explicit UDP addresses. It speaks the upstream echo example's
-// protocol, so either side can face a stock peer:
+// A direct echo peer on explicit UDP addresses, following the upstream echo example's
+// protocol bytes:
 //   listen BIND         admits only the peer id read on stdin, accepts its first
 //                       bidirectional stream, echoes it through FIN and waits for the
 //                       peer's close.
@@ -58,7 +58,7 @@ fn words(a: Args) -> List[String] {
     let n = args.len(a)
     let mut out: List[String] = list.with_capacity(n)
     for i in 0u64 .. n {
-        list.push(mut out, string.from(option.unwrap(args.get(a, i))))
+        list.push(mut out, clone(option.unwrap(args.get(a, i))))
     }
     take out
 }
@@ -96,7 +96,14 @@ fn bind(n: Net, at: Addr) -> Result[(UdpSocket, Addr), Failure] waits {
     match host.udp_bind(
         n,
         at,
-        UdpOptions(slots: 64, slot_bytes: 2048, recv_bytes: 0, send_bytes: 0),
+        UdpOptions(
+            slots: 64,
+            slot_bytes: 2048,
+            recv_bytes: 0,
+            send_bytes: 0,
+            busy_poll_us: 0,
+            stamps: None,
+        ),
     ) {
         Ok((take socket, bound)) => Ok((take socket, bound)),
         Error(e) => {
@@ -107,8 +114,9 @@ fn bind(n: Net, at: Addr) -> Result[(UdpSocket, Addr), Failure] waits {
     }
 }
 
-/// One pass of the packet loop, waiting at most TICK and never past `deadline`. A socket
-/// error is reported once and the loop carries on: the deadline bounds a peer that never
+/// One pass of the packet loop, waiting at most TICK and never past `deadline`. A socket error
+/// that waiting cannot clear ends the run. Any other is reported once, and the pass then
+/// sleeps out its tick so a failing send cannot spin; the deadline bounds a peer that never
 /// answers.
 fn step(
     mut e: iroh.Endpoint,
@@ -118,14 +126,23 @@ fn step(
     deadline: u64,
     mut warned: bool,
     err: Stderr,
-) waits {
+) -> Result[(), Failure] waits {
     list.clear(mut events)
     let until = order.min(deadline, host.mono_ns(clock) + TICK)
-    if let Error(_) = iroh.drive(mut e, clock, mut socket, mut events, until) {
-        if !warned {
-            say(err, "socket error; still waiting")
-            warned = true
-        }
+    match iroh.drive(mut e, clock, mut socket, mut events, until) {
+        Ok(()) => Ok(()),
+        Error(Net(n)) => {
+            if cli.fatal(n) {
+                return Error(Failure("the socket failed: \(cli.net_error_name(n))"))
+            }
+            if !warned {
+                say(err, "a transient socket error; still waiting")
+                warned = true
+            }
+            host.sleep_until(clock, until)
+            Ok(())
+        },
+        Error(_) => Error(Failure("the endpoint failed while driving the socket")),
     }
 }
 
@@ -136,7 +153,9 @@ fn drain(mut e: iroh.Endpoint, clock: Clock, mut socket: UdpSocket, err: Stderr)
     let mut warned = true
     let deadline = host.mono_ns(clock) + DRAIN_WAIT
     while host.mono_ns(clock) < deadline {
-        step(mut e, clock, mut socket, mut events, deadline, mut warned, err)
+        if let Error(_) = step(mut e, clock, mut socket, mut events, deadline, mut warned, err) {
+            return
+        }
     }
 }
 
@@ -196,8 +215,9 @@ fn write_rest(
     Ok(false)
 }
 
-/// Takes the admitted peer's first stream as the request and reads it, ignoring any other
-/// stream as the upstream server does. Early data is refused: the profile offers none.
+/// Takes the admitted peer's first stream as the request and reads it, ignoring any later
+/// stream as the upstream server does. The first stream must be bidirectional and opened by
+/// the dialer. Early data is refused: the profile offers none.
 fn on_request(
     mut e: iroh.Endpoint,
     c: quic.ConnectionHandle,
@@ -212,6 +232,10 @@ fn on_request(
         return Error(Failure("the peer sent early data"))
     }
     if stream == None {
+        let quic.StreamId(raw) = s
+        if let Error(x) = cli.request_stream(raw) {
+            return Error(Failure(cli.stream_error_text(x)))
+        }
         stream = Some(s)
     }
     if stream != Some(s) || received {
@@ -245,7 +269,12 @@ fn serve(
     let mut queued = false
     let mut acked = false
     while true {
-        step(mut e, clock, mut socket, mut events, deadline, mut warned, err)
+        if let Error(f) = step(mut e, clock, mut socket, mut events, deadline, mut warned, err) {
+            if let Some(c) = conn {
+                iroh.close(mut e, c, REFUSED)
+            }
+            return Error(f)
+        }
         for event in events {
             match event {
                 Connected(c: c, alpn: alpn) => {
@@ -399,7 +428,10 @@ fn exchange(
     let mut queued = false
     let mut reply: Bytes = list.new()
     while true {
-        step(mut e, clock, mut socket, mut events, deadline, mut warned, err)
+        if let Error(f) = step(mut e, clock, mut socket, mut events, deadline, mut warned, err) {
+            iroh.close(mut e, c, REFUSED)
+            return Error(f)
+        }
         for event in events {
             match event {
                 Connected(c: rc, alpn: alpn) => if rc == c {
@@ -426,6 +458,11 @@ fn exchange(
                             return Error(Failure("the peer allows no bidirectional stream"))
                         },
                     }
+                },
+                // The echo protocol has the listener open nothing.
+                Opened(c: rc, s: s, ..) => if rc == c && stream != Some(s) {
+                    iroh.close(mut e, c, REFUSED)
+                    return Error(Failure(cli.stream_error_text(ServerOpened)))
                 },
                 Readable(c: rc, s: s, ..) => if rc == c && stream == Some(s) {
                     match read_stream(mut e, c, s, mut buf, mut reply, cli.REPLY_LIMIT) {

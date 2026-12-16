@@ -39,6 +39,9 @@ pub type LineError: key = TooLong | Trailing | Empty
 
 pub type EchoError: key = Short(u64) | Long(u64) | Differs(u64)
 
+/// Why a stream cannot carry the echo request.
+pub type StreamError: key = Unidirectional | ServerOpened
+
 /// `listen BIND` or `connect BIND PEER`. Every address is an explicit `ip:port` or
 /// `[ip6]:port`. A bind port may be 0 for an ephemeral port. A peer needs a real address and
 /// port, in the bind address's family.
@@ -221,6 +224,59 @@ pub fn bounded_append(mut into: Bytes, chunk: Bytes, limit: u64) -> bool {
     }
     list.append(mut into, chunk)
     true
+}
+
+/// Whether the stream with QUIC id `raw` can carry the request: RFC 9000 section 2.1 puts the
+/// initiator in bit 0 (1 for the server) and the direction in bit 1 (1 for unidirectional).
+/// Only a bidirectional stream the dialing client opened can carry it.
+pub fn request_stream(raw: u64) -> Result[(), StreamError] {
+    if raw & 1 != 0 {
+        return Error(ServerOpened)
+    }
+    if raw & 2 != 0 {
+        return Error(Unidirectional)
+    }
+    Ok(())
+}
+
+pub fn stream_error_text(e: StreamError) -> String {
+    match e {
+        Unidirectional => "the peer sent the request on a unidirectional stream",
+        ServerOpened => "the peer opened a stream as the server",
+    }
+}
+
+/// Whether a socket error ends the run. A send the grant forbids, an address that cannot be
+/// used, or an error with no defined retry will not clear by waiting. ICMP-reported refusal
+/// or unreachability, a reset, a timeout or a full send buffer can clear, so the deadline
+/// bounds them.
+pub fn fatal(e: NetError) -> bool {
+    match e {
+        Refused => false,
+        Unreachable => false,
+        Reset => false,
+        TimedOut => false,
+        NoSpace => false,
+        _ => true,
+    }
+}
+
+pub fn net_error_name(e: NetError) -> String {
+    match e {
+        Denied => "Denied",
+        Refused => "Refused",
+        Unreachable => "Unreachable",
+        InUse => "InUse",
+        Reset => "Reset",
+        TimedOut => "TimedOut",
+        Aborted => "Aborted",
+        Other(code) => "Other \(code)",
+        Tls(_) => "Tls",
+        BoundNotListening(code) => "BoundNotListening \(code)",
+        Oversize(max) => "Oversize \(max)",
+        Exhausted => "Exhausted",
+        NoSpace => "NoSpace",
+    }
 }
 
 /// Whether `reply`, the whole stream up to FIN, is exactly `sent`.

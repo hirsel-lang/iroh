@@ -147,3 +147,15 @@ fn reads_stop_at_their_limit() -> Result[(), ()] {
     assert(into == b"abcd")
     Ok(())
 }
+
+@test
+fn only_a_client_bidirectional_stream_carries_the_request() -> Result[(), ()] {
+    // RFC 9000 section 2.1: 0 client bidi, 1 server bidi, 2 client uni, 3 server uni.
+    assert(cli.request_stream(0) == Ok(()))
+    assert(cli.request_stream(4) == Ok(()))
+    assert(cli.request_stream(1) == Error(ServerOpened))
+    assert(cli.request_stream(2) == Error(Unidirectional))
+    assert(cli.request_stream(3) == Error(ServerOpened))
+    assert(cli.request_stream(6) == Error(Unidirectional))
+    Ok(())
+}

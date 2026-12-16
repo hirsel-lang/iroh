@@ -3,7 +3,7 @@
 A direct echo peer for the `iroh` endpoint. It targets the upstream
 `iroh/examples/echo-no-router.rs` protocol using ALPN `iroh-example/echo/0`, one
 bidirectional stream, `Hello, world!` with FIN from the dialer, and the same bytes with FIN
-back. Compatibility with a stock peer still needs a mixed endpoint run.
+back. It has only been run against itself; no run against a stock peer has been made.
 
 The caller supplies the peer ID and address. The example uses direct UDP only.
 Each run generates a fresh identity. Its private key stays inside the endpoint and is never
@@ -38,8 +38,8 @@ hirsel run examples/peer --grant Clock --grant Random --grant Stdin --grant Stdo
   -- connect 127.0.0.1:7001 127.0.0.1:7000
 ```
 
-Paste each side's first stdout line into the other side's stdin. A stock peer prints its
-id with the same text form.
+Paste each side's first stdout line into the other side's stdin. A peer id equal to this
+endpoint's own id is refused before anything is dialed.
 
 ## Bounds
 
@@ -59,5 +59,10 @@ id with the same text form.
   acknowledgement can arrive in the same packet as the close, so it is not required.
 - The dialer requires the connected key to be the expected id and the reply up to FIN to be
   exactly the request.
+- The request must arrive on a bidirectional stream the dialer opened. A unidirectional
+  request stream, or any stream the listener opens toward the dialer, is refused.
+- A socket error that waiting cannot clear, such as a send the Net grant forbids, ends the
+  run at once. A transient one (ICMP refusal or unreachability, a reset, a full buffer) is
+  reported once and waited out a tick at a time until the deadline.
 - Early data, a reset or stopped stream, a wrong ALPN or key, and a close before the echo
   completes all end the run with exit status 1.
