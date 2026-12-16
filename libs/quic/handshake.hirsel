@@ -77,7 +77,8 @@ pub opaque type Handshake {
     early_data: bool,
     early: Option[schedule.Schedule],
     ticket_enabled: bool,
-    raw: Option[RawKeys]
+    raw: Option[RawKeys],
+    multipath: bool
 }
 
 fn draw_random(r: Random) -> Bytes {
@@ -142,6 +143,7 @@ fn start(
     early: bool,
     take raw: Option[RawKeys],
 ) -> Result[(Handshake, Flight), Error] {
+    let multipath = config.parameters.initial_max_path_id != None
     if early && strict(policy.profile) {
         return Error(EarlyDataForbidden)
     }
@@ -222,6 +224,7 @@ fn start(
         early: take early_keys,
         ticket_enabled: true,
         raw: take raw,
+        multipath: multipath,
     )
     Ok((take h, Flight(initial: take initial, encrypted: b"")))
 }
@@ -438,8 +441,23 @@ fn accept(
     }
     record(mut log, initial)
     let mut keys = match psk {
-        Some(p) => derive_psk_keys(suite, p.early, Server, take input, log)?,
-        None => derive_keys(suite, Server, take input, log)?,
+        Some(
+            p,
+        ) => derive_psk_keys(
+            suite,
+            p.early,
+            Server,
+            take input,
+            log,
+            config.parameters.initial_max_path_id != None,
+        )?,
+        None => derive_keys(
+            suite,
+            Server,
+            take input,
+            log,
+            config.parameters.initial_max_path_id != None,
+        )?,
     }
     let mut encrypted: Bytes = list.new()
     let mut parameters: Bytes = list.new()
@@ -516,6 +534,7 @@ fn accept(
         early: take early,
         ticket_enabled: ticket_enabled,
         raw: take raw_keys,
+        multipath: config.parameters.initial_max_path_id != None,
     )
     Ok((take h, Flight(initial: take initial, encrypted: take encrypted)))
 }
@@ -607,10 +626,10 @@ fn receive_hello(
             h.issuer_signature = clone(saved.issuer_signature)
             h.name_verified = saved.name_verified
             h.resumed = true
-            derive_psk_keys(h.suite, p.early, Client, take input, h.log)?
+            derive_psk_keys(h.suite, p.early, Client, take input, h.log, h.multipath)?
         },
         Some(_) => return Error(IllegalParameter),
-        None => derive_keys(h.suite, Client, take input, h.log)?,
+        None => derive_keys(h.suite, Client, take input, h.log, h.multipath)?,
     }
     h.keys = Some(take keys)
     h.stage = AwaitExtensions

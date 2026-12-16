@@ -132,6 +132,9 @@ fn staged_connection(
     let mut followed = false
     let mut follow_probed = 0u64
     while level < 3 {
+        if level == 2 && c.path0_closed {
+            break
+        }
         if level == 1 && followed && probed >= c.encrypted.probes {
             // A coalesced Handshake packet was this pass's Handshake packet: its
             // CRYPTO stays uncommitted until `committed`, so another would repeat it.
@@ -190,6 +193,7 @@ fn staged_connection(
                 mut staged,
                 mut staged_frames,
                 mut c.initial,
+                mut c.keys,
                 mut c.streams,
                 is_confirmed,
                 server,
@@ -208,6 +212,7 @@ fn staged_connection(
                 peer,
                 mtu_epoch,
                 level_limit,
+                0,
                 mut c.tx_payload,
                 mut out,
                 mut tx,
@@ -216,6 +221,7 @@ fn staged_connection(
                 mut staged,
                 mut staged_frames,
                 mut c.encrypted,
+                mut c.keys,
                 mut c.streams,
                 is_confirmed,
                 server,
@@ -234,6 +240,7 @@ fn staged_connection(
                 peer,
                 mtu_epoch,
                 level_limit,
+                0,
                 mut c.tx_payload,
                 mut out,
                 mut tx,
@@ -242,6 +249,7 @@ fn staged_connection(
                 mut staged,
                 mut staged_frames,
                 mut c.application,
+                mut c.keys,
                 mut c.streams,
                 is_confirmed,
                 server,
@@ -260,6 +268,7 @@ fn staged_connection(
                 peer,
                 mtu_epoch,
                 level_limit,
+                0,
                 mut c.tx_payload,
                 mut out,
                 mut tx,
@@ -281,6 +290,7 @@ fn staged_connection(
                 mut staged,
                 mut staged_frames,
                 mut c.encrypted,
+                mut c.keys,
                 mut c.streams,
                 is_confirmed,
                 server,
@@ -299,6 +309,7 @@ fn staged_connection(
                 peer,
                 mtu_epoch,
                 level_limit - (list.len(out) - before),
+                0,
                 mut c.tx_payload,
                 mut out,
                 mut tx,
@@ -346,7 +357,20 @@ fn staged_connection(
     recovery.set_app_limited(mut c.recovery, limited)
     c.datagram_due = datagram_wake(c.streams)
     c.release_due = gate_wake(c.streams, now)
-    return stage_mtu_probe(mut staged, mut c, now, slot, mtu, pending, ecn, mut out, mut tx)
+    if stage_mtu_probe(mut staged, mut c, now, slot, mtu, pending, ecn, mut out, mut tx) {
+        return true
+    }
+    stage_paths(
+        mut staged,
+        mut staged_frames,
+        mut c,
+        now,
+        slot,
+        is_confirmed,
+        server,
+        mut out,
+        mut tx,
+    )
 }
 
 /// Stage one packet of a level: the in-flight bytes staged (or 0), whether it carried
@@ -356,6 +380,7 @@ fn stage_level(
     mut staged: List[Staged],
     mut staged_frames: List[SentFrame],
     mut s: Space,
+    mut keys: Option[path_keys.PathKeys],
     mut st: Streams,
     is_confirmed: bool,
     server: bool,
@@ -374,6 +399,7 @@ fn stage_level(
     peer: Addr,
     mtu_epoch: u64,
     mtu: u64,
+    path: u32,
     mut payload: Bytes,
     mut out: Bytes,
     mut tx: List[Output],
@@ -388,6 +414,7 @@ fn stage_level(
         (p, owed),
     ) = tx_space(
         mut s,
+        mut keys,
         mut st,
         true,
         is_confirmed,
@@ -426,6 +453,7 @@ fn stage_level(
             to: peer,
             mtu_epoch: mtu_epoch,
             joined: joined,
+            path: path,
             packet: p,
         ),
     )
@@ -521,7 +549,7 @@ pub fn poll(mut e: Endpoint, mut out: Bytes, mut tx: List[Output], now: u64) -> 
             break
         }
         e.slot_visits += 1
-        issue_cids(mut e, slot)
+        issue_cids(mut e, slot, now)
         let before_staged = list.len(e.staged)
         let mut hit_limit = false
         let mut limit_closed: Option[ConnectionHandle] = None
@@ -607,10 +635,10 @@ fn space_has_immediate_work(
 }
 
 fn has_immediate_work(c: Connection, mtu: u64, dropped_initial: bool) -> bool {
-    if c.keys.sealed >= c.keys.limit {
+    if keys_exhausted(c) {
         return true
     }
-    if c.keys.sealed >= c.keys.update_at && !c.keys.blocked && c.keys.tx_acked && confirmed(c) {
+    if paths_have_work(c) {
         return true
     }
     let limit = packet_limit(c, mtu)
@@ -681,9 +709,6 @@ fn commit_packet(
         Handshake => commit_space(mut c.encrypted, p),
         _ => {
             commit_space(mut c.application, p)
-            if kind == OneRtt {
-                c.keys.sealed = int.saturating_add(c.keys.sealed, 1)
-            }
             if p.stream {
                 gate_settle(mut c.streams, p.size, true)
             }
@@ -700,7 +725,7 @@ fn commit_packet(
                 }
                 list.push(
                     mut c.streams.inflight,
-                    SentPacket(number: p.number, start: start, len: p.frame_len),
+                    SentPacket(number: p.number, start: start, len: p.frame_len, path: 0),
                 )
             }
         },
@@ -809,6 +834,7 @@ pub fn committed(mut e: Endpoint, now: u64, k: u64) {
                 kind: kind,
                 to: to,
                 mtu_epoch: mtu_epoch,
+                path: path,
                 packet: p,
                 ..,
             ) => {
@@ -818,7 +844,17 @@ pub fn committed(mut e: Endpoint, now: u64, k: u64) {
                 if let Some(mut c) = e.connections[slot] {
                     if c.handle == handle {
                         matched = true
-                        if commit_packet(mut c, now, kind, to, mtu_epoch, p, e.staged_frames) {
+                        if path != 0 {
+                            commit_path_packet(mut c, now, path, p, e.staged_frames)
+                        } else if commit_packet(
+                            mut c,
+                            now,
+                            kind,
+                            to,
+                            mtu_epoch,
+                            p,
+                            e.staged_frames,
+                        ) {
                             slot_dropped_initial = true
                         }
                         if is_last_for_slot {

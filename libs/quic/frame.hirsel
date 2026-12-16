@@ -105,6 +105,18 @@ fn packet_permission(kind: PacketKind) -> u8 noalloc {
 /// offending frame and `ack_ranges` at its entry length. Discard the packet on error.
 /// For an Ack frame, the returned AckFields carries an empty ranges list and the decoded
 /// ranges, largest first, are appended to `ack_ranges`.
+/// The offset of the next frame and the end of the payload it reads.
+pub fn frame_position(reader: FrameReader) -> (u64, u64) noalloc {
+    (reader.next, reader.end)
+}
+
+/// Continue after a frame decoded elsewhere, ending at `at`.
+pub fn skip_to(mut reader: FrameReader, at: u64) noalloc {
+    if at > reader.next && at <= reader.end {
+        reader.next = at
+    }
+}
+
 pub fn next_frame(
     mut reader: FrameReader,
     mut ack_ranges: List[AckRange],

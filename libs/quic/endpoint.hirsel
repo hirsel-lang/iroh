@@ -15,6 +15,7 @@ type Staged =
         to: Addr,
         mtu_epoch: u64,
         joined: bool,
+        path: u32,
         packet: StagedPacket,
     )
 
@@ -169,6 +170,8 @@ pub opaque type Endpoint {
     address_token_life: Option[u64],
     /// Keep-alive interval in nanoseconds given to new connections, zero when off.
     keep_alive: u64,
+    /// The multipath offer given to new connections, zero when off.
+    max_paths: u32,
     tickets: Option[handshake.TicketServer],
     profiles: List[Listener],
     listen_idle_ms: u32,
@@ -321,6 +324,7 @@ pub fn endpoint(
         config: take c,
         address_token_life: None,
         keep_alive: 0,
+        max_paths: 0,
         tickets: None,
         profiles: take served,
         listen_idle_ms: idle,
@@ -474,12 +478,12 @@ fn timeout_deadline(c: Connection) -> Option[u64] {
     if !amplification_blocked(c) {
         first = earliest(first, recovery.timer(c.recovery))
     }
-    first
+    earliest(first, paths_deadline(c))
 }
 
 fn wake_deadline(c: Connection) -> Option[u64] {
     if amplification_blocked(c) {
-        return None
+        return paths_wake(c)
     }
     let mut first = c.wake
     first = earliest(first, path_wake(c))
@@ -490,7 +494,7 @@ fn wake_deadline(c: Connection) -> Option[u64] {
     if open_life(c) {
         first = earliest(first, c.keep_alive_at)
     }
-    first
+    earliest(first, paths_wake(c))
 }
 
 fn sync_deadlines(mut e: Endpoint, slot: u64) {
@@ -791,6 +795,7 @@ fn dial(
         return Error(Config)
     }
     c.keep_alive = e.keep_alive
+    c.path_offer = e.max_paths
     c.initial.token = take incoming_token
     if let None = raw {
         c.server_name = Some(clone(name))
@@ -1106,6 +1111,9 @@ fn release_connection(mut e: Endpoint, slot: u64, take c: Connection) {
     for id in c.streams.cids.released {
         let _ = map.remove(mut e.cids, id)
     }
+    for id in c.path_cids {
+        let _ = map.remove(mut e.cids, id)
+    }
     if let Server = c.side {
         let _ = map.remove(mut e.initial_cids, (c.peer, cid_key(c.initial_id)))
         if let None = c.params {
@@ -1129,13 +1137,23 @@ pub fn timeout(mut e: Endpoint, mut events: List[Event], now: u64) {
     for slot in due {
         e.slot_visits += 1
         let mut wake = false
+        let mut released: List[CidKey] = list.new()
         if let Some(mut c) = e.connections[slot] {
             if c.streams.writers_due {
                 wake_writers(mut c.streams, c.handle, mut events)
             }
             let mtu_before = c.mtu.size
             wake = recovery_due(mut c, now, mut events)
+            if paths_due(mut c, now, mut events) {
+                wake = true
+            }
+            released = replace(mut c.streams.cids.released, list.new())
             report_mtu_change(c, mtu_before, int.widen(e.config.max_mtu), mut events)
+        }
+        unmap_released(mut e, slot, released)
+        list.clear(mut released)
+        if let Some(mut c) = e.connections[slot] {
+            c.streams.cids.released = take released
         }
         if expired(e.connections[slot], now) {
             if let Some(take gone) = replace(mut e.connections[slot], None) {

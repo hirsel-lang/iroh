@@ -38,6 +38,7 @@ fn start_client(
             mtu,
             c.local_ack_delay_ms,
             c.streams.cids.limit,
+            c.path_offer,
         ),
     )
     let started = match raw {
@@ -56,7 +57,7 @@ fn start_client(
                     ?=> |_| Handshake(LocalFailure)
                 let sealer = schedule.sealer(mut keys, Application, 0, c.application.next)
                     ?=> |_| Handshake(LocalFailure)
-                c.application.send = Some(SendKeys(sealer: take sealer, mask: take mask))
+                c.application.send = Some(Sealing(SealKeys(sealer: take sealer, mask: take mask)))
                 c.early_send = true
                 start_streams(mut c.streams, c.transport, p, false)
             }
@@ -167,7 +168,7 @@ fn accept_tls(
     if let Some(take keys) = handshake.take_early_keys(mut h) {
         let opener = schedule.opener(keys, Application) ?=> |_| Tls(LocalFailure)
         let mask = schedule.header_mask(keys, Application, false) ?=> |_| Tls(LocalFailure)
-        c.early_receive = Some(ReceiveKeys(opener: take opener, mask: take mask))
+        c.early_receive = Some(Opening(OpenKeys(opener: take opener, mask: take mask)))
         let Some(peer) = handshake.client_parameters(h) else {
             return Error(Tls(LocalFailure))
         }
@@ -199,6 +200,7 @@ fn apply_profile(
         mtu,
         c.local_ack_delay_ms,
         c.streams.cids.limit,
+        c.path_offer,
     )
     p.original_destination = Some(clone(c.original_id))
     p.retry_source = clone(c.retry_source)
@@ -296,6 +298,7 @@ fn advance_tls(
                 int.saturating_mul(params.max_ack_delay_ms, 1000000),
             )
             c.peer_reset = clone(params.stateless_reset_token)
+            negotiate_paths(mut c, params, now)?
             let server = match c.side {
                 Server => true,
                 Client => false,
