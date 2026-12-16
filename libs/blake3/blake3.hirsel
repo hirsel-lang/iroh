@@ -1,0 +1,554 @@
+pub const OUT_LEN: u64 = 32
+
+pub const KEY_LEN: u64 = 32
+
+pub const BLOCK_LEN: u64 = 64
+
+pub const CHUNK_LEN: u64 = 1024
+
+const ZERO_BLOCK: Inline[u8, 64] = [0; 64]
+
+const ZERO_STACK: Inline[u32, 432] = [0; 432]
+
+/// Incremental BLAKE3 hasher with bounded working memory (54-level CV stack).
+pub opaque type Hasher {
+    key_words: Inline[u32, 8],
+    chunk_cv: Inline[u32, 8],
+    chunk_counter: u64,
+    buf: Inline[u8, 64],
+    buf_len: u8,
+    blocks_compressed: u8,
+    flags: u8,
+    cv_stack: Inline[u32, 432],
+    cv_stack_len: u8,
+}
+
+type RootOutput {
+    cv: Inline[u32, 8],
+    block_words: Inline[u32, 16],
+    counter: u64,
+    block_len: u32,
+    flags: u8,
+}
+
+/// Seekable BLAKE3 extendable-output (XOF) reader with bounded working memory.
+pub opaque type OutputReader {
+    cv: Inline[u32, 8],
+    block_words: Inline[u32, 16],
+    block_len: u32,
+    flags: u8,
+    position: u64,
+    cached_block: Inline[u8, 64],
+    cached_counter: u64,
+    has_cache: bool,
+}
+
+fn start_internal(key_words: Inline[u32, 8], flags: u8) -> Hasher noalloc {
+    Hasher(
+        key_words: key_words,
+        chunk_cv: key_words,
+        chunk_counter: 0,
+        buf: ZERO_BLOCK,
+        buf_len: 0,
+        blocks_compressed: 0,
+        flags: flags,
+        cv_stack: ZERO_STACK,
+        cv_stack_len: 0,
+    )
+}
+
+/// Start an unkeyed BLAKE3 hasher. Alloc: none.
+pub fn start() -> Hasher noalloc {
+    start_internal(IV, 0)
+}
+
+/// Start a keyed BLAKE3 hasher (MAC/PRF mode) with a 32-byte key. Alloc: none.
+pub fn start_keyed(key: Inline[u8, 32]) -> Hasher noalloc {
+    start_internal(words_from_key(key), FLAG_KEYED_HASH)
+}
+
+fn compress_single_chunk_words(
+    key_words: Inline[u32, 8],
+    input: Bytes,
+    flags: u8,
+) -> Inline[u32, 8] noalloc {
+    let n = list.len(input)
+    let mut cv = key_words
+    let mut at: u64 = 0
+    let mut blocks_compressed: u8 = 0
+    while n - at > BLOCK_LEN {
+        let start_flag: u8 = if blocks_compressed == 0 {
+            FLAG_CHUNK_START
+        } else {
+            0
+        }
+        cv = compress_cv(
+            cv,
+            words_from_bytes_block(input, at),
+            0,
+            64,
+            int.widen(flags | start_flag),
+        )
+        at += BLOCK_LEN
+        blocks_compressed += 1
+    }
+    let rem = n - at
+    let start_flag: u8 = if blocks_compressed == 0 {
+        FLAG_CHUNK_START
+    } else {
+        0
+    }
+    let final_flags: u32 = int.widen(flags | start_flag | FLAG_CHUNK_END | FLAG_ROOT)
+    if rem == BLOCK_LEN {
+        return compress_cv(cv, words_from_bytes_block(input, at), 0, 64, final_flags)
+    }
+    let mut block: Inline[u8, 64] = ZERO_BLOCK
+    for i in 0u64 .. rem {
+        block[i] = input[at + i]
+    }
+    compress_cv(cv, words_from_inline_block(block), 0, int.truncate(rem), final_flags)
+}
+
+fn derive_context_key_words(context: Bytes) -> Inline[u32, 8] noalloc {
+    if list.len(context) <= CHUNK_LEN {
+        return compress_single_chunk_words(IV, context, FLAG_DERIVE_KEY_CONTEXT)
+    }
+    let mut ctx_hasher = start_internal(IV, FLAG_DERIVE_KEY_CONTEXT)
+    add_slice(mut ctx_hasher, context, 0, list.len(context))
+    finish_words(ctx_hasher)
+}
+
+/// Start a BLAKE3 key-derivation hasher bound to context bytes. Alloc: none.
+pub fn start_derive_key(context: Bytes) -> Hasher noalloc {
+    start_internal(derive_context_key_words(context), FLAG_DERIVE_KEY_MATERIAL)
+}
+
+/// Reset the hasher to empty input while preserving its mode and key/context. Alloc: none.
+pub fn reset(mut h: Hasher) noalloc {
+    h.chunk_cv = h.key_words
+    h.chunk_counter = 0
+    h.buf_len = 0
+    h.blocks_compressed = 0
+    h.cv_stack_len = 0
+}
+
+fn push_cv(mut h: Hasher, cv: Inline[u32, 8]) noalloc {
+    let base: u64 = int.widen(h.cv_stack_len) * 8
+    h.cv_stack[base] = cv[0]
+    h.cv_stack[base + 1] = cv[1]
+    h.cv_stack[base + 2] = cv[2]
+    h.cv_stack[base + 3] = cv[3]
+    h.cv_stack[base + 4] = cv[4]
+    h.cv_stack[base + 5] = cv[5]
+    h.cv_stack[base + 6] = cv[6]
+    h.cv_stack[base + 7] = cv[7]
+    h.cv_stack_len += 1
+}
+
+fn pop_cv(mut h: Hasher) -> Inline[u32, 8] noalloc {
+    h.cv_stack_len -= 1
+    let base: u64 = int.widen(h.cv_stack_len) * 8
+    [
+        h.cv_stack[base],
+        h.cv_stack[base + 1],
+        h.cv_stack[base + 2],
+        h.cv_stack[base + 3],
+        h.cv_stack[base + 4],
+        h.cv_stack[base + 5],
+        h.cv_stack[base + 6],
+        h.cv_stack[base + 7],
+    ]
+}
+
+fn peek_cv(h: Hasher, index: u8) -> Inline[u32, 8] noalloc {
+    let base: u64 = int.widen(index) * 8
+    [
+        h.cv_stack[base],
+        h.cv_stack[base + 1],
+        h.cv_stack[base + 2],
+        h.cv_stack[base + 3],
+        h.cv_stack[base + 4],
+        h.cv_stack[base + 5],
+        h.cv_stack[base + 6],
+        h.cv_stack[base + 7],
+    ]
+}
+
+fn add_chunk_cv(mut h: Hasher, cv_in: Inline[u32, 8], total_chunks: u64) noalloc {
+    let mut cv = cv_in
+    let mut rem_chunks = total_chunks
+    let parent_flags: u32 = int.widen(h.flags | FLAG_PARENT)
+    while (rem_chunks & 1) == 0 {
+        let left = pop_cv(mut h)
+        cv = compress_cv(h.key_words, parent_block_words(left, cv), 0, 64, parent_flags)
+        rem_chunks = rem_chunks >> 1
+    }
+    push_cv(mut h, cv)
+}
+
+fn complete_current_chunk(mut h: Hasher) noalloc {
+    let flags: u32 = int.widen(h.flags | FLAG_CHUNK_END)
+    let cv = compress_cv(h.chunk_cv, words_from_inline_block(h.buf), h.chunk_counter, 64, flags)
+    let total_chunks = h.chunk_counter + 1
+    add_chunk_cv(mut h, cv, total_chunks)
+    h.chunk_cv = h.key_words
+    h.chunk_counter = total_chunks
+    h.buf_len = 0
+    h.blocks_compressed = 0
+}
+
+/// Append all bytes of input to the hasher. Alloc: none.
+pub fn add(mut h: Hasher, input: Bytes) noalloc {
+    add_slice(mut h, input, 0, list.len(input))
+}
+
+/// Append input[lo, hi) to the hasher, with list.slice's checked range semantics. Alloc: none.
+pub fn add_slice(mut h: Hasher, input: Bytes, lo: u64, hi: u64) noalloc {
+    let b = list.slice(input, lo, hi)
+    let n = list.len(b)
+    if n == 0 {
+        return
+    }
+    let mut at: u64 = 0
+    while at < n {
+        if h.blocks_compressed == 15 && h.buf_len == 64 {
+            complete_current_chunk(mut h)
+        }
+
+        let rem = n - at
+
+        if h.blocks_compressed == 0 && h.buf_len == 0 && rem > CHUNK_LEN {
+            let mut cv = h.key_words
+            let counter = h.chunk_counter
+            let start_flags: u32 = int.widen(h.flags | FLAG_CHUNK_START)
+            let mid_flags: u32 = int.widen(h.flags)
+            let end_flags: u32 = int.widen(h.flags | FLAG_CHUNK_END)
+            cv = compress_cv(cv, words_from_bytes_block(b, at), counter, 64, start_flags)
+            let mut blk: u64 = 1
+            while blk < 15 {
+                cv = compress_cv(
+                    cv,
+                    words_from_bytes_block(b, at + blk * 64),
+                    counter,
+                    64,
+                    mid_flags,
+                )
+                blk += 1
+            }
+            cv = compress_cv(cv, words_from_bytes_block(b, at + 960), counter, 64, end_flags)
+            let total_chunks = counter + 1
+            add_chunk_cv(mut h, cv, total_chunks)
+            h.chunk_cv = h.key_words
+            h.chunk_counter = total_chunks
+            at += CHUNK_LEN
+            continue
+        }
+
+        if h.buf_len == 64 {
+            let start_flag: u8 = if h.blocks_compressed == 0 {
+                FLAG_CHUNK_START
+            } else {
+                0
+            }
+            h
+                .chunk_cv = compress_cv(
+                h.chunk_cv,
+                words_from_inline_block(h.buf),
+                h.chunk_counter,
+                64,
+                int.widen(h.flags | start_flag),
+            )
+            h.blocks_compressed += 1
+            h.buf_len = 0
+        }
+
+        if h.buf_len == 0 && h.blocks_compressed < 15 && rem > 64 {
+            let start_flag: u8 = if h.blocks_compressed == 0 {
+                FLAG_CHUNK_START
+            } else {
+                0
+            }
+            h
+                .chunk_cv = compress_cv(
+                h.chunk_cv,
+                words_from_bytes_block(b, at),
+                h.chunk_counter,
+                64,
+                int.widen(h.flags | start_flag),
+            )
+            h.blocks_compressed += 1
+            at += 64
+            continue
+        }
+
+        let used: u64 = int.widen(h.buf_len)
+        let room = 64 - used
+        let take_len = if rem < room {
+            rem
+        } else {
+            room
+        }
+        for i in 0u64 .. take_len {
+            h.buf[used + i] = b[at + i]
+        }
+        h.buf_len = int.truncate(used + take_len)
+        at += take_len
+    }
+}
+
+/// Append a single byte to the hasher. Alloc: none.
+pub fn add_byte(mut h: Hasher, x: u8) noalloc {
+    if h.blocks_compressed == 15 && h.buf_len == 64 {
+        complete_current_chunk(mut h)
+    } else if h.buf_len == 64 {
+        let start_flag: u8 = if h.blocks_compressed == 0 {
+            FLAG_CHUNK_START
+        } else {
+            0
+        }
+        h
+            .chunk_cv = compress_cv(
+            h.chunk_cv,
+            words_from_inline_block(h.buf),
+            h.chunk_counter,
+            64,
+            int.widen(h.flags | start_flag),
+        )
+        h.blocks_compressed += 1
+        h.buf_len = 0
+    }
+    h.buf[int.widen(h.buf_len)] = x
+    h.buf_len += 1
+}
+
+fn root_output(h: Hasher) -> RootOutput noalloc {
+    let mut block: Inline[u8, 64] = ZERO_BLOCK
+    let used: u64 = int.widen(h.buf_len)
+    for i in 0u64 .. used {
+        block[i] = h.buf[i]
+    }
+    let start_flag: u8 = if h.blocks_compressed == 0 {
+        FLAG_CHUNK_START
+    } else {
+        0
+    }
+    let mut out = RootOutput(
+        cv: h.chunk_cv,
+        block_words: words_from_inline_block(block),
+        counter: h.chunk_counter,
+        block_len: int.widen(h.buf_len),
+        flags: h.flags | start_flag | FLAG_CHUNK_END,
+    )
+    let parent_flags = h.flags | FLAG_PARENT
+    let mut idx = h.cv_stack_len
+    while idx > 0 {
+        idx -= 1
+        let right_cv = compress_cv(
+            out.cv,
+            out.block_words,
+            out.counter,
+            out.block_len,
+            int.widen(out.flags),
+        )
+        let left_cv = peek_cv(h, idx)
+        out = RootOutput(
+            cv: h.key_words,
+            block_words: parent_block_words(left_cv, right_cv),
+            counter: 0,
+            block_len: 64,
+            flags: parent_flags,
+        )
+    }
+    out
+}
+
+fn finish_words(h: Hasher) -> Inline[u32, 8] noalloc {
+    let out = root_output(h)
+    compress_cv(
+        out.cv,
+        out.block_words,
+        out.counter,
+        out.block_len,
+        int.widen(out.flags | FLAG_ROOT),
+    )
+}
+
+/// Finalize the 32-byte digest without mutating h, leaving h usable for further adds. Alloc: none.
+pub fn finish_inline(h: Hasher) -> Inline[u8, 32] noalloc {
+    words_to_inline_digest(finish_words(h))
+}
+
+fn inline_digest_to_bytes(digest: Inline[u8, 32]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(OUT_LEN)
+    let _ = bytebuf.append_inline(mut out, digest, 0, OUT_LEN)
+    out
+}
+
+/// Finalize the 32-byte digest as Bytes without mutating h.
+pub fn finish(h: Hasher) -> Bytes {
+    inline_digest_to_bytes(finish_inline(h))
+}
+
+/// Finalize into a seekable XOF OutputReader without mutating h. Alloc: none.
+pub fn finish_xof(h: Hasher) -> OutputReader noalloc {
+    let out = root_output(h)
+    OutputReader(
+        cv: out.cv,
+        block_words: out.block_words,
+        block_len: out.block_len,
+        flags: out.flags | FLAG_ROOT,
+        position: 0,
+        cached_block: ZERO_BLOCK,
+        cached_counter: 0,
+        has_cache: false,
+    )
+}
+
+/// Seek the XOF reader to an arbitrary byte offset in the output stream. Alloc: none.
+pub fn set_xof_position(mut r: OutputReader, pos: u64) noalloc {
+    r.position = pos
+    if r.has_cache && r.cached_counter != pos / 64 {
+        r.has_cache = false
+    }
+}
+
+/// Write len XOF bytes into out[at, at + len) and advance the reader.
+/// Returns false without modifying out or r if the slice is out of bounds or position overflows.
+/// Alloc: none.
+pub fn fill_xof(mut r: OutputReader, mut out: Bytes, at: u64, len: u64) -> bool noalloc {
+    let total = list.len(out)
+    if at > total || len > total - at {
+        return false
+    }
+    if let None = int.checked_add(r.position, len) {
+        return false
+    }
+    let mut written: u64 = 0
+    while written < len {
+        let block_counter = r.position / 64
+        let offset = r.position % 64
+        if !r.has_cache || r.cached_counter != block_counter {
+            let words = compress_words(
+                r.cv,
+                r.block_words,
+                block_counter,
+                r.block_len,
+                int.widen(r.flags),
+            )
+            r.cached_block = words_to_inline_block(words)
+            r.cached_counter = block_counter
+            r.has_cache = true
+        }
+        let avail = 64 - offset
+        let remaining = len - written
+        let take_len = if remaining < avail {
+            remaining
+        } else {
+            avail
+        }
+        for i in 0u64 .. take_len {
+            out[at + written + i] = r.cached_block[offset + i]
+        }
+        written += take_len
+        r.position += take_len
+    }
+    true
+}
+
+/// Append len XOF bytes to out and advance the reader.
+pub fn read_xof(mut r: OutputReader, mut out: Bytes, len: u64) {
+    if len == 0 {
+        return
+    }
+    let start_at = list.len(out)
+    list.fill(mut out, len, 0)
+    if !fill_xof(mut r, mut out, start_at, len) {
+        list.truncate(mut out, start_at)
+        fail("blake3 xof position overflow")
+    }
+}
+
+/// Compute the 32-byte BLAKE3 digest as Inline[u8, 32]. Alloc: none.
+pub fn hash_inline(input: Bytes) -> Inline[u8, 32] noalloc {
+    if list.len(input) <= CHUNK_LEN {
+        return words_to_inline_digest(compress_single_chunk_words(IV, input, 0))
+    }
+    let mut h = start()
+    add(mut h, input)
+    finish_inline(h)
+}
+
+/// Compute the 32-byte BLAKE3 digest of input.
+pub fn hash(input: Bytes) -> Bytes {
+    inline_digest_to_bytes(hash_inline(input))
+}
+
+/// Compute an arbitrary-length BLAKE3 XOF digest of input.
+pub fn hash_xof(input: Bytes, out_len: u64) -> Bytes {
+    let mut h = start()
+    add(mut h, input)
+    let mut r = finish_xof(h)
+    let mut out: Bytes = list.with_capacity(out_len)
+    read_xof(mut r, mut out, out_len)
+    out
+}
+
+/// Compute the 32-byte keyed BLAKE3 digest as Inline[u8, 32]. Alloc: none.
+pub fn keyed_hash_inline(key: Inline[u8, 32], input: Bytes) -> Inline[u8, 32] noalloc {
+    let key_words = words_from_key(key)
+    if list.len(input) <= CHUNK_LEN {
+        return words_to_inline_digest(compress_single_chunk_words(
+            key_words,
+            input,
+            FLAG_KEYED_HASH,
+        ))
+    }
+    let mut h = start_internal(key_words, FLAG_KEYED_HASH)
+    add(mut h, input)
+    finish_inline(h)
+}
+
+/// Compute the 32-byte keyed BLAKE3 digest of input under key.
+pub fn keyed_hash(key: Inline[u8, 32], input: Bytes) -> Bytes {
+    inline_digest_to_bytes(keyed_hash_inline(key, input))
+}
+
+/// Compute an arbitrary-length keyed BLAKE3 XOF digest.
+pub fn keyed_hash_xof(key: Inline[u8, 32], input: Bytes, out_len: u64) -> Bytes {
+    let mut h = start_keyed(key)
+    add(mut h, input)
+    let mut r = finish_xof(h)
+    let mut out: Bytes = list.with_capacity(out_len)
+    read_xof(mut r, mut out, out_len)
+    out
+}
+
+/// Derive a 32-byte key as Inline[u8, 32] from context and input key material. Alloc: none.
+pub fn derive_key_inline(context: Bytes, input: Bytes) -> Inline[u8, 32] noalloc {
+    let ctx_key = derive_context_key_words(context)
+    if list.len(input) <= CHUNK_LEN {
+        return words_to_inline_digest(compress_single_chunk_words(
+            ctx_key,
+            input,
+            FLAG_DERIVE_KEY_MATERIAL,
+        ))
+    }
+    let mut h = start_internal(ctx_key, FLAG_DERIVE_KEY_MATERIAL)
+    add(mut h, input)
+    finish_inline(h)
+}
+
+/// Derive a 32-byte key from context and input key material.
+pub fn derive_key(context: Bytes, input: Bytes) -> Bytes {
+    inline_digest_to_bytes(derive_key_inline(context, input))
+}
+
+/// Derive arbitrary-length key material from context and input key material.
+pub fn derive_key_xof(context: Bytes, input: Bytes, out_len: u64) -> Bytes {
+    let mut h = start_derive_key(context)
+    add(mut h, input)
+    let mut r = finish_xof(h)
+    let mut out: Bytes = list.with_capacity(out_len)
+    read_xof(mut r, mut out, out_len)
+    out
+}

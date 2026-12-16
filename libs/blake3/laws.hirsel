@@ -1,0 +1,481 @@
+fn hex_nibble(b: u8) -> u8 {
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else {
+        fail("invalid hex character")
+    }
+}
+
+fn hex_to_bytes(s: String) -> Bytes {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    assert(n % 2 == 0)
+    let mut out: Bytes = list.with_capacity(n / 2)
+    let mut i: u64 = 0
+    while i < n {
+        let hi = hex_nibble(raw[i])
+        let lo = hex_nibble(raw[i + 1])
+        list.push(mut out, (hi << 4) | lo)
+        i += 2
+    }
+    out
+}
+
+fn make_test_input(length: u64) -> Bytes {
+    let mut buf: Bytes = list.with_capacity(length)
+    for i in 0u64 .. length {
+        list.push(mut buf, int.truncate(i % 251))
+    }
+    buf
+}
+
+fn bytes_equal(a: Bytes, b: Bytes) -> bool {
+    list.len(a) == list.len(b) && list.compare_bytes(a, b) == Equal
+}
+
+fn inline_equals_bytes(a: Inline[u8, 32], b: Bytes) -> bool {
+    if list.len(b) != 32 {
+        return false
+    }
+    for i in 0u64 .. 32 {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn official_key() -> Inline[u8, 32] {
+    option.unwrap(inline.from_bytes(string.as_bytes(OFFICIAL_KEY)))
+}
+
+@test
+fn official_hash_vectors() -> Result[(), ()] {
+    let cases = official_vectors()
+    for tc in cases {
+        let input = make_test_input(tc.input_len)
+        let expected_xof = hex_to_bytes(tc.hash_hex)
+        assert(list.len(expected_xof) == 131)
+        let expected_32 = list.slice(expected_xof, 0, 32)
+
+        let digest = blake3.hash(input)
+        assert(list.len(digest) == 32)
+        assert(bytes_equal(digest, expected_32))
+
+        let digest_inline = blake3.hash_inline(input)
+        assert(inline_equals_bytes(digest_inline, expected_32))
+
+        let xof = blake3.hash_xof(input, list.len(expected_xof))
+        assert(bytes_equal(xof, expected_xof))
+    }
+    Ok(())
+}
+
+@test
+fn official_keyed_hash_vectors() -> Result[(), ()] {
+    let key = official_key()
+    let cases = official_vectors()
+    for tc in cases {
+        let input = make_test_input(tc.input_len)
+        let expected_xof = hex_to_bytes(tc.keyed_hex)
+        let expected_32 = list.slice(expected_xof, 0, 32)
+
+        let digest = blake3.keyed_hash(key, input)
+        assert(list.len(digest) == 32)
+        assert(bytes_equal(digest, expected_32))
+
+        let digest_inline = blake3.keyed_hash_inline(key, input)
+        assert(inline_equals_bytes(digest_inline, expected_32))
+
+        let xof = blake3.keyed_hash_xof(key, input, list.len(expected_xof))
+        assert(bytes_equal(xof, expected_xof))
+    }
+    Ok(())
+}
+
+@test
+fn official_derive_key_vectors() -> Result[(), ()] {
+    let context = string.as_bytes(OFFICIAL_CONTEXT)
+    let cases = official_vectors()
+    for tc in cases {
+        let input = make_test_input(tc.input_len)
+        let expected_xof = hex_to_bytes(tc.derive_hex)
+        let expected_32 = list.slice(expected_xof, 0, 32)
+
+        let derived = blake3.derive_key(context, input)
+        assert(list.len(derived) == 32)
+        assert(bytes_equal(derived, expected_32))
+
+        let derived_inline = blake3.derive_key_inline(context, input)
+        assert(inline_equals_bytes(derived_inline, expected_32))
+
+        let xof = blake3.derive_key_xof(context, input, list.len(expected_xof))
+        assert(bytes_equal(xof, expected_xof))
+    }
+    Ok(())
+}
+
+@test
+fn short_string_known_answers() -> Result[(), ()] {
+    assert(bytes_equal(
+        blake3.hash(string.as_bytes("foo")),
+        hex_to_bytes("04e0bb39f30b1a3feb89f536c93be15055482df748674b00d26e5a75777702e9"),
+    ))
+    assert(bytes_equal(
+        blake3.hash(string.as_bytes("test_1")),
+        hex_to_bytes("0c673da1ef75d2daa895483138340f041881ea975d57c1435d487f454a111b74"),
+    ))
+    assert(bytes_equal(
+        blake3.hash(string.as_bytes("test_2")),
+        hex_to_bytes("007ed777b7a1cba08d37bda339efabb42fa460d953070779903125b0f4d5fb5f"),
+    ))
+    assert(bytes_equal(
+        blake3.hash(string.as_bytes("test_3")),
+        hex_to_bytes("e25232688e2a4d3a55174decb33815a27b2a92dc8839e3cda456105c259bb071"),
+    ))
+    Ok(())
+}
+
+@test
+fn streaming_add_byte_matches_oneshot_across_boundaries() -> Result[(), ()] {
+    let lengths: List[
+        u64,
+    ] = [
+        0,
+        1,
+        2,
+        63,
+        64,
+        65,
+        127,
+        128,
+        129,
+        959,
+        960,
+        961,
+        1023,
+        1024,
+        1025,
+        2048,
+        2049,
+        3072,
+        3073,
+    ]
+    let key = official_key()
+    let ctx = string.as_bytes(OFFICIAL_CONTEXT)
+
+    for len in lengths {
+        let input = make_test_input(len)
+        let mut h = blake3.start()
+        let mut hk = blake3.start_keyed(key)
+        let mut hd = blake3.start_derive_key(ctx)
+        for i in 0u64 .. len {
+            let b = input[i]
+            blake3.add_byte(mut h, b)
+            blake3.add_byte(mut hk, b)
+            blake3.add_byte(mut hd, b)
+        }
+        assert(bytes_equal(blake3.finish(h), blake3.hash(input)))
+        assert(bytes_equal(blake3.finish(hk), blake3.keyed_hash(key, input)))
+        assert(bytes_equal(blake3.finish(hd), blake3.derive_key(ctx, input)))
+    }
+    Ok(())
+}
+
+@test
+fn streaming_chunked_slices_and_empty_writes_match_oneshot() -> Result[(), ()] {
+    let steps: List[u64] = [1, 3, 7, 13, 31, 63, 64, 65, 127, 251, 511, 1023, 1024, 1025, 2053]
+    let lengths: List[u64] = [0, 64, 65, 1023, 1024, 1025, 4097, 8193, 31744]
+    let key = official_key()
+    let ctx = string.as_bytes(OFFICIAL_CONTEXT)
+
+    for len in lengths {
+        let input = make_test_input(len)
+        let expected_h = blake3.hash(input)
+        let expected_k = blake3.keyed_hash(key, input)
+        let expected_d = blake3.derive_key(ctx, input)
+
+        for step in steps {
+            let mut h = blake3.start()
+            let mut hk = blake3.start_keyed(key)
+            let mut hd = blake3.start_derive_key(ctx)
+
+            let mut at: u64 = 0
+            while at < len {
+                blake3.add_slice(mut h, input, at, at)
+                let hi = if at + step < len {
+                    at + step
+                } else {
+                    len
+                }
+                blake3.add_slice(mut h, input, at, hi)
+                blake3.add_slice(mut hk, input, at, hi)
+                blake3.add_slice(mut hd, input, at, hi)
+                at = hi
+            }
+            blake3.add(mut h, [])
+            assert(bytes_equal(blake3.finish(h), expected_h))
+            assert(bytes_equal(blake3.finish(hk), expected_k))
+            assert(bytes_equal(blake3.finish(hd), expected_d))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn streaming_large_tree_matches_102400_vector() -> Result[(), ()] {
+    let input = make_test_input(102400)
+    let expected = blake3.hash(input)
+    let mut h = blake3.start()
+    // Mix misaligned small slices, exact chunk boundaries, and multi-chunk bulk writes.
+    blake3.add_slice(mut h, input, 0, 17)
+    blake3.add_slice(mut h, input, 17, 1024)
+    blake3.add_slice(mut h, input, 1024, 1024)
+    blake3.add_slice(mut h, input, 1024, 2048)
+    blake3.add_slice(mut h, input, 2048, 2051)
+    blake3.add_slice(mut h, input, 2051, 35000)
+    blake3.add_slice(mut h, input, 35000, 102400)
+    assert(bytes_equal(blake3.finish(h), expected))
+    Ok(())
+}
+
+@test
+fn finish_is_nondestructive_mid_stream() -> Result[(), ()] {
+    let input = make_test_input(3500)
+    let checkpoints: List[u64] = [0, 1, 64, 65, 1023, 1024, 1025, 2048, 2049, 3500]
+    let mut h = blake3.start()
+    let mut at: u64 = 0
+    for cp in checkpoints {
+        blake3.add_slice(mut h, input, at, cp)
+        at = cp
+        let prefix = list.slice(input, 0, cp)
+        assert(bytes_equal(blake3.finish(h), blake3.hash(prefix)))
+        assert(inline_equals_bytes(blake3.finish_inline(h), blake3.hash(prefix)))
+        let mut r = blake3.finish_xof(h)
+        let mut xof: Bytes = []
+        blake3.read_xof(mut r, mut xof, 70)
+        assert(bytes_equal(xof, blake3.hash_xof(prefix, 70)))
+    }
+    Ok(())
+}
+
+@test
+fn reset_preserves_mode_key_and_context() -> Result[(), ()] {
+    let long_input = make_test_input(3 * blake3.CHUNK_LEN + 7)
+    let short_input = make_test_input(blake3.CHUNK_LEN + 3)
+
+    let mut h = blake3.start()
+    blake3.add(mut h, long_input)
+    blake3.reset(mut h)
+    blake3.add(mut h, short_input)
+    assert(bytes_equal(blake3.finish(h), blake3.hash(short_input)))
+
+    let key = official_key()
+    let mut hk = blake3.start_keyed(key)
+    blake3.add(mut hk, long_input)
+    blake3.reset(mut hk)
+    blake3.add(mut hk, short_input)
+    assert(bytes_equal(blake3.finish(hk), blake3.keyed_hash(key, short_input)))
+
+    let ctx = string.as_bytes("BLAKE3 2020-02-12 10:20:58 reset test")
+    let mut hd = blake3.start_derive_key(ctx)
+    blake3.add(mut hd, long_input)
+    blake3.reset(mut hd)
+    blake3.add(mut hd, short_input)
+    assert(bytes_equal(blake3.finish(hd), blake3.derive_key(ctx, short_input)))
+    Ok(())
+}
+
+@test
+fn xof_chunked_reads_seeks_and_refusals() -> Result[(), ()] {
+    let input = make_test_input(2049)
+    let full = blake3.hash_xof(input, 195)
+    assert(list.len(full) == 195)
+    assert(bytes_equal(list.slice(full, 0, 32), blake3.hash(input)))
+
+    let mut h = blake3.start()
+    blake3.add(mut h, input)
+    let mut r = blake3.finish_xof(h)
+
+    // Append onto a non-empty buffer in odd sizes crossing 64-byte block boundaries.
+    let mut out: Bytes = [0xaa, 0xbb]
+    blake3.read_xof(mut r, mut out, 0)
+    blake3.read_xof(mut r, mut out, 1)
+    blake3.read_xof(mut r, mut out, 63)
+    blake3.read_xof(mut r, mut out, 1)
+    blake3.read_xof(mut r, mut out, 65)
+    blake3.read_xof(mut r, mut out, 65)
+    assert(list.len(out) == 197)
+    assert(out[0] == 0xaa && out[1] == 0xbb)
+    assert(bytes_equal(list.slice(out, 2, 197), full))
+
+    // Seek forward and backward across block boundaries and verify fill_xof preserves neighbors.
+    let offsets: List[u64] = [130, 64, 63, 0, 128, 37, 99]
+    let mut scratch: Bytes = list.with_capacity(20)
+    list.fill(mut scratch, 20, 0x55)
+    for pos in offsets {
+        blake3.set_xof_position(mut r, pos)
+        assert(blake3.fill_xof(mut r, mut scratch, 3, 14))
+        assert(scratch[0] == 0x55 && scratch[1] == 0x55 && scratch[2] == 0x55)
+        assert(scratch[17] == 0x55 && scratch[18] == 0x55 && scratch[19] == 0x55)
+        assert(bytes_equal(list.slice(scratch, 3, 17), list.slice(full, pos, pos + 14)))
+    }
+
+    // Refusal checks: out-of-bounds slice and position overflow leave buffer unchanged.
+    let mut guard: Bytes = [0x11, 0x22, 0x33, 0x44]
+    assert(!blake3.fill_xof(mut r, mut guard, 2, 3))
+    assert(!blake3.fill_xof(mut r, mut guard, 5, 0))
+    blake3.set_xof_position(mut r, 0xfffffffffffffffc)
+    assert(!blake3.fill_xof(mut r, mut guard, 0, 5))
+    assert(bytes_equal(guard, [0x11, 0x22, 0x33, 0x44]))
+    assert(blake3.fill_xof(mut r, mut guard, 0, 3))
+    Ok(())
+}
+
+@test
+fn context_and_mode_separation() -> Result[(), ()] {
+    let key = official_key()
+    let key_bytes = string.as_bytes(OFFICIAL_KEY)
+    let input = string.as_bytes("domain separation payload")
+
+    // Distinct modes over identical inputs must never collide.
+    let d_hash = blake3.hash(input)
+    let d_keyed = blake3.keyed_hash(key, input)
+    let d_derive_key_as_ctx = blake3.derive_key(key_bytes, input)
+    let d_derive_empty_ctx = blake3.derive_key([], input)
+    assert(!bytes_equal(d_hash, d_keyed))
+    assert(!bytes_equal(d_hash, d_derive_key_as_ctx))
+    assert(!bytes_equal(d_keyed, d_derive_key_as_ctx))
+    assert(!bytes_equal(d_hash, d_derive_empty_ctx))
+    assert(!bytes_equal(d_derive_empty_ctx, d_derive_key_as_ctx))
+
+    // Empty input still separates modes cleanly.
+    assert(!bytes_equal(blake3.hash([]), blake3.keyed_hash(key, [])))
+    assert(!bytes_equal(blake3.hash([]), blake3.derive_key([], [])))
+    assert(!bytes_equal(blake3.keyed_hash(key, []), blake3.derive_key(key_bytes, [])))
+
+    // Contexts across block and chunk boundaries (0, 1, 63, 64, 65, 1023, 1024, 1025) are all distinct.
+    let ctx_lens: List[u64] = [0, 1, 63, 64, 65, 1023, 1024, 1025]
+    let mut digests: List[Bytes] = []
+    for clen in ctx_lens {
+        let ctx = make_test_input(clen)
+        let d = blake3.derive_key(ctx, input)
+        assert(list.len(d) == 32)
+        // Verify streaming start_derive_key matches one-shot for long contexts too.
+        let mut hd = blake3.start_derive_key(ctx)
+        blake3.add_slice(mut hd, input, 0, 7)
+        blake3.add_slice(mut hd, input, 7, list.len(input))
+        assert(bytes_equal(blake3.finish(hd), d))
+        for prev in digests {
+            assert(!bytes_equal(prev, d))
+        }
+        list.push(mut digests, take d)
+    }
+
+    // Relay handshake domain separation and URL binding (v1 vs v3, distinct URLs).
+    let ctx_v1 = string.as_bytes("iroh-relay handshake v1 challenge signature")
+    let ctx_v3 = string.as_bytes("iroh-relay handshake v3 challenge signature")
+    let challenge: Bytes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    let url_a = string.as_bytes("https://relay-a.example/relay")
+    let url_b = string.as_bytes("https://relay-b.example/relay")
+
+    let mut msg_a: Bytes = []
+    list.append(mut msg_a, challenge)
+    list.append(mut msg_a, url_a)
+    let mut msg_b: Bytes = []
+    list.append(mut msg_b, challenge)
+    list.append(mut msg_b, url_b)
+
+    let sig_v1 = blake3.derive_key(ctx_v1, challenge)
+    let sig_v3_a = blake3.derive_key(ctx_v3, msg_a)
+    let sig_v3_b = blake3.derive_key(ctx_v3, msg_b)
+
+    let mut stream_v3_a = blake3.start_derive_key(ctx_v3)
+    blake3.add(mut stream_v3_a, challenge)
+    blake3.add(mut stream_v3_a, url_a)
+    assert(bytes_equal(blake3.finish(stream_v3_a), sig_v3_a))
+
+    assert(!bytes_equal(sig_v1, sig_v3_a))
+    assert(!bytes_equal(sig_v3_a, sig_v3_b))
+    assert(!bytes_equal(blake3.derive_key(ctx_v1, msg_a), sig_v3_a))
+    Ok(())
+}
+
+fn exercise_noalloc_paths(
+    key: Inline[u8, 32],
+    ctx: Bytes,
+    short_in: Bytes,
+    long_in: Bytes,
+    mut xof_out: Bytes,
+) -> bool noalloc {
+    let d_short = blake3.hash_inline(short_in)
+    let mut hs = blake3.start()
+    blake3.add(mut hs, short_in)
+    let d_short_stream = blake3.finish_inline(hs)
+    for i in 0u64 .. 32 {
+        if d_short[i] != d_short_stream[i] {
+            return false
+        }
+    }
+
+    let d_long = blake3.hash_inline(long_in)
+    let mut hl = blake3.start()
+    blake3.add_slice(mut hl, long_in, 0, 1025)
+    blake3.add_slice(mut hl, long_in, 1025, list.len(long_in))
+    let d_long_stream = blake3.finish_inline(hl)
+    for i in 0u64 .. 32 {
+        if d_long[i] != d_long_stream[i] {
+            return false
+        }
+    }
+
+    let k_short = blake3.keyed_hash_inline(key, short_in)
+    let mut hk = blake3.start_keyed(key)
+    blake3.add(mut hk, long_in)
+    blake3.reset(mut hk)
+    blake3.add(mut hk, short_in)
+    let k_stream = blake3.finish_inline(hk)
+    for i in 0u64 .. 32 {
+        if k_short[i] != k_stream[i] {
+            return false
+        }
+    }
+
+    let dk_long = blake3.derive_key_inline(ctx, long_in)
+    let mut hd = blake3.start_derive_key(ctx)
+    blake3.add(mut hd, long_in)
+    let dk_stream = blake3.finish_inline(hd)
+    for i in 0u64 .. 32 {
+        if dk_long[i] != dk_stream[i] {
+            return false
+        }
+    }
+
+    let mut reader = blake3.finish_xof(hl)
+    blake3.set_xof_position(mut reader, 0)
+    if !blake3.fill_xof(mut reader, mut xof_out, 0, 32) {
+        return false
+    }
+    for i in 0u64 .. 32 {
+        if xof_out[i] != d_long[i] {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn noalloc_hot_paths_verified() -> Result[(), ()] {
+    let key = official_key()
+    let ctx = string.as_bytes(OFFICIAL_CONTEXT)
+    let short_in = make_test_input(64)
+    let long_in = make_test_input(3073)
+    let mut xof_out: Bytes = list.with_capacity(32)
+    list.fill(mut xof_out, 32, 0)
+    assert(exercise_noalloc_paths(key, ctx, short_in, long_in, mut xof_out))
+    Ok(())
+}

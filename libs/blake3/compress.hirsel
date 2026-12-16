@@ -1,0 +1,287 @@
+const IV0: u32 = 0x6a09e667
+
+const IV1: u32 = 0xbb67ae85
+
+const IV2: u32 = 0x3c6ef372
+
+const IV3: u32 = 0xa54ff53a
+
+const IV4: u32 = 0x510e527f
+
+const IV5: u32 = 0x9b05688c
+
+const IV6: u32 = 0x1f83d9ab
+
+const IV7: u32 = 0x5be0cd19
+
+const IV: Inline[u32, 8] = [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7]
+
+const FLAG_CHUNK_START: u8 = 1
+
+const FLAG_CHUNK_END: u8 = 2
+
+const FLAG_PARENT: u8 = 4
+
+const FLAG_ROOT: u8 = 8
+
+const FLAG_KEYED_HASH: u8 = 16
+
+const FLAG_DERIVE_KEY_CONTEXT: u8 = 32
+
+const FLAG_DERIVE_KEY_MATERIAL: u8 = 64
+
+fn g(mut a: u32, mut b: u32, mut c: u32, mut d: u32, mx: u32, my: u32) noalloc {
+    a = int.wrapping_add(int.wrapping_add(a, b), mx)
+    d = int.rotate_right(d ^ a, 16)
+    c = int.wrapping_add(c, d)
+    b = int.rotate_right(b ^ c, 12)
+    a = int.wrapping_add(int.wrapping_add(a, b), my)
+    d = int.rotate_right(d ^ a, 8)
+    c = int.wrapping_add(c, d)
+    b = int.rotate_right(b ^ c, 7)
+}
+
+fn compress_words(
+    cv: Inline[u32, 8],
+    m: Inline[u32, 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> Inline[u32, 16] noalloc {
+    let mut v0 = cv[0]
+    let mut v1 = cv[1]
+    let mut v2 = cv[2]
+    let mut v3 = cv[3]
+    let mut v4 = cv[4]
+    let mut v5 = cv[5]
+    let mut v6 = cv[6]
+    let mut v7 = cv[7]
+    let mut v8 = IV0
+    let mut v9 = IV1
+    let mut v10 = IV2
+    let mut v11 = IV3
+    let mut v12: u32 = int.truncate(counter)
+    let mut v13: u32 = int.truncate(counter >> 32)
+    let mut v14 = block_len
+    let mut v15 = flags
+
+    let m0 = m[0]
+    let m1 = m[1]
+    let m2 = m[2]
+    let m3 = m[3]
+    let m4 = m[4]
+    let m5 = m[5]
+    let m6 = m[6]
+    let m7 = m[7]
+    let m8 = m[8]
+    let m9 = m[9]
+    let m10 = m[10]
+    let m11 = m[11]
+    let m12 = m[12]
+    let m13 = m[13]
+    let m14 = m[14]
+    let m15 = m[15]
+
+    g(mut v0, mut v4, mut v8, mut v12, m0, m1)
+    g(mut v1, mut v5, mut v9, mut v13, m2, m3)
+    g(mut v2, mut v6, mut v10, mut v14, m4, m5)
+    g(mut v3, mut v7, mut v11, mut v15, m6, m7)
+    g(mut v0, mut v5, mut v10, mut v15, m8, m9)
+    g(mut v1, mut v6, mut v11, mut v12, m10, m11)
+    g(mut v2, mut v7, mut v8, mut v13, m12, m13)
+    g(mut v3, mut v4, mut v9, mut v14, m14, m15)
+
+    g(mut v0, mut v4, mut v8, mut v12, m2, m6)
+    g(mut v1, mut v5, mut v9, mut v13, m3, m10)
+    g(mut v2, mut v6, mut v10, mut v14, m7, m0)
+    g(mut v3, mut v7, mut v11, mut v15, m4, m13)
+    g(mut v0, mut v5, mut v10, mut v15, m1, m11)
+    g(mut v1, mut v6, mut v11, mut v12, m12, m5)
+    g(mut v2, mut v7, mut v8, mut v13, m9, m14)
+    g(mut v3, mut v4, mut v9, mut v14, m15, m8)
+
+    g(mut v0, mut v4, mut v8, mut v12, m3, m4)
+    g(mut v1, mut v5, mut v9, mut v13, m10, m12)
+    g(mut v2, mut v6, mut v10, mut v14, m13, m2)
+    g(mut v3, mut v7, mut v11, mut v15, m7, m14)
+    g(mut v0, mut v5, mut v10, mut v15, m6, m5)
+    g(mut v1, mut v6, mut v11, mut v12, m9, m0)
+    g(mut v2, mut v7, mut v8, mut v13, m11, m15)
+    g(mut v3, mut v4, mut v9, mut v14, m8, m1)
+
+    g(mut v0, mut v4, mut v8, mut v12, m10, m7)
+    g(mut v1, mut v5, mut v9, mut v13, m12, m9)
+    g(mut v2, mut v6, mut v10, mut v14, m14, m3)
+    g(mut v3, mut v7, mut v11, mut v15, m13, m15)
+    g(mut v0, mut v5, mut v10, mut v15, m4, m0)
+    g(mut v1, mut v6, mut v11, mut v12, m11, m2)
+    g(mut v2, mut v7, mut v8, mut v13, m5, m8)
+    g(mut v3, mut v4, mut v9, mut v14, m1, m6)
+
+    g(mut v0, mut v4, mut v8, mut v12, m12, m13)
+    g(mut v1, mut v5, mut v9, mut v13, m9, m11)
+    g(mut v2, mut v6, mut v10, mut v14, m15, m10)
+    g(mut v3, mut v7, mut v11, mut v15, m14, m8)
+    g(mut v0, mut v5, mut v10, mut v15, m7, m2)
+    g(mut v1, mut v6, mut v11, mut v12, m5, m3)
+    g(mut v2, mut v7, mut v8, mut v13, m0, m1)
+    g(mut v3, mut v4, mut v9, mut v14, m6, m4)
+
+    g(mut v0, mut v4, mut v8, mut v12, m9, m14)
+    g(mut v1, mut v5, mut v9, mut v13, m11, m5)
+    g(mut v2, mut v6, mut v10, mut v14, m8, m12)
+    g(mut v3, mut v7, mut v11, mut v15, m15, m1)
+    g(mut v0, mut v5, mut v10, mut v15, m13, m3)
+    g(mut v1, mut v6, mut v11, mut v12, m0, m10)
+    g(mut v2, mut v7, mut v8, mut v13, m2, m6)
+    g(mut v3, mut v4, mut v9, mut v14, m4, m7)
+
+    g(mut v0, mut v4, mut v8, mut v12, m11, m15)
+    g(mut v1, mut v5, mut v9, mut v13, m5, m0)
+    g(mut v2, mut v6, mut v10, mut v14, m1, m9)
+    g(mut v3, mut v7, mut v11, mut v15, m8, m6)
+    g(mut v0, mut v5, mut v10, mut v15, m14, m10)
+    g(mut v1, mut v6, mut v11, mut v12, m2, m12)
+    g(mut v2, mut v7, mut v8, mut v13, m3, m4)
+    g(mut v3, mut v4, mut v9, mut v14, m7, m13)
+
+    [
+        v0 ^ v8,
+        v1 ^ v9,
+        v2 ^ v10,
+        v3 ^ v11,
+        v4 ^ v12,
+        v5 ^ v13,
+        v6 ^ v14,
+        v7 ^ v15,
+        v8 ^ cv[0],
+        v9 ^ cv[1],
+        v10 ^ cv[2],
+        v11 ^ cv[3],
+        v12 ^ cv[4],
+        v13 ^ cv[5],
+        v14 ^ cv[6],
+        v15 ^ cv[7],
+    ]
+}
+
+fn compress_cv(
+    cv: Inline[u32, 8],
+    m: Inline[u32, 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> Inline[u32, 8] noalloc {
+    let out = compress_words(cv, m, counter, block_len, flags)
+    [out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]]
+}
+
+fn words_from_inline_block(block: Inline[u8, 64]) -> Inline[u32, 16] noalloc {
+    [
+        inline.word_le(block, 0),
+        inline.word_le(block, 4),
+        inline.word_le(block, 8),
+        inline.word_le(block, 12),
+        inline.word_le(block, 16),
+        inline.word_le(block, 20),
+        inline.word_le(block, 24),
+        inline.word_le(block, 28),
+        inline.word_le(block, 32),
+        inline.word_le(block, 36),
+        inline.word_le(block, 40),
+        inline.word_le(block, 44),
+        inline.word_le(block, 48),
+        inline.word_le(block, 52),
+        inline.word_le(block, 56),
+        inline.word_le(block, 60),
+    ]
+}
+
+fn words_from_bytes_block(b: Bytes, at: u64) -> Inline[u32, 16] noalloc {
+    [
+        list.word_le(b, at),
+        list.word_le(b, at + 4),
+        list.word_le(b, at + 8),
+        list.word_le(b, at + 12),
+        list.word_le(b, at + 16),
+        list.word_le(b, at + 20),
+        list.word_le(b, at + 24),
+        list.word_le(b, at + 28),
+        list.word_le(b, at + 32),
+        list.word_le(b, at + 36),
+        list.word_le(b, at + 40),
+        list.word_le(b, at + 44),
+        list.word_le(b, at + 48),
+        list.word_le(b, at + 52),
+        list.word_le(b, at + 56),
+        list.word_le(b, at + 60),
+    ]
+}
+
+fn words_from_key(key: Inline[u8, 32]) -> Inline[u32, 8] noalloc {
+    [
+        inline.word_le(key, 0),
+        inline.word_le(key, 4),
+        inline.word_le(key, 8),
+        inline.word_le(key, 12),
+        inline.word_le(key, 16),
+        inline.word_le(key, 20),
+        inline.word_le(key, 24),
+        inline.word_le(key, 28),
+    ]
+}
+
+fn words_to_inline_digest(w: Inline[u32, 8]) -> Inline[u8, 32] noalloc {
+    let mut out: Inline[u8, 32] = [0; 32]
+    inline.set_word_le(mut out, 0, w[0])
+    inline.set_word_le(mut out, 4, w[1])
+    inline.set_word_le(mut out, 8, w[2])
+    inline.set_word_le(mut out, 12, w[3])
+    inline.set_word_le(mut out, 16, w[4])
+    inline.set_word_le(mut out, 20, w[5])
+    inline.set_word_le(mut out, 24, w[6])
+    inline.set_word_le(mut out, 28, w[7])
+    out
+}
+
+fn words_to_inline_block(w: Inline[u32, 16]) -> Inline[u8, 64] noalloc {
+    let mut out: Inline[u8, 64] = [0; 64]
+    inline.set_word_le(mut out, 0, w[0])
+    inline.set_word_le(mut out, 4, w[1])
+    inline.set_word_le(mut out, 8, w[2])
+    inline.set_word_le(mut out, 12, w[3])
+    inline.set_word_le(mut out, 16, w[4])
+    inline.set_word_le(mut out, 20, w[5])
+    inline.set_word_le(mut out, 24, w[6])
+    inline.set_word_le(mut out, 28, w[7])
+    inline.set_word_le(mut out, 32, w[8])
+    inline.set_word_le(mut out, 36, w[9])
+    inline.set_word_le(mut out, 40, w[10])
+    inline.set_word_le(mut out, 44, w[11])
+    inline.set_word_le(mut out, 48, w[12])
+    inline.set_word_le(mut out, 52, w[13])
+    inline.set_word_le(mut out, 56, w[14])
+    inline.set_word_le(mut out, 60, w[15])
+    out
+}
+
+fn parent_block_words(left: Inline[u32, 8], right: Inline[u32, 8]) -> Inline[u32, 16] noalloc {
+    [
+        left[0],
+        left[1],
+        left[2],
+        left[3],
+        left[4],
+        left[5],
+        left[6],
+        left[7],
+        right[0],
+        right[1],
+        right[2],
+        right[3],
+        right[4],
+        right[5],
+        right[6],
+        right[7],
+    ]
+}

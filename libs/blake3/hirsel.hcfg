@@ -1,0 +1,22 @@
+pkg_v1.Package(
+    name: "hirsel.ai/blake3",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("Pure Hirsel BLAKE3 cryptographic hash, keyed hash, key derivation, and XOF."),
+    topics: Some(["blake3", "crypto", "hash", "kdf", "xof"]),
+    charge: ChargeV1,
+    sources: [
+        ("compress.hirsel", "blake3"),
+        ("blake3.hirsel", "blake3"),
+    ],
+    dependencies: [],
+    tests: Some(Tests(
+        sources: [
+            ("vectors.hirsel", "laws"),
+            ("laws.hirsel", "laws"),
+        ],
+        root_limit: Some(16777216),
+        grants: [],
+        runs: [],
+    )),
+)
