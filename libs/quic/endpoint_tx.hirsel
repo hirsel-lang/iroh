@@ -26,7 +26,7 @@ fn space_wants_send(
             return true
         }
         if level == 2 {
-            if done {
+            if done || (send && s.ping_owed) {
                 return true
             }
             if !s.hold_data && (list.len(st.datagrams) > 0 || has_pending_streams(st)) {
@@ -87,6 +87,7 @@ fn staged_connection(
     if !open_life(c) {
         return false
     }
+    keep_alive_due(mut c, now)
     let limit = packet_limit(c, mtu)
     let handle = c.handle
     let peer = c.peer
@@ -598,7 +599,7 @@ fn space_has_immediate_work(
         if s.probes > 0 || list.len(s.resend) > 0 || list.len(s.crypto_out) > s.crypto_committed {
             return true
         }
-        if kind == OneRtt && done {
+        if kind == OneRtt && (done || (can_send && s.ping_owed)) {
             return true
         }
     }

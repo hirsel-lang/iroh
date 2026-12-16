@@ -497,6 +497,7 @@ fn admit(
             }
             c.reset = reset_token(e.config.reset_key, c.local_id)
             c.handle = handle
+            c.keep_alive = e.keep_alive
             if retried {
                 c.retry_source = Some(clone(dcid))
             }

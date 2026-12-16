@@ -10,6 +10,10 @@ pub const ID_BYTES: u64 = 32
 /// The close carries no reason text.
 pub const REFUSED: u64 = 0x1d
 
+/// Nanoseconds without an arriving packet before a connection sends a keep-alive PING,
+/// the upstream heartbeat. An idle timeout under three times this shortens it to a third.
+pub const KEEP_ALIVE_NS: u64 = 5000000000
+
 pub type Error =
     Quic(quic.QuicError)
     | Net(NetError)
@@ -152,6 +156,7 @@ pub fn from_key_with(
         list.push(mut profiles, quic.ListenerProfile(identity: None, transport: clone(t)))
     }
     let mut q = quic.endpoint(r, endpoint_config(r, s)?, take profiles) ?=> Quic
+    quic.set_keep_alive(mut q, Some(KEEP_ALIVE_NS)) ?=> Quic
     if let Some(take k) = take serve_key {
         quic.listen_raw(mut q, alpn, public, take k) ?=> Quic
     }
@@ -218,6 +223,13 @@ fn endpoint_config(r: Random, s: Settings) -> Result[quic.EndpointConfig, Error]
             datagram_bytes: s.datagram_bytes,
         ),
     ))
+}
+
+/// Set the keep-alive interval for connections dialed or accepted from now on; None turns
+/// it off. Endpoints start with KEEP_ALIVE_NS. Zero refuses.
+pub fn keep_alive(mut e: Endpoint, interval_ns: Option[u64]) -> Result[(), Error] {
+    quic.set_keep_alive(mut e.q, interval_ns) ?=> Quic
+    Ok(())
 }
 
 /// This endpoint's ID: its 32-byte Ed25519 public key.

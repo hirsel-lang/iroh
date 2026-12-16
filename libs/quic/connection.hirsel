@@ -210,7 +210,9 @@ type Space {
     token: Bytes,
     key_phase: bool,
     challenge_out: Bytes,
-    hold_data: bool
+    hold_data: bool,
+    /// A keep-alive PING is owed: the next ack-eliciting packet of this space pays it.
+    ping_owed: bool
 }
 
 /// What an ack-eliciting packet carried that a loss or probe sends again.
@@ -271,6 +273,9 @@ pub opaque type Connection {
     life: Life,
     deadline: Option[u64],
     idle_rearmed: bool,
+    /// Keep-alive interval in nanoseconds, zero when off.
+    keep_alive: u64,
+    keep_alive_at: Option[u64],
     recovery: recovery.Recovery,
     wake: Option[u64],
     streams: Streams,
@@ -424,6 +429,8 @@ fn new_connection(
         life: Open,
         deadline: None,
         idle_rearmed: false,
+        keep_alive: 0,
+        keep_alive_at: None,
         recovery: take rec,
         wake: None,
         streams: no_streams(path.stream_tie_order),
@@ -483,20 +490,62 @@ fn three_pto(c: Connection) -> u64 noalloc {
 }
 
 fn refresh_idle(mut c: Connection, now: u64) {
+    let ms = negotiated_idle_ms(c)
+    c.deadline = if ms == 0 {
+        None
+    } else {
+        Some(deadline_after(now, order.max(three_pto(c), order.min(ms, 18446744073709) * 1000000)))
+    }
+}
+
+/// The idle timeout both sides agreed in milliseconds (RFC 9000 §10.1), zero for none.
+fn negotiated_idle_ms(c: Connection) -> u64 {
     let local: u64 = int.widen(c.transport.max_idle_ms)
     let peer = match c.params {
         Some(p) => p.max_idle_ms,
         None => 0,
     }
-    let ms = if local == 0 || peer == 0 {
+    if local == 0 || peer == 0 {
         order.max(local, peer)
     } else {
         order.min(local, peer)
     }
-    c.deadline = if ms == 0 {
+}
+
+/// The wait before a keep-alive PING: the configured interval, or a third of a shorter
+/// negotiated idle timeout so a lost PING still leaves a probe time to land.
+fn keep_alive_interval(c: Connection) -> u64 {
+    let ms = negotiated_idle_ms(c)
+    if ms == 0 {
+        return c.keep_alive
+    }
+    let third = order.max(order.min(ms, 18446744073709) * 1000000 / 3, 1)
+    order.min(c.keep_alive, third)
+}
+
+/// An authenticated packet arrived: the path is live, so the keep-alive restarts and any
+/// owed PING is no longer needed. Only a confirmed, open connection keeps alive.
+fn rearm_keep_alive(mut c: Connection, now: u64) {
+    c.application.ping_owed = false
+    c.keep_alive_at = if c.keep_alive == 0 || !open_life(c) || !recovery.confirmed(c.recovery) {
         None
     } else {
-        Some(deadline_after(now, order.max(three_pto(c), order.min(ms, 18446744073709) * 1000000)))
+        Some(deadline_after(now, keep_alive_interval(c)))
+    }
+}
+
+/// The keep-alive is due: owe one PING. It waits for congestion window and pacer room like
+/// other new data, and any ack-eliciting 1-RTT packet sent first pays it.
+fn keep_alive_due(mut c: Connection, now: u64) {
+    let Some(at) = c.keep_alive_at else {
+        return
+    }
+    if at > now {
+        return
+    }
+    c.keep_alive_at = None
+    if open_life(c) {
+        c.application.ping_owed = true
     }
 }
 

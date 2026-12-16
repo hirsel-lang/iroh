@@ -75,6 +75,7 @@ fn new_space(ranges: u64) -> Result[Space, Capacity] {
         key_phase: false,
         challenge_out: b"",
         hold_data: false,
+        ping_owed: false,
     ))
 }
 
@@ -138,6 +139,7 @@ fn discard(mut s: Space) {
     s.key_phase = false
     s.challenge_out = b""
     s.hold_data = false
+    s.ping_owed = false
 }
 
 fn covers(ranges: List[codec.AckRange], low: u64, high: u64) -> bool noalloc {

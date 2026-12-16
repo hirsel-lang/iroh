@@ -1,5 +1,6 @@
-// The upstream echo exchange between two Hirsel endpoints over real loopback UDP, and the
-// refusals that must stop it before any application delivery.
+// The upstream echo exchange between two Hirsel endpoints over real loopback UDP, the
+// refusals that must stop it before any application delivery, and keep-alive holding idle
+// connections open until a peer stops answering.
 
 const MESSAGE: String = "Hello, world!"
 
@@ -205,4 +206,176 @@ fn dial_to_wrong_key_never_connects(n: Net, clock: Clock, r: Random) waits {
     }
     assert(ended)
     assert(iroh.connections(client.e) == 0 && iroh.connections(server.e) == 0)
+}
+
+const KEEP_ALPN: String = "hirsel/keep-alive-law/1"
+
+/// Transport settings with a 600 ms idle timeout, which shortens the 5 s heartbeat to 200 ms.
+fn short_idle() -> iroh.Settings {
+    let mut s = iroh.defaults()
+    s.max_idle_ms = 600
+    take s
+}
+
+/// bug: An iroh endpoint lets an idle admitted connection time out though keep-alive is
+/// on by default, or a connection where neither side keeps alive outlives its idle timeout.
+/// oracle: RFC 9000 §10.1 idle timeout of 600 ms on both sides; the hub and peer 1 turned
+/// keep-alive off, peer 0 kept the default, and one side keeping alive suffices.
+@test
+fn default_keep_alive_outlives_the_idle_timeout(r: Random) {
+    let mut h = hub(result.unwrap(iroh.create_with(r, KEEP_ALPN, short_idle())), 4100)
+    result.unwrap(iroh.keep_alive(mut h.e, None))
+    for i in 0u64 .. 2 {
+        let mut p = result.unwrap(iroh.create_with(r, KEEP_ALPN, short_idle()))
+        if i == 1 {
+            result.unwrap(iroh.keep_alive(mut p, None))
+        }
+        result.unwrap(iroh.allow(mut h.e, iroh.id(p)))
+        let _ = join(mut h, take p, int.narrow(4101 + i))
+    }
+    for i in 0u64 .. 2 {
+        let to = h.addr
+        let id = iroh.id(h.e)
+        let _ = result.unwrap(iroh.dial(mut h.peers[i].e, h.now, to, id))
+    }
+    let mut hub_conns: List[quic.ConnectionHandle] = list.new()
+    for _ in 0u64 .. 200 {
+        round(mut h)
+        for ev in h.events {
+            if let Connected(c: c, ..) = ev {
+                list.push(mut hub_conns, c)
+            }
+        }
+        list.clear(mut h.events)
+        if list.len(hub_conns) == 2 {
+            break
+        }
+    }
+    assert(list.len(hub_conns) == 2)
+    let kept = option.unwrap(connected_handle(h.peers[0].events))
+    let lapsed = option.unwrap(connected_handle(h.peers[1].events))
+    let start = h.now
+    let mut rounds = 0u64
+    let mut hub_closed: List[quic.ConnectionHandle] = list.new()
+    while h.now < start + 3 * SECOND {
+        round(mut h)
+        rounds += 1
+        for ev in h.events {
+            if let Closed(c, Idle) = ev {
+                list.push(mut hub_closed, c)
+            }
+        }
+        list.clear(mut h.events)
+    }
+    if let Some(_) = closed_reason(h.peers[0].events, kept) {
+        fail("the peer keeping alive lost its connection while idle")
+    }
+    match closed_reason(h.peers[1].events, lapsed) {
+        Some(Idle) => (),
+        _ => fail("a connection neither side kept alive outlived its idle timeout"),
+    }
+    if list.len(hub_closed) != 1 || iroh.connections(h.e) != 1 {
+        fail("the hub did not keep exactly the kept-alive connection")
+    }
+    // About one PING and its ACK every 200 ms, not a spinning timer.
+    if rounds > 200 {
+        fail("the idle endpoints spun instead of sleeping until the heartbeat")
+    }
+    // The kept connection still carries data after five idle timeouts.
+    result.unwrap(iroh.send_datagram(mut h.peers[0].e, kept, b"still here"))
+    let mut got = false
+    for _ in 0u64 .. 50 {
+        round(mut h)
+        for ev in h.events {
+            if let Datagram(data: data, ..) = ev {
+                got = got || quic.payload_bytes(data) == b"still here"
+            }
+        }
+        list.clear(mut h.events)
+        if got {
+            break
+        }
+    }
+    assert(got)
+}
+
+/// bug: Over real UDP, an idle admitted connection times out under the default keep-alive,
+/// or keep-alive holds the connection open after its peer stops answering.
+/// oracle: RFC 9000 §10.1 with a 600 ms idle timeout on both ends: two idle seconds outlast
+/// it three times, and once the server is no longer driven nothing reaches the client, so
+/// its idle timer must end the connection.
+@test
+fn keep_alive_over_udp_until_the_peer_stops(n: Net, clock: Clock, r: Random) waits {
+    let (server_sock, server_addr) = bind(n, false)
+    let (client_sock, client_addr) = bind(n, false)
+    let mut server = Side(
+        e: result.unwrap(iroh.create_with(r, KEEP_ALPN, short_idle())),
+        sock: take server_sock,
+        addr: server_addr,
+        events: list.new(),
+    )
+    let mut client = Side(
+        e: result.unwrap(iroh.create_with(r, KEEP_ALPN, short_idle())),
+        sock: take client_sock,
+        addr: client_addr,
+        events: list.new(),
+    )
+    result.unwrap(iroh.allow(mut server.e, iroh.id(client.e)))
+    let c = result
+        .unwrap(iroh.dial(mut client.e, host.mono_ns(clock), server.addr, iroh.id(server.e)))
+    let mut up = false
+    let deadline = host.mono_ns(clock) + 10 * SECOND
+    while host.mono_ns(clock) < deadline && !up {
+        drive_both(mut client, mut server, clock)
+        if let Some(_) = connected_handle(client.events) {
+            up = list.len(server.events) > 0
+        }
+    }
+    assert(up)
+    list.clear(mut client.events)
+    list.clear(mut server.events)
+    let idle_until = host.mono_ns(clock) + 2 * SECOND
+    while host.mono_ns(clock) < idle_until {
+        drive_both(mut client, mut server, clock)
+        for ev in client.events {
+            if let Closed(..) = ev {
+                fail("the idle connection closed under keep-alive")
+            }
+        }
+        for ev in server.events {
+            if let Closed(..) = ev {
+                fail("the server closed an idle connection its peer kept alive")
+            }
+        }
+        list.clear(mut client.events)
+        list.clear(mut server.events)
+    }
+    assert(iroh.connections(client.e) == 1 && iroh.connections(server.e) == 1)
+    // The server stops: the client's PINGs go unanswered.
+    let stopped = host.mono_ns(clock)
+    let mut seen: Option[quic.CloseReason] = None
+    while host.mono_ns(clock) < stopped + 5 * SECOND {
+        let now = host.mono_ns(clock)
+        result
+            .unwrap(iroh.drive(
+            mut client.e,
+            clock,
+            mut client.sock,
+            mut client.events,
+            now + 10 * MS,
+        ))
+        if let Some(reason) = closed_reason(client.events, c) {
+            seen = Some(reason)
+            break
+        }
+    }
+    match seen {
+        Some(Idle) => (),
+        _ => fail("keep-alive held the connection open after its peer stopped"),
+    }
+    // Last arrival at most 200 ms before the stop, then one PING and the 600 ms timeout.
+    if host.mono_ns(clock) - stopped > 2 * SECOND {
+        fail("the client outlived its idle timeout by far")
+    }
+    assert(iroh.connections(client.e) == 0)
 }

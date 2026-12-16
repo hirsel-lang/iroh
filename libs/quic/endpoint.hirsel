@@ -167,6 +167,8 @@ pub opaque type Endpoint {
     issuer: CidIssuer,
     config: EndpointConfig,
     address_token_life: Option[u64],
+    /// Keep-alive interval in nanoseconds given to new connections, zero when off.
+    keep_alive: u64,
     tickets: Option[handshake.TicketServer],
     profiles: List[Listener],
     listen_idle_ms: u32,
@@ -318,6 +320,7 @@ pub fn endpoint(
         issuer: take issuer,
         config: take c,
         address_token_life: None,
+        keep_alive: 0,
         tickets: None,
         profiles: take served,
         listen_idle_ms: idle,
@@ -484,6 +487,9 @@ fn wake_deadline(c: Connection) -> Option[u64] {
     first = earliest(first, c.application.ack_due)
     first = earliest(first, c.datagram_due)
     first = earliest(first, c.release_due)
+    if open_life(c) {
+        first = earliest(first, c.keep_alive_at)
+    }
     first
 }
 
@@ -784,6 +790,7 @@ fn dial(
     if payload_room(Initial, c.peer_id, c.local_id, incoming_token, 1200) <= 17 {
         return Error(Config)
     }
+    c.keep_alive = e.keep_alive
     c.initial.token = take incoming_token
     if let None = raw {
         c.server_name = Some(clone(name))
@@ -856,6 +863,19 @@ pub fn set_address_token_life(mut e: Endpoint, life_ns: Option[u64]) -> Result[(
         return Error(Config)
     }
     e.address_token_life = life_ns
+    Ok(())
+}
+
+/// Send a PING on connections this endpoint opens or accepts from now on when no packet
+/// has arrived for `interval_ns` since their handshake was confirmed, so an idle peer
+/// and the path between stay live. A negotiated idle timeout shorter than three
+/// intervals shortens the wait to a third of it. The default is off. Zero refuses.
+pub fn set_keep_alive(mut e: Endpoint, interval_ns: Option[u64]) -> Result[(), QuicError] {
+    e.keep_alive = match interval_ns {
+        Some(0) => return Error(Config),
+        Some(ns) => ns,
+        None => 0,
+    }
     Ok(())
 }
 
