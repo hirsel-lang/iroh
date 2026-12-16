@@ -1,0 +1,19 @@
+# iroh for Hirsel
+
+A native Hirsel endpoint for applications that know a peer's public key and have a route to it. The wire target is iroh 1.7.0. This workspace is under development. Compatibility with stock peers and performance relative to Rust remain unqualified.
+
+## Direct connections
+
+The endpoint ID is the peer's 32-byte Ed25519 public key. Exchange it through a trusted channel. An address tells the dialer where to send packets. The expected ID tells it whose proof to accept. On the listening side, grant an ID access to the chosen application protocol before exchanging data. Keep resource-specific checks such as permission to read an object in the application.
+
+The initial profile uses one UTF-8 application protocol per endpoint, QUIC v1 and mutual TLS 1.3 raw public keys. It requires X25519MLKEM768 with AES-256-GCM/SHA384. This limits interoperability to peers that support the hybrid exchange. Full handshakes avoid an early-data replay policy. There is no implicit public discovery service.
+
+For an echo, agree on `iroh-example/echo/0`. The client writes `Hello, world!` and finishes the stream's send side. The server echoes the request through EOF and finishes its send side. The client must receive the entire response and EOF before closing. Continue driving the endpoint so the close can leave the socket.
+
+## Tests and benchmarks
+
+Use a Hirsel 0.6 development kit with the standard library and workspace support. The [workspace manifest](hirsel.hcfg) lists integrated members. To discover the available test definitions, run `hirsel test --workspace --list`. Run a package with `hirsel test DIR` or select a specific definition with `hirsel test --workspace --exact DEFINITION`. A listing shows coverage available to run. Check executed test bodies and exit status separately.
+
+The benchmark protocol uses `n0/iroh-bench/0`. Compare identical upload and download lengths, stream concurrency, crypto, MTU, flow control, CPU allocation and network conditions. Keep cold connection establishment separate from warm transfers. Report receiver-verified bytes, elapsed time and CPU cost together. A local two-endpoint run exercises the driver. Speed comparisons require a separately measured reference endpoint.
+
+See [third-party notices](NOTICES.md) for the source revisions and license terms.
