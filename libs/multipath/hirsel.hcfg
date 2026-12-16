@@ -9,6 +9,9 @@ pkg_v1.Package(
         ("types.hirsel", "multipath"),
         ("params.hirsel", "multipath"),
         ("frames.hirsel", "multipath"),
+        ("cid_queue.hirsel", "multipath"),
+        ("path_set.hirsel", "multipath"),
+        ("registry.hirsel", "multipath"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
@@ -16,6 +19,7 @@ pkg_v1.Package(
     tests: Some(Tests(
         sources: [
             ("laws.hirsel", "laws"),
+            ("registry_laws.hirsel", "laws"),
         ],
         root_limit: Some(16777216),
         grants: [],

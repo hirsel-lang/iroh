@@ -1,0 +1,405 @@
+pub const CID_QUEUE_LEN: u64 = 5
+
+pub const MIN_CID_LIMIT: u64 = 2
+
+pub const MAX_REMOTE_CID_WINDOW: u64 = 8
+
+pub const MAX_LOCAL_CID_LIMIT: u64 = 12
+
+/// Compact inline connection ID (1..=20 bytes) suitable as a hash key without heap allocation.
+pub type CidKey: key {
+    len: u8,
+    octets: Inline[u8, 20],
+}
+
+/// Compact inline stateless reset token (16 bytes).
+pub type ResetToken: key {
+    octets: Inline[u8, 16],
+}
+
+pub type RemoteCidEntry: key {
+    cid: CidKey,
+    reset_token: Option[ResetToken],
+}
+
+pub type ActiveRemoteCid: key {
+    sequence: u64,
+    cid: CidKey,
+    reset_token: Option[ResetToken],
+}
+
+/// Range [start_seq, end_seq) of remote CID sequence numbers to retire after a switch or
+/// retire_prior_to advance, together with the newly active CID and its reset token.
+pub type RemoteCidRetired: key {
+    start_seq: u64,
+    end_seq: u64,
+    active: ActiveRemoteCid,
+}
+
+pub type RemoteCidInsertError: key =
+    CidAlreadyRetired
+    | CidExceedsLimit
+    | CidConflict
+    | CidInvalidWindow
+
+/// Fixed-capacity sliding window of peer-issued connection IDs for a single path.
+pub type RemoteCidQueue: key {
+    slots: Inline[Option[RemoteCidEntry], 8],
+    window_len: u64,
+    cursor: u64,
+    offset: u64,
+    cursor_reserved: u64,
+}
+
+pub fn cid_key_len(k: CidKey) -> u64 noalloc {
+    int.widen(k.len)
+}
+
+pub fn cid_key_from_slice(input: Bytes, at: u64, len: u64) -> Result[CidKey, WireError] noalloc {
+    if at > list.len(input) || len > list.len(input) - at {
+        return Error(Bounds)
+    }
+    if len == 0 {
+        return Error(ZeroLengthCidWithMultipath)
+    }
+    if len > MAX_CID_LEN {
+        return Error(InvalidValue)
+    }
+    let mut octets: Inline[u8, 20] = [0; 20]
+    for i in 0u64 .. len {
+        octets[i] = input[at + i]
+    }
+    Ok(CidKey(len: int.narrow(len), octets: octets))
+}
+
+pub fn cid_key_from_bytes(cid: Bytes) -> Result[CidKey, WireError] noalloc {
+    cid_key_from_slice(cid, 0, list.len(cid))
+}
+
+pub fn cid_key_to_bytes(k: CidKey) -> Result[Bytes, WireError] {
+    let n: u64 = int.widen(k.len)
+    if n == 0 || n > MAX_CID_LEN {
+        return Error(InvalidValue)
+    }
+    let mut out: Bytes = list.new()
+    reserve_bytes(mut out, n)?
+    for i in 0u64 .. n {
+        list.push(mut out, k.octets[i])
+    }
+    Ok(take out)
+}
+
+pub fn cid_key_equals_slice(k: CidKey, input: Bytes, at: u64, len: u64) -> bool noalloc {
+    if int.widen(k.len) != len || at > list.len(input) || len > list.len(input) - at {
+        return false
+    }
+    for i in 0u64 .. len {
+        if k.octets[i] != input[at + i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn reset_token_from_slice(input: Bytes, at: u64) -> Result[ResetToken, WireError] noalloc {
+    if at > list.len(input) || RESET_TOKEN_LEN > list.len(input) - at {
+        return Error(Bounds)
+    }
+    let mut octets: Inline[u8, 16] = [0; 16]
+    for i in 0u64 .. RESET_TOKEN_LEN {
+        octets[i] = input[at + i]
+    }
+    Ok(ResetToken(octets: octets))
+}
+
+pub fn reset_token_from_bytes(tok: Bytes) -> Result[ResetToken, WireError] noalloc {
+    if list.len(tok) != RESET_TOKEN_LEN {
+        return Error(InvalidValue)
+    }
+    reset_token_from_slice(tok, 0)
+}
+
+pub fn reset_token_to_bytes(tok: ResetToken) -> Result[Bytes, WireError] {
+    let mut out: Bytes = list.new()
+    reserve_bytes(mut out, RESET_TOKEN_LEN)?
+    for i in 0u64 .. RESET_TOKEN_LEN {
+        list.push(mut out, tok.octets[i])
+    }
+    Ok(take out)
+}
+
+fn zero_reset_token() -> ResetToken noalloc {
+    ResetToken(octets: [0; 16])
+}
+
+fn empty_remote_slots() -> Inline[Option[RemoteCidEntry], 8] noalloc {
+    [None, None, None, None, None, None, None, None]
+}
+
+pub fn remote_cid_queue_new(
+    initial_cid: CidKey,
+    initial_token: Option[ResetToken],
+    window_len: u64,
+) -> Result[RemoteCidQueue, RemoteCidInsertError] noalloc {
+    if window_len < MIN_CID_LIMIT || window_len > MAX_REMOTE_CID_WINDOW {
+        return Error(CidInvalidWindow)
+    }
+    let mut slots = empty_remote_slots()
+    slots[0] = Some(RemoteCidEntry(cid: initial_cid, reset_token: initial_token))
+    Ok(RemoteCidQueue(
+        slots: slots,
+        window_len: window_len,
+        cursor: 0,
+        offset: 0,
+        cursor_reserved: 0,
+    ))
+}
+
+fn remote_cid_queue_empty(window_len: u64) -> RemoteCidQueue noalloc {
+    RemoteCidQueue(
+        slots: empty_remote_slots(),
+        window_len: window_len,
+        cursor: 0,
+        offset: 0,
+        cursor_reserved: 0,
+    )
+}
+
+fn reserved_span(q: RemoteCidQueue) -> u64 noalloc {
+    if q.cursor_reserved >= q.cursor {
+        q.cursor_reserved - q.cursor
+    } else {
+        q.cursor_reserved + q.window_len - q.cursor
+    }
+}
+
+fn first_present_step(q: RemoteCidQueue, from: u64, limit: u64) -> Option[u64] noalloc {
+    let mut step = 0u64
+    while step < limit {
+        let idx = (from + step) % q.window_len
+        if q.slots[idx] != None {
+            return Some(step)
+        }
+        step += 1
+    }
+    None
+}
+
+/// Promotes cursor to the lowest present slot when sequence 0 was delayed on a non-zero path.
+/// Late arrivals below the promoted sequence are retired on receipt.
+pub fn remote_cid_promote_active(mut q: RemoteCidQueue) -> bool noalloc {
+    if q.slots[q.cursor] != None {
+        return false
+    }
+    let Some(step) = first_present_step(q, q.cursor, q.window_len) else {
+        return false
+    }
+    q.cursor = (q.cursor + step) % q.window_len
+    q.cursor_reserved = q.cursor
+    q.offset += step
+    true
+}
+
+pub fn remote_cid_active(q: RemoteCidQueue) -> Option[ActiveRemoteCid] noalloc {
+    let Some(step) = first_present_step(q, q.cursor, q.window_len) else {
+        return None
+    }
+    let idx = (q.cursor + step) % q.window_len
+    let Some(entry) = q.slots[idx] else {
+        return None
+    }
+    Some(ActiveRemoteCid(sequence: q.offset + step, cid: entry.cid, reset_token: entry.reset_token))
+}
+
+pub fn remote_cid_active_seq(q: RemoteCidQueue) -> Option[u64] noalloc {
+    match remote_cid_active(q) {
+        Some(a) => Some(a.sequence),
+        None => None,
+    }
+}
+
+/// Replaces sequence 0's CID before any rotation has occurred (initial handshake CID update).
+pub fn remote_cid_update_initial(mut q: RemoteCidQueue, cid: CidKey) -> bool noalloc {
+    if q.offset != 0 {
+        return false
+    }
+    let token = match q.slots[q.cursor] {
+        Some(entry) => entry.reset_token,
+        None => None,
+    }
+    q.slots[q.cursor] = Some(RemoteCidEntry(cid: cid, reset_token: token))
+    true
+}
+
+/// Number of unused remote CIDs (neither active nor reserved).
+pub fn remote_cid_remaining(q: RemoteCidQueue) -> u64 noalloc {
+    let base_step = match first_present_step(q, q.cursor, q.window_len) {
+        Some(s) => s,
+        None => return 0,
+    }
+    let reserved = reserved_span(q)
+    let start_step = if reserved > base_step {
+        reserved
+    } else {
+        base_step
+    }
+    let mut count = 0u64
+    let mut step = start_step + 1
+    while step < q.window_len {
+        let idx = (q.cursor + step) % q.window_len
+        if q.slots[idx] != None {
+            count += 1
+        }
+        step += 1
+    }
+    count
+}
+
+/// Reserves the next unused remote CID for probing without switching the active CID.
+pub fn remote_cid_next_reserved(mut q: RemoteCidQueue) -> Option[CidKey] noalloc {
+    let _ = remote_cid_promote_active(mut q)
+    let reserved = reserved_span(q)
+    let mut step = 1u64
+    while step < q.window_len - reserved {
+        let idx = (q.cursor_reserved + step) % q.window_len
+        if let Some(entry) = q.slots[idx] {
+            q.cursor_reserved = idx
+            return Some(entry.cid)
+        }
+        step += 1
+    }
+    None
+}
+
+/// Advances to the next unused remote CID, returning the new active CID and the
+/// half-open sequence range [start_seq, end_seq) to retire.
+pub fn remote_cid_next(mut q: RemoteCidQueue) -> Option[RemoteCidRetired] noalloc {
+    let _ = remote_cid_promote_active(mut q)
+    let reserved = reserved_span(q)
+    let mut found_step: Option[u64] = None
+    let mut found_entry: Option[RemoteCidEntry] = None
+    let mut step = 1u64
+    while step < q.window_len - reserved {
+        let idx = (q.cursor_reserved + step) % q.window_len
+        if let Some(entry) = q.slots[idx] {
+            found_step = Some(step)
+            found_entry = Some(entry)
+            break
+        }
+        step += 1
+    }
+    let Some(adv) = found_step else {
+        return None
+    }
+    let Some(entry) = found_entry else {
+        return None
+    }
+    let mut j = 0u64
+    while j <= reserved {
+        q.slots[(q.cursor + j) % q.window_len] = None
+        j += 1
+    }
+    let orig_offset = q.offset
+    q.offset += adv + reserved
+    q.cursor = (q.cursor_reserved + adv) % q.window_len
+    q.cursor_reserved = q.cursor
+    Some(RemoteCidRetired(
+        start_seq: orig_offset,
+        end_seq: q.offset,
+        active: ActiveRemoteCid(sequence: q.offset, cid: entry.cid, reset_token: entry.reset_token),
+    ))
+}
+
+/// Inserts a peer-issued CID into the sliding window.
+/// Rejects conflicting duplicates, out-of-window sequence gaps, and already-retired sequences.
+/// Returns Some(RemoteCidRetired) when retire_prior_to retired the previously active CID.
+pub fn remote_cid_insert(
+    mut q: RemoteCidQueue,
+    sequence: u64,
+    retire_prior_to: u64,
+    cid: CidKey,
+    reset_token: ResetToken,
+) -> Result[Option[RemoteCidRetired], RemoteCidInsertError] noalloc {
+    if retire_prior_to > sequence {
+        return Error(CidInvalidWindow)
+    }
+    if sequence < q.offset {
+        return Error(CidAlreadyRetired)
+    }
+    let index = sequence - q.offset
+    let retired_count = if retire_prior_to > q.offset {
+        retire_prior_to - q.offset
+    } else {
+        0
+    }
+    if index - retired_count >= q.window_len {
+        return Error(CidExceedsLimit)
+    }
+    // Check surviving slots for conflicting CID/sequence/token reuse before mutating.
+    let mut s = 0u64
+    while s < q.window_len {
+        if s >= retired_count {
+            let slot_idx = (q.cursor + s) % q.window_len
+            if let Some(existing) = q.slots[slot_idx] {
+                if s == index {
+                    if existing.cid != cid {
+                        return Error(CidConflict)
+                    }
+                    if let Some(tok) = existing.reset_token {
+                        if tok != reset_token {
+                            return Error(CidConflict)
+                        }
+                    }
+                } else if existing.cid == cid {
+                    return Error(CidConflict)
+                }
+            }
+        }
+        s += 1
+    }
+    let clear_count = if retired_count < q.window_len {
+        retired_count
+    } else {
+        q.window_len
+    }
+    let mut c = 0u64
+    while c < clear_count {
+        q.slots[(q.cursor + c) % q.window_len] = None
+        c += 1
+    }
+    let target = (q.cursor + (index % q.window_len)) % q.window_len
+    q.slots[target] = Some(RemoteCidEntry(cid: cid, reset_token: Some(reset_token)))
+    if retired_count == 0 {
+        return Ok(None)
+    }
+    q.cursor = (q.cursor + (retired_count % q.window_len)) % q.window_len
+    let Some(step) = first_present_step(q, q.cursor, q.window_len) else {
+        return Error(CidInvalidWindow)
+    }
+    q.cursor = (q.cursor + step) % q.window_len
+    q.cursor_reserved = q.cursor
+    let orig_offset = q.offset
+    q.offset = retire_prior_to + step
+    let retire_cap = if orig_offset <= int.U64_MAX - q.window_len {
+        orig_offset + q.window_len
+    } else {
+        int.U64_MAX
+    }
+    let retire_end = if q.offset < retire_cap {
+        q.offset
+    } else {
+        retire_cap
+    }
+    let Some(active_entry) = q.slots[q.cursor] else {
+        return Error(CidInvalidWindow)
+    }
+    Ok(Some(RemoteCidRetired(
+        start_seq: orig_offset,
+        end_seq: retire_end,
+        active: ActiveRemoteCid(
+            sequence: q.offset,
+            cid: active_entry.cid,
+            reset_token: active_entry.reset_token,
+        ),
+    )))
+}

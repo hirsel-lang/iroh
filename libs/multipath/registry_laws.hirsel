@@ -1,0 +1,1780 @@
+fn make_cid_bytes(tag: u8, path_id: u32, seq: u64) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.push(mut b, tag)
+    let p_hi: u8 = int.narrow((path_id >> 8) & 0xff)
+    let p_lo: u8 = int.narrow(path_id & 0xff)
+    list.push(mut b, p_hi)
+    list.push(mut b, p_lo)
+    let s4: u8 = int.narrow((seq >> 32) & 0xff)
+    let s3: u8 = int.narrow((seq >> 24) & 0xff)
+    let s2: u8 = int.narrow((seq >> 16) & 0xff)
+    let s1: u8 = int.narrow((seq >> 8) & 0xff)
+    let s0: u8 = int.narrow(seq & 0xff)
+    list.push(mut b, s4)
+    list.push(mut b, s3)
+    list.push(mut b, s2)
+    list.push(mut b, s1)
+    list.push(mut b, s0)
+    take b
+}
+
+fn make_token_bytes(tag: u8, path_id: u32, seq: u64) -> Bytes {
+    let mut b: Bytes = list.new()
+    let tag64: u64 = int.widen(tag)
+    let pid64: u64 = int.widen(path_id)
+    for i in 0u64 .. 16 {
+        let v: u8 = int.narrow((tag64 + pid64 * 7 + seq * 13 + i) & 0xff)
+        list.push(mut b, v)
+    }
+    take b
+}
+
+fn make_cid_key(tag: u8, path_id: u32, seq: u64) -> multipath.CidKey {
+    result.unwrap(multipath.cid_key_from_bytes(make_cid_bytes(tag, path_id, seq)))
+}
+
+fn make_token(tag: u8, path_id: u32, seq: u64) -> multipath.ResetToken {
+    result.unwrap(multipath.reset_token_from_bytes(make_token_bytes(tag, path_id, seq)))
+}
+
+fn mp_negotiated(
+    role: multipath.Role,
+    local_paths: u32,
+    remote_paths: u32,
+) -> multipath.NegotiatedExtensions {
+    let local = multipath.config_params(local_paths, 0)
+    let remote = multipath.config_params(remote_paths, 0)
+    result.unwrap(multipath.negotiate(role, local, remote, 8, 8))
+}
+
+fn fulfill_all_cid_needs(
+    mut reg: multipath.PathCidRegistry,
+    tag: u8,
+    mut counter: u64,
+    now: u64,
+) -> u64 {
+    let mut supplied = 0u64
+    while true {
+        let Some(need) = multipath.next_cid_need(reg) else {
+            break
+        }
+        let mut i = 0u64
+        while i < need.count {
+            counter += 1
+            let cid = make_cid_bytes(tag, need.path_id, counter)
+            let tok = make_token_bytes(tag, need.path_id, counter)
+            match result.unwrap(multipath.supply_local_cid(mut reg, need.path_id, cid, tok, now)) {
+                SupplyQueued(..) => {
+                    supplied += 1
+                },
+                SupplyDiscardedAbandoned(
+                    ..,
+                ) => fail("unexpected abandoned discard while fulfilling"),
+            }
+            i += 1
+        }
+    }
+    supplied
+}
+
+type FrameStats {
+    max_path_id: u64,
+    paths_blocked: u64,
+    path_cids_blocked: u64,
+    path_new_cid: u64,
+    path_retire_cid: u64,
+}
+
+fn zero_stats() -> FrameStats {
+    FrameStats(
+        max_path_id: 0,
+        paths_blocked: 0,
+        path_cids_blocked: 0,
+        path_new_cid: 0,
+        path_retire_cid: 0,
+    )
+}
+
+fn record_sent_stats(mut stats: FrameStats, sent: List[multipath.SentControlFrame]) {
+    let n = list.len(sent)
+    for i in 0u64 .. n {
+        match sent[i] {
+            SentMaxPathId(..) => {
+                stats.max_path_id += 1
+            },
+            SentPathsBlocked(..) => {
+                stats.paths_blocked += 1
+            },
+            SentPathCidsBlocked(..) => {
+                stats.path_cids_blocked += 1
+            },
+            SentPathNewCid(..) => {
+                stats.path_new_cid += 1
+            },
+            SentPathRetireCid(..) => {
+                stats.path_retire_cid += 1
+            },
+        }
+    }
+}
+
+fn deliver_wire_to(mut receiver: multipath.PathCidRegistry, wire: Bytes) -> u64 {
+    let end = list.len(wire)
+    let mut at = 0u64
+    let mut frames = 0u64
+    while at < end {
+        let res = result.unwrap(multipath.on_recv_wire_frame(mut receiver, OneRtt, wire, at, end))
+        at += res.consumed
+        frames += 1
+    }
+    if at != end {
+        fail("wire buffer not completely consumed")
+    }
+    frames
+}
+
+fn ack_all_sent(mut sender: multipath.PathCidRegistry, sent: List[multipath.SentControlFrame]) {
+    let n = list.len(sent)
+    for i in 0u64 .. n {
+        multipath.on_control_frame_acked(mut sender, sent[i])
+    }
+}
+
+fn lose_all_sent(mut sender: multipath.PathCidRegistry, sent: List[multipath.SentControlFrame]) {
+    let n = list.len(sent)
+    for i in 0u64 .. n {
+        multipath.on_control_frame_lost(mut sender, sent[i])
+    }
+}
+
+fn pump_direction(
+    mut sender: multipath.PathCidRegistry,
+    sender_tag: u8,
+    mut sender_counter: u64,
+    mut sender_stats: FrameStats,
+    mut receiver: multipath.PathCidRegistry,
+    now: u64,
+) -> bool {
+    let _ = fulfill_all_cid_needs(mut sender, sender_tag, mut sender_counter, now)
+    if !multipath.has_pending_control_frames(sender) {
+        return false
+    }
+    let mut wire: Bytes = list.new()
+    let mut sent: List[multipath.SentControlFrame] = list.new()
+    let written = result
+        .unwrap(multipath.write_control_frames(mut sender, OneRtt, 4096, mut wire, mut sent))
+    if written == 0 {
+        return false
+    }
+    record_sent_stats(mut sender_stats, sent)
+    let _ = deliver_wire_to(mut receiver, wire)
+    ack_all_sent(mut sender, sent)
+    true
+}
+
+fn drive_pair(
+    mut client: multipath.PathCidRegistry,
+    mut client_counter: u64,
+    mut client_stats: FrameStats,
+    mut server: multipath.PathCidRegistry,
+    mut server_counter: u64,
+    mut server_stats: FrameStats,
+    now: u64,
+) {
+    let mut guard = 0u64
+    while guard < 64 {
+        let a = pump_direction(
+            mut client,
+            0xc1,
+            mut client_counter,
+            mut client_stats,
+            mut server,
+            now,
+        )
+        let b = pump_direction(
+            mut server,
+            0x5e,
+            mut server_counter,
+            mut server_stats,
+            mut client,
+            now,
+        )
+        if !a && !b {
+            return
+        }
+        guard += 1
+    }
+    fail("drive_pair did not converge")
+}
+
+@test
+fn remote_cid_queue_dense_sparse_wrap_and_retire() -> Result[(), ()] {
+    let init = make_cid_key(0xff, 0, 0)
+    // Invalid window bounds refuse explicitly.
+    if multipath.remote_cid_queue_new(init, None, 0) != Error(CidInvalidWindow) {
+        fail("window 0 must fail")
+    }
+    if multipath.remote_cid_queue_new(init, None, 1) != Error(CidInvalidWindow) {
+        fail("window 1 must fail")
+    }
+    if multipath.remote_cid_queue_new(init, None, 9) != Error(CidInvalidWindow) {
+        fail("window 9 must fail")
+    }
+
+    // always_valid + next_dense
+    let mut q = result.unwrap(multipath.remote_cid_queue_new(init, None, multipath.CID_QUEUE_LEN))
+    if multipath.remote_cid_next(mut q) != None {
+        fail("fresh queue must have no next CID")
+    }
+    let a0 = option.unwrap(multipath.remote_cid_active(q))
+    if a0.cid != init || a0.sequence != 0 {
+        fail("initial active CID mismatch")
+    }
+    for i in 1u64 .. multipath.CID_QUEUE_LEN {
+        if result
+            .unwrap(multipath.remote_cid_insert(
+            mut q,
+            i,
+            0,
+            make_cid_key(1, 0, i),
+            make_token(1, 0, i),
+        ))
+            != None {
+            fail("non-retiring insert must return None")
+        }
+    }
+    for i in 1u64 .. multipath.CID_QUEUE_LEN {
+        let ret = option.unwrap(multipath.remote_cid_next(mut q))
+        if multipath.remote_cid_active_seq(q) != Some(i) || ret.end_seq - ret.start_seq != 1 {
+            fail("dense next sequence mismatch")
+        }
+    }
+    if multipath.remote_cid_next(mut q) != None {
+        fail("exhausted dense queue must return None")
+    }
+
+    // next_sparse
+    let mut qs = result.unwrap(multipath.remote_cid_queue_new(init, None, multipath.CID_QUEUE_LEN))
+    let _ = result
+        .unwrap(multipath.remote_cid_insert(
+        mut qs,
+        2,
+        0,
+        make_cid_key(2, 0, 2),
+        make_token(2, 0, 2),
+    ))
+    let _ = result
+        .unwrap(multipath.remote_cid_insert(
+        mut qs,
+        4,
+        0,
+        make_cid_key(2, 0, 4),
+        make_token(2, 0, 4),
+    ))
+    let r1 = option.unwrap(multipath.remote_cid_next(mut qs))
+    if r1.start_seq != 0 || r1.end_seq != 2 || r1.active.sequence != 2 {
+        fail("sparse next step 1 mismatch")
+    }
+    let r2 = option.unwrap(multipath.remote_cid_next(mut qs))
+    if r2.start_seq != 2 || r2.end_seq != 4 || r2.active.sequence != 4 {
+        fail("sparse next step 2 mismatch")
+    }
+    if multipath.remote_cid_next(mut qs) != None {
+        fail("sparse queue should be empty")
+    }
+
+    // wrap
+    let mut qw = result.unwrap(multipath.remote_cid_queue_new(init, None, multipath.CID_QUEUE_LEN))
+    for i in 1u64 .. multipath.CID_QUEUE_LEN {
+        let _ = result
+            .unwrap(multipath.remote_cid_insert(
+            mut qw,
+            i,
+            0,
+            make_cid_key(3, 0, i),
+            make_token(3, 0, i),
+        ))
+    }
+    for _ in 1u64 .. (multipath.CID_QUEUE_LEN - 1) {
+        let _ = option.unwrap(multipath.remote_cid_next(mut qw))
+    }
+    for i in multipath.CID_QUEUE_LEN .. (multipath.CID_QUEUE_LEN + 3) {
+        let _ = result
+            .unwrap(multipath.remote_cid_insert(
+            mut qw,
+            i,
+            0,
+            make_cid_key(3, 0, i),
+            make_token(3, 0, i),
+        ))
+    }
+    for i in (multipath.CID_QUEUE_LEN - 1) .. (multipath.CID_QUEUE_LEN + 3) {
+        let _ = option.unwrap(multipath.remote_cid_next(mut qw))
+        if multipath.remote_cid_active_seq(qw) != Some(i) {
+            fail("wrap active_seq mismatch")
+        }
+    }
+    if multipath.remote_cid_next(mut qw) != None {
+        fail("wrap queue should be exhausted")
+    }
+
+    // retire_dense
+    let mut qd = result.unwrap(multipath.remote_cid_queue_new(init, None, multipath.CID_QUEUE_LEN))
+    for i in 1u64 .. multipath.CID_QUEUE_LEN {
+        let _ = result
+            .unwrap(multipath.remote_cid_insert(
+            mut qd,
+            i,
+            0,
+            make_cid_key(4, 0, i),
+            make_token(4, 0, i),
+        ))
+    }
+    let rd = option
+        .unwrap(result
+        .unwrap(multipath.remote_cid_insert(
+        mut qd,
+        4,
+        2,
+        make_cid_key(4, 0, 4),
+        make_token(4, 0, 4),
+    )))
+    if rd.start_seq != 0 || rd.end_seq != 2 || multipath.remote_cid_active_seq(qd) != Some(2) {
+        fail("retire_dense mismatch")
+    }
+    if result
+        .unwrap(multipath.remote_cid_insert(
+        mut qd,
+        4,
+        2,
+        make_cid_key(4, 0, 4),
+        make_token(4, 0, 4),
+    ))
+        != None {
+        fail("idempotent reinsert after retire_dense must return None")
+    }
+
+    // retire_sparse
+    let mut qsp = result.unwrap(multipath.remote_cid_queue_new(init, None, multipath.CID_QUEUE_LEN))
+    let _ = result
+        .unwrap(multipath.remote_cid_insert(
+        mut qsp,
+        2,
+        0,
+        make_cid_key(5, 0, 2),
+        make_token(5, 0, 2),
+    ))
+    let rsp = option
+        .unwrap(result
+        .unwrap(multipath.remote_cid_insert(
+        mut qsp,
+        3,
+        1,
+        make_cid_key(5, 0, 3),
+        make_token(5, 0, 3),
+    )))
+    if rsp.start_seq != 0 || rsp.end_seq != 2 || multipath.remote_cid_active_seq(qsp) != Some(2) {
+        fail("retire_sparse mismatch")
+    }
+
+    // retire_many (bounds retired range to window_len so retire queue cannot blow up)
+    let mut qm = result.unwrap(multipath.remote_cid_queue_new(init, None, multipath.CID_QUEUE_LEN))
+    let _ = result
+        .unwrap(multipath.remote_cid_insert(
+        mut qm,
+        2,
+        0,
+        make_cid_key(6, 0, 2),
+        make_token(6, 0, 2),
+    ))
+    let rm = option
+        .unwrap(result
+        .unwrap(multipath.remote_cid_insert(
+        mut qm,
+        1000000,
+        1000000,
+        make_cid_key(6, 0, 1000000),
+        make_token(6, 0, 1000000),
+    )))
+    if rm.start_seq != 0
+        || rm.end_seq != multipath.CID_QUEUE_LEN
+        || multipath.remote_cid_active_seq(qm) != Some(1000000) {
+        fail("retire_many range bound mismatch")
+    }
+
+    // insert_limit, insert_retired, duplicate conflict vs idempotent match, retire_then_insert_next
+    let mut ql = result.unwrap(multipath.remote_cid_queue_new(init, None, multipath.CID_QUEUE_LEN))
+    let _ = result.unwrap(multipath.remote_cid_insert(mut ql, 0, 0, init, make_token(7, 0, 0)))
+    if multipath.remote_cid_insert(mut ql, 0, 0, make_cid_key(7, 0, 99), make_token(7, 0, 0))
+        != Error(CidConflict) {
+        fail("conflicting CID for same sequence must fail")
+    }
+    if multipath.remote_cid_insert(mut ql, 0, 0, init, make_token(7, 0, 99)) != Error(CidConflict) {
+        fail("conflicting reset token for same sequence must fail")
+    }
+    if multipath.remote_cid_insert(mut ql, 1, 0, init, make_token(7, 0, 1)) != Error(CidConflict) {
+        fail("same CID under different sequence must fail")
+    }
+    if result
+        .unwrap(multipath.remote_cid_insert(
+        mut ql,
+        multipath.CID_QUEUE_LEN - 1,
+        0,
+        make_cid_key(7, 0, 4),
+        make_token(7, 0, 4),
+    ))
+        != None {
+        fail("edge of window insert should succeed")
+    }
+    if multipath.remote_cid_insert(
+        mut ql,
+        multipath.CID_QUEUE_LEN,
+        0,
+        make_cid_key(7, 0, 5),
+        make_token(7, 0, 5),
+    )
+        != Error(CidExceedsLimit) {
+        fail("beyond window insert must return CidExceedsLimit")
+    }
+    let _ = option.unwrap(multipath.remote_cid_next(mut ql))
+    if multipath.remote_cid_insert(mut ql, 0, 0, init, make_token(7, 0, 0))
+        != Error(CidAlreadyRetired) {
+        fail("retired sequence must return CidAlreadyRetired")
+    }
+
+    // update_initial_cid works only while offset == 0
+    let mut qi = result.unwrap(multipath.remote_cid_queue_new(init, None, 8))
+    let init2 = make_cid_key(0xee, 0, 0)
+    if !multipath.remote_cid_update_initial(mut qi, init2) {
+        fail("update_initial must succeed at offset 0")
+    }
+    if option.unwrap(multipath.remote_cid_active(qi)).cid != init2 {
+        fail("updated initial CID mismatch")
+    }
+    let _ = result
+        .unwrap(multipath.remote_cid_insert(
+        mut qi,
+        7,
+        0,
+        make_cid_key(8, 0, 7),
+        make_token(8, 0, 7),
+    ))
+    let _ = option.unwrap(multipath.remote_cid_next(mut qi))
+    if multipath.remote_cid_update_initial(mut qi, init) {
+        fail("update_initial must fail after offset > 0")
+    }
+    Ok(())
+}
+
+@test
+fn remote_cid_queue_reservations_and_wraparound() -> Result[(), ()] {
+    let init = make_cid_key(0xff, 0, 0)
+    // reserved_smoke
+    let mut q = result.unwrap(multipath.remote_cid_queue_new(init, None, multipath.CID_QUEUE_LEN))
+    if multipath.remote_cid_next_reserved(mut q) != None {
+        fail("fresh queue has no reserved CID")
+    }
+    let c1 = make_cid_key(1, 0, 1)
+    let _ = result.unwrap(multipath.remote_cid_insert(mut q, 1, 0, c1, make_token(1, 0, 1)))
+    if multipath.remote_cid_next_reserved(mut q) != Some(c1) {
+        fail("reserve c1 failed")
+    }
+    let c2 = make_cid_key(1, 0, 2)
+    let ret = option
+        .unwrap(result.unwrap(multipath.remote_cid_insert(mut q, 2, 2, c2, make_token(1, 0, 2))))
+    if ret.start_seq != 0 || ret.end_seq != 2 || ret.active.cid != c2 {
+        fail("retire_prior_to over reserved CID mismatch")
+    }
+    if multipath.remote_cid_next_reserved(mut q) != None {
+        fail("no CIDs left to reserve after retire_prior_to")
+    }
+    let c4 = make_cid_key(1, 0, 4)
+    let _ = result.unwrap(multipath.remote_cid_insert(mut q, 4, 2, c4, make_token(1, 0, 4)))
+    if multipath.remote_cid_next_reserved(mut q) != Some(c4) {
+        fail("reserve c4 failed")
+    }
+    if multipath.remote_cid_next(mut q) != None {
+        fail("next must be None when only spare is reserved")
+    }
+
+    // sparse_insert_reserve_insert_advance
+    let mut qs = result.unwrap(multipath.remote_cid_queue_new(init, None, multipath.CID_QUEUE_LEN))
+    let s1 = make_cid_key(2, 0, 1)
+    let s2 = make_cid_key(2, 0, 2)
+    let s3 = make_cid_key(2, 0, 3)
+    let _ = result.unwrap(multipath.remote_cid_insert(mut qs, 2, 0, s2, make_token(2, 0, 2)))
+    let _ = result.unwrap(multipath.remote_cid_insert(mut qs, 3, 0, s3, make_token(2, 0, 3)))
+    if multipath.remote_cid_next_reserved(mut qs) != Some(s2) {
+        fail("reserve s2 failed")
+    }
+    let _ = result.unwrap(multipath.remote_cid_insert(mut qs, 1, 0, s1, make_token(2, 0, 1)))
+    let adv = option.unwrap(multipath.remote_cid_next(mut qs))
+    if adv.active.cid != s3 || adv.start_seq != 0 || adv.end_seq != 3 {
+        fail("advance past reserved must skip s1 and s2 to s3")
+    }
+    if multipath.remote_cid_next_reserved(mut qs) != None {
+        fail("no spare left after advance to s3")
+    }
+
+    // reserve_many_next_clears_across_wraparound
+    let mut qw = result.unwrap(multipath.remote_cid_queue_new(init, None, multipath.CID_QUEUE_LEN))
+    for i in 1u64 .. multipath.CID_QUEUE_LEN {
+        let _ = result
+            .unwrap(multipath.remote_cid_insert(
+            mut qw,
+            i,
+            0,
+            make_cid_key(3, 0, i),
+            make_token(3, 0, i),
+        ))
+    }
+    if multipath.remote_cid_remaining(qw) != multipath.CID_QUEUE_LEN - 1 {
+        fail("remaining count mismatch")
+    }
+    for _ in 0u64 .. (multipath.CID_QUEUE_LEN - 2) {
+        if multipath.remote_cid_next_reserved(mut qw) == None {
+            fail("expected reserved CID")
+        }
+    }
+    if multipath.remote_cid_next(mut qw) == None {
+        fail("expected next CID after reserving len-2")
+    }
+    let _ = result
+        .unwrap(multipath.remote_cid_insert(
+        mut qw,
+        5,
+        0,
+        make_cid_key(3, 0, 5),
+        make_token(3, 0, 5),
+    ))
+    if multipath.remote_cid_next_reserved(mut qw) == None {
+        fail("expected reserve across wraparound")
+    }
+    let _ = result
+        .unwrap(multipath.remote_cid_insert(
+        mut qw,
+        6,
+        0,
+        make_cid_key(3, 0, 6),
+        make_token(3, 0, 6),
+    ))
+    if multipath.remote_cid_next(mut qw) == None {
+        fail("expected next across wraparound")
+    }
+    Ok(())
+}
+
+@test
+fn path_id_range_set_coalescing_and_bounds() -> Result[(), ()] {
+    let mut s = multipath.path_id_set_new(4)
+    if multipath.path_id_set_max(s) != None || multipath.path_id_set_len(s) != 0 {
+        fail("fresh set must be empty")
+    }
+    let _ = result.unwrap(multipath.path_id_set_insert(mut s, 5))
+    let _ = result.unwrap(multipath.path_id_set_insert(mut s, 7))
+    let _ = result.unwrap(multipath.path_id_set_insert(mut s, 4))
+    let _ = result.unwrap(multipath.path_id_set_insert(mut s, 8))
+    if multipath.path_id_set_range_count(s) != 2 {
+        fail("expected 2 ranges [4..=5] and [7..=8]")
+    }
+    // Bridge the gap at 6 -> coalesces into single range [4..=8].
+    if !result.unwrap(multipath.path_id_set_insert(mut s, 6)) {
+        fail("bridging insert should return true")
+    }
+    if multipath.path_id_set_range_count(s) != 1 || multipath.path_id_set_len(s) != 5 {
+        fail("coalesced bridge mismatch")
+    }
+    if result.unwrap(multipath.path_id_set_insert(mut s, 6)) {
+        fail("duplicate insert must return false")
+    }
+    // MAX_PATH_ID boundary must not overflow u32.
+    let _ = result.unwrap(multipath.path_id_set_insert(mut s, multipath.MAX_PATH_ID))
+    let _ = result.unwrap(multipath.path_id_set_insert(mut s, multipath.MAX_PATH_ID - 1))
+    if !multipath.path_id_set_contains(s, multipath.MAX_PATH_ID)
+        || !multipath.path_id_set_contains(s, multipath.MAX_PATH_ID - 1)
+        || multipath.path_id_set_max(s) != Some(multipath.MAX_PATH_ID)
+        || multipath.path_id_set_range_count(s) != 2 {
+        fail("MAX_PATH_ID coalescing mismatch")
+    }
+    // Fill remaining range cap (max_ranges = 4), then refuse 5th disjoint range.
+    let _ = result.unwrap(multipath.path_id_set_insert(mut s, 100))
+    let _ = result.unwrap(multipath.path_id_set_insert(mut s, 200))
+    if multipath.path_id_set_range_count(s) != 4 {
+        fail("expected 4 disjoint ranges")
+    }
+    match multipath.path_id_set_insert(mut s, 300) {
+        Error(Bounds) => {},
+        _ => fail("exceeding max_ranges must fail with Bounds"),
+    }
+    Ok(())
+}
+
+@test
+fn cid_issued_multipath_and_slice_routing() -> Result[(), ()] {
+    let max_paths = 3u32
+    let cid_limit = multipath.CID_QUEUE_LEN
+    let c_init_cid = make_cid_bytes(0xc1, 0, 0)
+    let s_init_cid = make_cid_bytes(0x5e, 0, 0)
+    let mut c_cfg = multipath.registry_default_config(cid_limit)
+    let mut s_cfg = multipath.registry_default_config(cid_limit)
+    s_cfg.defer_path0_topup = true
+
+    let mut client = result
+        .unwrap(multipath.registry_new(
+        mp_negotiated(Client, max_paths, max_paths),
+        c_cfg,
+        c_init_cid,
+        s_init_cid,
+        Some(make_token_bytes(0x5e, 0, 0)),
+        1000,
+    ))
+    let mut server = result
+        .unwrap(multipath.registry_new(
+        mp_negotiated(Server, max_paths, max_paths),
+        s_cfg,
+        s_init_cid,
+        c_init_cid,
+        None,
+        1000,
+    ))
+    // Server pre-issued 4 single-path CIDs on path 0 during handshake (seq 1..4).
+    for seq in 1u64 .. cid_limit {
+        let cid = make_cid_bytes(0x5e, 0, seq)
+        let tok = make_token_bytes(0x5e, 0, seq)
+        result.unwrap(multipath.register_preissued_path0_cid(mut server, seq, cid, tok, 1000))
+        // Client received those 4 single-path CIDs on path 0 as well.
+        let _ = result
+            .unwrap(multipath.on_recv_frame(
+            mut client,
+            OneRtt,
+            multipath
+                .PathNewConnectionId(multipath.PathNewCidFields(
+                path_id: 0,
+                sequence: seq,
+                retire_prior_to: 0,
+                cid: cid,
+                reset_token: tok,
+            )),
+        ))
+    }
+
+    let mut c_counter = 10u64
+    let mut s_counter = 10u64
+    let mut c_stats = zero_stats()
+    let mut s_stats = zero_stats()
+    drive_pair(mut client, mut c_counter, mut c_stats, mut server, mut s_counter, mut s_stats, 1000)
+
+    // Client: 4 initial path-0 + 10 for paths 1..2 + 1 replacement after server retires seq 0 = 15.
+    if c_stats.path_new_cid != int.widen(max_paths) * cid_limit {
+        fail("client path_new_cid count mismatch")
+    }
+    // Server: 10 for paths 1..2, and retired client's path-0 initial seq 0.
+    if s_stats.path_new_cid != int.widen(max_paths - 1) * cid_limit {
+        fail("server path_new_cid count mismatch")
+    }
+    if s_stats.path_retire_cid != 1 || c_stats.path_retire_cid != 0 {
+        fail("initial server retire count mismatch")
+    }
+    if multipath.active_remote_cid_seq(server, 0) != Some(1) {
+        fail("server must switch off path-0 seq 0 to enable client stateless resets")
+    }
+
+    // Allocation-free slice lookup resolves active local CIDs to exact (path_id, sequence)
+    // and returns None for retired path-0 seq 0.
+    let mut pkt: Bytes = b"\x41"
+    list.append(mut pkt, c_init_cid)
+    if multipath.resolve_local_cid_slice(client, pkt, 1, 8) != None {
+        fail("retired client seq 0 CID must no longer resolve")
+    }
+    let active_for_path2 = option.unwrap(multipath.active_remote_cid(server, 2))
+    let active_bytes = result.unwrap(multipath.cid_key_to_bytes(active_for_path2.cid))
+    let mut pkt2: Bytes = b"\x41\x99"
+    list.append(mut pkt2, active_bytes)
+    let route = option.unwrap(multipath.resolve_local_cid_slice(client, pkt2, 2, 8))
+    if route.path_id != 2 || route.sequence != active_for_path2.sequence {
+        fail("resolve_local_cid_slice returned wrong path or sequence")
+    }
+    Ok(())
+}
+
+@test
+fn multipath_cid_rotation_lifetime_rounds() -> Result[(), ()] {
+    let max_paths = 3u32
+    let cid_limit = multipath.CID_QUEUE_LEN
+    let cid_timeout = 2000u64
+    let c_init_cid = make_cid_bytes(0xc1, 0, 0)
+    let s_init_cid = make_cid_bytes(0x5e, 0, 0)
+
+    let c_cfg = multipath.registry_default_config(cid_limit)
+    let mut s_cfg = multipath.registry_default_config(cid_limit)
+    s_cfg.defer_path0_topup = true
+    s_cfg.local_cid_lifetime = Some(cid_timeout)
+
+    let mut client = result
+        .unwrap(multipath.registry_new(
+        mp_negotiated(Client, max_paths, max_paths),
+        c_cfg,
+        c_init_cid,
+        s_init_cid,
+        Some(make_token_bytes(0x5e, 0, 0)),
+        0,
+    ))
+    let mut server = result
+        .unwrap(multipath.registry_new(
+        mp_negotiated(Server, max_paths, max_paths),
+        s_cfg,
+        s_init_cid,
+        c_init_cid,
+        None,
+        0,
+    ))
+    for seq in 1u64 .. cid_limit {
+        let cid = make_cid_bytes(0x5e, 0, seq)
+        let tok = make_token_bytes(0x5e, 0, seq)
+        result.unwrap(multipath.register_preissued_path0_cid(mut server, seq, cid, tok, 0))
+        let _ = result
+            .unwrap(multipath.on_recv_frame(
+            mut client,
+            OneRtt,
+            multipath
+                .PathNewConnectionId(multipath.PathNewCidFields(
+                path_id: 0,
+                sequence: seq,
+                retire_prior_to: 0,
+                cid: cid,
+                reset_token: tok,
+            )),
+        ))
+    }
+
+    let mut c_counter = 100u64
+    let mut s_counter = 100u64
+    let mut c_stats = zero_stats()
+    let mut s_stats = zero_stats()
+    drive_pair(mut client, mut c_counter, mut c_stats, mut server, mut s_counter, mut s_stats, 0)
+
+    let mut now = 0u64
+    let mut left_bound = 0u64
+    let mut right_bound = cid_limit - 1
+    // 4 full rotation rounds + 1 final push round (matching upstream multipath_cid_rotation: 73 tx, 60 rx retire).
+    for round in 0u64 .. 5 {
+        for p in 0u32 .. max_paths {
+            let bounds = option.unwrap(multipath.local_active_cid_seq_bounds(server, p))
+            if bounds != (left_bound, right_bound) {
+                fail("unexpected active local CID sequence bounds before timeout")
+            }
+        }
+        now += cid_timeout
+        let Some((_, deadline)) = multipath.next_cid_retirement_at(server) else {
+            fail("missing CID retirement deadline")
+        }
+        if deadline != now {
+            fail("CID retirement deadline mismatch")
+        }
+        let requested = multipath.on_cid_timeout(mut server, now)
+        if requested != int.widen(max_paths) {
+            fail("expected one rotation CID requested per path")
+        }
+        // RFC 9000 §5.1.2: a second timeout before peer retires previous batch must not advance again.
+        if multipath.on_cid_timeout(mut server, now) != 0 {
+            fail("timeout must not advance retire_prior_to while prior batch unretired")
+        }
+        if round < 4 {
+            drive_pair(
+                mut client,
+                mut c_counter,
+                mut c_stats,
+                mut server,
+                mut s_counter,
+                mut s_stats,
+                now,
+            )
+            left_bound += cid_limit
+            right_bound += cid_limit
+        } else {
+            // Final round: server pushes only the 3 rotation CIDs without running client retirements.
+            let _ = fulfill_all_cid_needs(mut server, 0x5e, mut s_counter, now)
+            let mut wire: Bytes = list.new()
+            let mut sent: List[multipath.SentControlFrame] = list.new()
+            let _ = result
+                .unwrap(multipath.write_control_frames(
+                mut server,
+                OneRtt,
+                4096,
+                mut wire,
+                mut sent,
+            ))
+            record_sent_stats(mut s_stats, sent)
+        }
+    }
+
+    // 10 initial + 4 * 15 rounds + 3 final push = 73 server PATH_NEW_CONNECTION_ID frames.
+    if s_stats.path_new_cid != 73 {
+        fail("server rotation path_new_cid total mismatch")
+    }
+    // 4 completed rounds * 3 paths * 5 CIDs = 60 client PATH_RETIRE_CONNECTION_ID frames.
+    if c_stats.path_retire_cid != 60 {
+        fail("client rotation path_retire_cid total mismatch")
+    }
+    if s_stats.path_retire_cid != 1 || c_stats.path_new_cid != 15 {
+        fail("client/server baseline CID stats mismatch")
+    }
+    Ok(())
+}
+
+@test
+fn issue_max_path_id_and_reordered_delivery() -> Result[(), ()] {
+    let cid_limit = multipath.CID_QUEUE_LEN
+    let c_init = make_cid_bytes(0xc1, 0, 0)
+    let s_init = make_cid_bytes(0x5e, 0, 0)
+
+    let c_cfg = multipath.registry_default_config(cid_limit)
+    let mut s_cfg = multipath.registry_default_config(cid_limit)
+    s_cfg.defer_path0_topup = true
+
+    // Client allows 3 paths; server starts at 1 path.
+    let mut client = result
+        .unwrap(multipath.registry_new(
+        mp_negotiated(Client, 3, 1),
+        c_cfg,
+        c_init,
+        s_init,
+        Some(make_token_bytes(0x5e, 0, 0)),
+        0,
+    ))
+    let mut server = result
+        .unwrap(multipath.registry_new(mp_negotiated(Server, 1, 3), s_cfg, s_init, c_init, None, 0))
+    for seq in 1u64 .. cid_limit {
+        result
+            .unwrap(multipath.register_preissued_path0_cid(
+            mut server,
+            seq,
+            make_cid_bytes(0x5e, 0, seq),
+            make_token_bytes(0x5e, 0, seq),
+            0,
+        ))
+    }
+
+    let mut c_counter = 10u64
+    let mut s_counter = 10u64
+    let mut c_stats = zero_stats()
+    let mut s_stats = zero_stats()
+    drive_pair(mut client, mut c_counter, mut c_stats, mut server, mut s_counter, mut s_stats, 0)
+
+    if s_stats.max_path_id != 0 || s_stats.path_new_cid != 0 || c_stats.path_new_cid != cid_limit {
+        fail("initial 1-path counts mismatch")
+    }
+
+    // Server increases max_concurrent_paths to 3.
+    let new_max = result.unwrap(multipath.set_max_concurrent_paths(mut server, 3))
+    if new_max != 2 {
+        fail("expected local_max_path_id == 2")
+    }
+    let _ = fulfill_all_cid_needs(mut server, 0x5e, mut s_counter, 10)
+
+    // Split server output into MAX_PATH_ID packet and PATH_NEW_CONNECTION_ID packet,
+    // then deliver PATH_NEW_CONNECTION_ID to client BEFORE MAX_PATH_ID (reordered).
+    let mut pkt_max: Bytes = list.new()
+    let mut sent_max: List[multipath.SentControlFrame] = list.new()
+    // Cap = 12 bytes fits MAX_PATH_ID (3 bytes) but not PATH_NEW_CONNECTION_ID (~30 bytes).
+    let _ = result
+        .unwrap(multipath.write_control_frames(mut server, OneRtt, 12, mut pkt_max, mut sent_max))
+    record_sent_stats(mut s_stats, sent_max)
+    let mut pkt_cids: Bytes = list.new()
+    let mut sent_cids: List[multipath.SentControlFrame] = list.new()
+    let _ = result
+        .unwrap(multipath.write_control_frames(
+        mut server,
+        OneRtt,
+        4096,
+        mut pkt_cids,
+        mut sent_cids,
+    ))
+    record_sent_stats(mut s_stats, sent_cids)
+
+    // Reordered: deliver PATH_NEW_CONNECTION_ID for paths 1..2 first!
+    let _ = deliver_wire_to(mut client, pkt_cids)
+    ack_all_sent(mut server, sent_cids)
+    // Client has remote CIDs for path 1, but remote_max_path_id is still 0, so open must block.
+    match multipath.allocate_path_id(mut client) {
+        Error(MaxPathIdReached) => {},
+        _ => fail("client must block before MAX_PATH_ID arrives"),
+    }
+    // Now deliver delayed MAX_PATH_ID(2).
+    let _ = deliver_wire_to(mut client, pkt_max)
+    ack_all_sent(mut server, sent_max)
+
+    // Drive remaining client PATH_NEW_CONNECTION_IDs for paths 1..2 back to server.
+    drive_pair(mut client, mut c_counter, mut c_stats, mut server, mut s_counter, mut s_stats, 20)
+    if s_stats.max_path_id != 1
+        || s_stats.path_new_cid != 2 * cid_limit
+        || c_stats.path_new_cid != 3 * cid_limit {
+        fail("post-reordered MAX_PATH_ID frame counts mismatch")
+    }
+    if result.unwrap(multipath.allocate_path_id(mut client)) != 1
+        || result.unwrap(multipath.allocate_path_id(mut client)) != 2 {
+        fail("client should open paths 1 and 2 after MAX_PATH_ID")
+    }
+
+    // Reducing max_concurrent_paths below current local_max_path_id does not shrink local_max_path_id.
+    let kept = result.unwrap(multipath.set_max_concurrent_paths(mut server, 1))
+    if kept != 2 || multipath.max_concurrent_paths(server) != 1 {
+        fail("reducing max_concurrent_paths must not decrease local_max_path_id")
+    }
+    Ok(())
+}
+
+@test
+fn abandon_cycle_non_reuse_and_late_cid_discard() -> Result[(), ()] {
+    let cid_limit = multipath.CID_QUEUE_LEN
+    let c_init = make_cid_bytes(0xc1, 0, 0)
+    let s_init = make_cid_bytes(0x5e, 0, 0)
+
+    let mut client = result
+        .unwrap(multipath.registry_new(
+        mp_negotiated(Client, 3, 3),
+        multipath.registry_default_config(cid_limit),
+        c_init,
+        s_init,
+        Some(make_token_bytes(0x5e, 0, 0)),
+        0,
+    ))
+    let mut server = result
+        .unwrap(multipath.registry_new(
+        mp_negotiated(Server, 3, 3),
+        multipath.registry_default_config(cid_limit),
+        s_init,
+        c_init,
+        None,
+        0,
+    ))
+    let mut c_counter = 10u64
+    let mut s_counter = 10u64
+    let mut c_stats = zero_stats()
+    let mut s_stats = zero_stats()
+    drive_pair(mut client, mut c_counter, mut c_stats, mut server, mut s_counter, mut s_stats, 0)
+
+    // Cannot locally abandon the last open path (path 0).
+    match multipath.abandon_path(mut client, 0, 0, false) {
+        Error(LastOpenPath) => {},
+        _ => fail("local abandon of last open path must fail"),
+    }
+
+    // Run 8 full abandon/reopen cycles across epochs (path IDs 0 -> 1 -> ... -> 8).
+    let mut current = 0u32
+    for cycle in 0u32 .. 8 {
+        let next_path = result.unwrap(multipath.allocate_path_id(mut client))
+        if next_path != current + 1 {
+            fail("allocated path ID must advance monotonically without reuse")
+        }
+        if !result.unwrap(multipath.accept_remote_path(mut server, next_path)) {
+            fail("server should accept newly opened path")
+        }
+
+        // Client locally abandons current path.
+        let local_ab = result.unwrap(multipath.abandon_path(mut client, current, 0, false))
+        if local_ab.was_last_open_path {
+            fail("should not be last open path when next_path is open")
+        }
+
+        // Late local CID supply for abandoned path must be discarded without queuing (upstream regression).
+        let bounds_before = multipath.local_active_cid_seq_bounds(client, current)
+        let late_cid = make_cid_bytes(0xaa, current, 9999)
+        let late_tok = make_token_bytes(0xaa, current, 9999)
+        match result
+            .unwrap(multipath.supply_local_cid(mut client, current, late_cid, late_tok, 100)) {
+            SupplyDiscardedAbandoned(path_id: pid, ..) => {
+                if pid != current {
+                    fail("late supply discarded wrong path_id")
+                }
+            },
+            SupplyQueued(..) => fail("late CID for abandoned path must never be queued"),
+        }
+        if multipath.local_active_cid_seq_bounds(client, current) != bounds_before {
+            fail("late CID mutated local_active_cid_seq_bounds of abandoned path")
+        }
+
+        // Server receives PATH_ABANDON(current) -> marks abandoned & replenishes server local_max_path_id.
+        let s_res = result
+            .unwrap(multipath.on_recv_frame(
+            mut server,
+            OneRtt,
+            multipath.PathAbandon(path_id: current, error_code: 0),
+        ))
+        match s_res {
+            PathAbandonedByPeer(outcome: ab) => {
+                if ab.new_local_max_path_id != Some(3 + cycle) {
+                    fail("server did not replenish local_max_path_id on remote abandon")
+                }
+            },
+            _ => fail("expected PathAbandonedByPeer on server"),
+        }
+        // Client receives server's echo PATH_ABANDON(current) -> replenishes client local_max_path_id.
+        let c_res = result
+            .unwrap(multipath.on_recv_frame(
+            mut client,
+            OneRtt,
+            multipath.PathAbandon(path_id: current, error_code: 0),
+        ))
+        match c_res {
+            PathAbandonedByPeer(outcome: ab) => {
+                if ab.new_local_max_path_id != Some(3 + cycle) {
+                    fail("client did not replenish local_max_path_id on peer abandon echo")
+                }
+            },
+            _ => fail("expected PathAbandonedByPeer on client echo"),
+        }
+        // Duplicate PATH_ABANDON must be ignored and must not double-replenish.
+        if result
+            .unwrap(multipath.on_recv_frame(
+            mut client,
+            OneRtt,
+            multipath.PathAbandon(path_id: current, error_code: 0),
+        ))
+            != IgnoredClosedPath(current) {
+            fail("duplicate PATH_ABANDON must be ignored")
+        }
+
+        // Discard drained path on both peers; verify local CIDs are returned and unmapped.
+        let c_disc = multipath.discard_path(mut client, current)
+        let s_disc = multipath.discard_path(mut server, current)
+        if list.len(c_disc.retired_local_cids) == 0 || list.len(s_disc.retired_local_cids) == 0 {
+            fail("discard_path must return active local CIDs for unmapping")
+        }
+        for k in c_disc.retired_local_cids {
+            if multipath.resolve_local_cid_key(client, k) != None {
+                fail("discarded local CID still resolved in cid_to_path")
+            }
+        }
+
+        // Retired path ID can never be re-accepted across epochs (no_establish_after_abandon).
+        match multipath.accept_remote_path(mut server, current) {
+            Error(PathAlreadyClosed(pid)) => {
+                if pid != current {
+                    fail("wrong path_id on PathAlreadyClosed")
+                }
+            },
+            _ => fail("server must refuse to reopen retired path ID"),
+        }
+        // Peer PATH_NEW_CONNECTION_ID for retired path is ignored.
+        if result
+            .unwrap(multipath.on_recv_frame(
+            mut server,
+            OneRtt,
+            multipath
+                .PathNewConnectionId(multipath.PathNewCidFields(
+                path_id: current,
+                sequence: 50,
+                retire_prior_to: 0,
+                cid: make_cid_bytes(0xbb, current, 50),
+                reset_token: make_token_bytes(0xbb, current, 50),
+            )),
+        ))
+            != IgnoredClosedPath(current) {
+            fail("PATH_NEW_CONNECTION_ID for abandoned path must be ignored")
+        }
+
+        drive_pair(
+            mut client,
+            mut c_counter,
+            mut c_stats,
+            mut server,
+            mut s_counter,
+            mut s_stats,
+            200,
+        )
+        current = next_path
+    }
+
+    if multipath.abandoned_path_count(client) != 8
+        || multipath.tracked_path_count(client) > 3
+        || multipath.tracked_path_count(server) > 3 {
+        fail("tracked path slots must stay bounded after discard across epochs")
+    }
+
+    // Remote abandon of the LAST open path is permitted and signals was_last_open_path = true.
+    let last_ab = result
+        .unwrap(multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath.PathAbandon(path_id: current, error_code: multipath.ERR_PATH_UNSTABLE_OR_POOR),
+    ))
+    match last_ab {
+        PathAbandonedByPeer(outcome: ab) => {
+            if !ab.was_last_open_path || multipath.open_path_count(client) != 0 {
+                fail("remote abandon of last path must report was_last_open_path")
+            }
+        },
+        _ => fail("expected PathAbandonedByPeer for last open path"),
+    }
+    // Client can still open a fresh replacement path (monotonic ID = 9) during grace period!
+    let replacement = result.unwrap(multipath.allocate_path_id(mut client))
+    if replacement != 9 {
+        fail("expected replacement path ID 9")
+    }
+    Ok(())
+}
+
+@test
+fn control_frame_loss_ack_and_delayed_path_cids_blocked() -> Result[(), ()] {
+    let cid_limit = multipath.CID_QUEUE_LEN
+    let c_init = make_cid_bytes(0xc1, 0, 0)
+    let s_init = make_cid_bytes(0x5e, 0, 0)
+
+    let mut client = result
+        .unwrap(multipath.registry_new(
+        mp_negotiated(Client, 3, 3),
+        multipath.registry_default_config(cid_limit),
+        c_init,
+        s_init,
+        Some(make_token_bytes(0x5e, 0, 0)),
+        0,
+    ))
+    let mut server = result
+        .unwrap(multipath.registry_new(
+        mp_negotiated(Server, 3, 3),
+        multipath.registry_default_config(cid_limit),
+        s_init,
+        c_init,
+        None,
+        0,
+    ))
+    let mut c_counter = 10u64
+    let mut s_counter = 10u64
+    let mut c_stats = zero_stats()
+    let mut s_stats = zero_stats()
+
+    // Server generates its initial CIDs, but we capture/withhold them before client sees them.
+    let _ = fulfill_all_cid_needs(mut server, 0x5e, mut s_counter, 0)
+    let mut captured_server_cids: Bytes = list.new()
+    let mut sent_server_cids: List[multipath.SentControlFrame] = list.new()
+    let _ = result
+        .unwrap(multipath.write_control_frames(
+        mut server,
+        OneRtt,
+        4096,
+        mut captured_server_cids,
+        mut sent_server_cids,
+    ))
+
+    // Client tries to open path 1 before server CIDs arrive -> RemoteCidsExhausted + PATH_CIDS_BLOCKED(1, 0).
+    match multipath.allocate_path_id(mut client) {
+        Error(RemoteCidsExhausted(1)) => {},
+        _ => fail("expected RemoteCidsExhausted(1)"),
+    }
+    let mut blocked_wire1: Bytes = list.new()
+    let mut blocked_sent1: List[multipath.SentControlFrame] = list.new()
+    let _ = result
+        .unwrap(multipath.write_control_frames(
+        mut client,
+        OneRtt,
+        4096,
+        mut blocked_wire1,
+        mut blocked_sent1,
+    ))
+    // Drop client's first PATH_CIDS_BLOCKED packet, deliver server's CIDs, then trigger loss!
+    let _ = deliver_wire_to(mut client, captured_server_cids)
+    ack_all_sent(mut server, sent_server_cids)
+    lose_all_sent(mut client, blocked_sent1)
+
+    // Client retransmits PATH_CIDS_BLOCKED(1, 0); capture that stale wire packet.
+    let mut stale_cids_blocked: Bytes = list.new()
+    let mut blocked_sent2: List[multipath.SentControlFrame] = list.new()
+    let _ = result
+        .unwrap(multipath.write_control_frames(
+        mut client,
+        OneRtt,
+        4096,
+        mut stale_cids_blocked,
+        mut blocked_sent2,
+    ))
+    if list.len(blocked_sent2) != 1
+        || blocked_sent2[0] != SentPathCidsBlocked(path_id: 1, next_seq: 0) {
+        fail("expected retransmitted PATH_CIDS_BLOCKED(1, 0)")
+    }
+
+    // Open path 1, close path 1, and discard path 1 on server.
+    let p1 = result.unwrap(multipath.allocate_path_id(mut client))
+    if p1 != 1 {
+        fail("expected path 1")
+    }
+    let _ = result.unwrap(multipath.accept_remote_path(mut server, 1))
+    let _ = result.unwrap(multipath.abandon_path(mut server, 1, 42, true))
+    let _ = multipath.discard_path(mut server, 1)
+
+    // Regression: stale delayed PATH_CIDS_BLOCKED(1, 0) arrives AFTER server discarded path 1.
+    // Must NOT trigger PROTOCOL_VIOLATION!
+    let _ = deliver_wire_to(mut server, stale_cids_blocked)
+
+    // Test PATHS_BLOCKED loss & retransmission (paths_blocked_retransmission).
+    let p2 = result.unwrap(multipath.allocate_path_id(mut client))
+    if p2 != 2 {
+        fail("expected path 2")
+    }
+    match multipath.allocate_path_id(mut client) {
+        Error(MaxPathIdReached) => {},
+        _ => fail("expected MaxPathIdReached at path 3"),
+    }
+    let mut pb_wire1: Bytes = list.new()
+    let mut pb_sent1: List[multipath.SentControlFrame] = list.new()
+    let _ = result
+        .unwrap(multipath.write_control_frames(
+        mut client,
+        OneRtt,
+        4096,
+        mut pb_wire1,
+        mut pb_sent1,
+    ))
+    if list.len(pb_sent1) != 1 || pb_sent1[0] != SentPathsBlocked(max_path_id: 2) {
+        fail("expected SentPathsBlocked(2)")
+    }
+    // Lose it -> must retransmit with same max_path_id.
+    lose_all_sent(mut client, pb_sent1)
+    let mut pb_wire2: Bytes = list.new()
+    let mut pb_sent2: List[multipath.SentControlFrame] = list.new()
+    let _ = result
+        .unwrap(multipath.write_control_frames(
+        mut client,
+        OneRtt,
+        4096,
+        mut pb_wire2,
+        mut pb_sent2,
+    ))
+    if list.len(pb_sent2) != 1 || pb_sent2[0] != SentPathsBlocked(max_path_id: 2) {
+        fail("lost PATHS_BLOCKED was not retransmitted")
+    }
+    ack_all_sent(mut client, pb_sent2)
+    // Spurious loss of earlier packet after ACK must NOT re-queue.
+    lose_all_sent(mut client, pb_sent1)
+    if multipath.has_pending_control_frames(client) {
+        fail("acked PATHS_BLOCKED must not re-queue on spurious loss")
+    }
+
+    // Test PATH_NEW_CONNECTION_ID and PATH_RETIRE_CONNECTION_ID loss, ack, and tight cap packing.
+    let _ = result.unwrap(multipath.switch_remote_cid(mut client, 0))
+    let _ = fulfill_all_cid_needs(mut client, 0xc1, mut c_counter, 50)
+    // Cap too small for PATH_NEW_CONNECTION_ID (~30 bytes) still packs PATH_RETIRE_CONNECTION_ID (4 bytes).
+    let mut tiny: Bytes = list.new()
+    let mut tiny_sent: List[multipath.SentControlFrame] = list.new()
+    let tiny_written = result
+        .unwrap(multipath.write_control_frames(mut client, OneRtt, 10, mut tiny, mut tiny_sent))
+    if tiny_written == 0
+        || list.len(tiny_sent) != 1
+        || tiny_sent[0] != SentPathRetireCid(path_id: 0, sequence: 0) {
+        fail(
+            "tight cap should pack PATH_RETIRE_CONNECTION_ID without partial PATH_NEW_CONNECTION_ID",
+        )
+    }
+    if multipath.pending_retire_count(client) != 1 {
+        fail("in-flight retire must hold its bounded slot until acked")
+    }
+    lose_all_sent(mut client, tiny_sent)
+    let mut retry_retire: Bytes = list.new()
+    let mut retry_sent: List[multipath.SentControlFrame] = list.new()
+    let _ = result
+        .unwrap(multipath.write_control_frames(
+        mut client,
+        OneRtt,
+        10,
+        mut retry_retire,
+        mut retry_sent,
+    ))
+    if list.len(retry_sent) != 1 || retry_sent[0] != SentPathRetireCid(path_id: 0, sequence: 0) {
+        fail("lost PATH_RETIRE_CONNECTION_ID must retransmit")
+    }
+    ack_all_sent(mut client, retry_sent)
+    if multipath.pending_retire_count(client) != 0 {
+        fail("acked PATH_RETIRE_CONNECTION_ID must free its slot")
+    }
+
+    // Out-of-order first PATH_NEW_CONNECTION_ID on a fresh path (seq=2 before seq=0) works and retires late seq=0 after promotion.
+    let _ = result.unwrap(multipath.set_max_concurrent_paths(mut client, 5))
+    let _ = result
+        .unwrap(multipath.on_recv_frame(mut client, OneRtt, multipath.MaxPathId(max_path_id: 4)))
+    let _ = result
+        .unwrap(multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath
+            .PathNewConnectionId(multipath.PathNewCidFields(
+            path_id: 3,
+            sequence: 2,
+            retire_prior_to: 0,
+            cid: make_cid_bytes(0x5e, 3, 2),
+            reset_token: make_token_bytes(0x5e, 3, 2),
+        )),
+    ))
+    if multipath.active_remote_cid_seq(client, 3) != Some(2) {
+        fail("out-of-order first remote CID should expose seq 2")
+    }
+    let p3 = result.unwrap(multipath.allocate_path_id(mut client))
+    if p3 != 3 {
+        fail("expected path 3 to open with promoted seq 2")
+    }
+    // Late seq 0 arrives after promotion -> immediately retired!
+    let late0 = result
+        .unwrap(multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath
+            .PathNewConnectionId(multipath.PathNewCidFields(
+            path_id: 3,
+            sequence: 0,
+            retire_prior_to: 0,
+            cid: make_cid_bytes(0x5e, 3, 0),
+            reset_token: make_token_bytes(0x5e, 3, 0),
+        )),
+    ))
+    if late0 != RemoteCidRetiredImmediate(path_id: 3, sequence: 0) {
+        fail("late seq 0 after promotion must queue immediate retirement")
+    }
+    Ok(())
+}
+
+@test
+fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
+    let c_init = make_cid_bytes(0xc1, 0, 0)
+    let s_init = make_cid_bytes(0x5e, 0, 0)
+    let cfg = multipath.registry_default_config(5)
+
+    // 1. Non-multipath negotiation refused.
+    let non_mp = result
+        .unwrap(multipath.negotiate(
+        Client,
+        multipath.empty_params(),
+        multipath.empty_params(),
+        8,
+        8,
+    ))
+    match multipath.registry_new(non_mp, cfg, c_init, s_init, None, 0) {
+        Error(Wire(NotNegotiated(0))) => {},
+        _ => fail("non-multipath negotiation must fail"),
+    }
+
+    // 2. Zero-length CIDs refused.
+    let mp = mp_negotiated(Client, 3, 3)
+    match multipath.registry_new(mp, cfg, b"", s_init, None, 0) {
+        Error(Wire(ZeroLengthCidWithMultipath)) => {},
+        _ => fail("zero-length local CID must fail"),
+    }
+    match multipath.registry_new(mp, cfg, c_init, b"", None, 0) {
+        Error(Wire(ZeroLengthCidWithMultipath)) => {},
+        _ => fail("zero-length remote CID must fail"),
+    }
+
+    // 3. Invalid config bounds refused.
+    let mut bad_cfg = cfg
+    bad_cfg.local_cid_limit = 1
+    match multipath.registry_new(mp, bad_cfg, c_init, s_init, None, 0) {
+        Error(InvalidConfig) => {},
+        _ => fail("local_cid_limit < 2 must fail"),
+    }
+    bad_cfg = cfg
+    bad_cfg.remote_cid_window = 9
+    match multipath.registry_new(mp, bad_cfg, c_init, s_init, None, 0) {
+        Error(InvalidConfig) => {},
+        _ => fail("remote_cid_window > 8 must fail"),
+    }
+    bad_cfg = cfg
+    bad_cfg.max_tracked_paths = 2
+    match multipath.registry_new(mp, bad_cfg, c_init, s_init, None, 0) {
+        Error(PathCapacityExceeded) => {},
+        _ => fail("initial paths > max_tracked_paths must fail"),
+    }
+
+    let mut client = result.unwrap(multipath.registry_new(mp, cfg, c_init, s_init, None, 0))
+    let mut server = result
+        .unwrap(multipath.registry_new(mp_negotiated(Server, 3, 3), cfg, s_init, c_init, None, 0))
+
+    // 4. Role refusals.
+    match multipath.allocate_path_id(mut server) {
+        Error(ServerCannotOpenPath) => {},
+        _ => fail("server must not allocate path IDs"),
+    }
+    match multipath.accept_remote_path(mut client, 1) {
+        Error(ClientCannotAcceptRemotePath) => {},
+        _ => fail("client must not accept remote-initiated paths"),
+    }
+
+    // 5. Packet space refusals (Initial/Handshake/ZeroRtt).
+    let mut dummy_out: Bytes = list.new()
+    let mut dummy_sent: List[multipath.SentControlFrame] = list.new()
+    match multipath.write_control_frames(
+        mut client,
+        Handshake,
+        128,
+        mut dummy_out,
+        mut dummy_sent,
+    ) {
+        Error(Wire(WrongPacketSpace(0))) => {},
+        _ => fail("write_control_frames outside OneRtt must fail"),
+    }
+    match multipath.on_recv_frame(mut client, Initial, multipath.MaxPathId(max_path_id: 5)) {
+        Error(Wire(WrongPacketSpace(ft))) => {
+            if ft != multipath.FRAME_MAX_PATH_ID {
+                fail("wrong frame attribution for WrongPacketSpace")
+            }
+        },
+        _ => fail("on_recv_frame outside OneRtt must fail"),
+    }
+
+    // 6. Upstream cid_state.rs: retiring a queued (unsent) local CID is PROTOCOL_VIOLATION.
+    let _ = result
+        .unwrap(multipath.supply_local_cid(
+        mut client,
+        0,
+        make_cid_bytes(0xc1, 0, 1),
+        make_token_bytes(0xc1, 0, 1),
+        0,
+    ))
+    let _ = result
+        .unwrap(multipath.supply_local_cid(
+        mut client,
+        0,
+        make_cid_bytes(0xc1, 0, 2),
+        make_token_bytes(0xc1, 0, 2),
+        0,
+    ))
+    // Seq 0 was sent in handshake -> retiring seq 0 succeeds; duplicate seq 0 is idempotent.
+    let deficit_before_retire = multipath.local_cid_deficit(client, 0)
+    match result
+        .unwrap(multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath.PathRetireConnectionId(path_id: 0, sequence: 0),
+    )) {
+        LocalCidRetired(path_id: 0, sequence: 0, needs_replacement: true, ..) => {},
+        _ => fail("retiring sent seq 0 must succeed and request 1 replacement"),
+    }
+    let deficit_after_first = multipath.local_cid_deficit(client, 0)
+    if deficit_after_first != deficit_before_retire + 1 {
+        fail("retiring seq 0 must increase deficit by 1")
+    }
+    if result
+        .unwrap(multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath.PathRetireConnectionId(path_id: 0, sequence: 0),
+    ))
+        != LocalCidAlreadyRetired(path_id: 0, sequence: 0) {
+        fail("duplicate retire must return LocalCidAlreadyRetired")
+    }
+    if multipath.local_cid_deficit(client, 0) != deficit_after_first {
+        fail("duplicate retire must not increase deficit")
+    }
+    // Seq 1 and 2 are queued but NOT yet transmitted via write_control_frames -> PROTOCOL_VIOLATION!
+    match multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath.PathRetireConnectionId(path_id: 0, sequence: 1),
+    ) {
+        Error(e) => {
+            if multipath.registry_error_code(e) != Some(multipath.ERR_PROTOCOL_VIOLATION)
+                || multipath.registry_error_frame_type(e)
+                    != Some(multipath.FRAME_PATH_RETIRE_CONNECTION_ID) {
+                fail("retiring unsent CID must map to ERR_PROTOCOL_VIOLATION")
+            }
+        },
+        _ => fail("retiring queued unsent CID must fail"),
+    }
+
+    // 7. PATH_CIDS_BLOCKED sequence & path_id limit violations.
+    match multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath.PathCidsBlocked(path_id: 9, next_seq: 0),
+    ) {
+        Error(e) => {
+            if multipath.registry_error_code(e) != Some(multipath.ERR_PROTOCOL_VIOLATION) {
+                fail("PATH_CIDS_BLOCKED path_id > local_max must be PROTOCOL_VIOLATION")
+            }
+        },
+        _ => fail("PATH_CIDS_BLOCKED out-of-limit path_id must fail"),
+    }
+    // Active max on path 0 is seq 2, so next_seq == 3 is valid, next_seq == 4 is PROTOCOL_VIOLATION.
+    if result
+        .unwrap(multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath.PathCidsBlocked(path_id: 0, next_seq: 3),
+    ))
+        != PathCidsBlockedObserved(path_id: 0, next_seq: 3) {
+        fail("PATH_CIDS_BLOCKED next_seq == active_max + 1 should be accepted")
+    }
+    match multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath.PathCidsBlocked(path_id: 0, next_seq: 4),
+    ) {
+        Error(e) => {
+            if multipath.registry_error_code(e) != Some(multipath.ERR_PROTOCOL_VIOLATION)
+                || multipath.registry_error_frame_type(e)
+                    != Some(multipath.FRAME_PATH_CIDS_BLOCKED) {
+                fail("PATH_CIDS_BLOCKED next_seq > active_max + 1 must be PROTOCOL_VIOLATION")
+            }
+        },
+        _ => fail("PATH_CIDS_BLOCKED excessive next_seq must fail"),
+    }
+
+    // 8. PATHS_BLOCKED & PATH_NEW_CONNECTION_ID limit / conflict / retire-flood refusals.
+    match multipath.on_recv_frame(mut client, OneRtt, multipath.PathsBlocked(max_path_id: 3)) {
+        Error(e) => {
+            if multipath.registry_error_code(e) != Some(multipath.ERR_PROTOCOL_VIOLATION) {
+                fail("PATHS_BLOCKED > local_max_path_id must be PROTOCOL_VIOLATION")
+            }
+        },
+        _ => fail("PATHS_BLOCKED > local_max_path_id must fail"),
+    }
+    match multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath
+            .PathNewConnectionId(multipath.PathNewCidFields(
+            path_id: 3,
+            sequence: 0,
+            retire_prior_to: 0,
+            cid: make_cid_bytes(0x5e, 3, 0),
+            reset_token: make_token_bytes(0x5e, 3, 0),
+        )),
+    ) {
+        Error(e) => {
+            if multipath.registry_error_code(e) != Some(multipath.ERR_PROTOCOL_VIOLATION) {
+                fail("PATH_NEW_CONNECTION_ID > local_max_path_id must be PROTOCOL_VIOLATION")
+            }
+        },
+        _ => fail("PATH_NEW_CONNECTION_ID > local_max_path_id must fail"),
+    }
+    // Gap exceeding remote_cid_window (5) -> ERR_CONNECTION_ID_LIMIT_ERROR (0x09).
+    match multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath
+            .PathNewConnectionId(multipath.PathNewCidFields(
+            path_id: 1,
+            sequence: 5,
+            retire_prior_to: 0,
+            cid: make_cid_bytes(0x5e, 1, 5),
+            reset_token: make_token_bytes(0x5e, 1, 5),
+        )),
+    ) {
+        Error(e) => {
+            if multipath.registry_error_code(e) != Some(multipath.ERR_CONNECTION_ID_LIMIT_ERROR) {
+                fail("window gap must map to ERR_CONNECTION_ID_LIMIT_ERROR")
+            }
+        },
+        _ => fail("window gap must fail"),
+    }
+
+    // Retire flood past max_pending_retires -> ERR_CONNECTION_ID_LIMIT_ERROR (0x09).
+    let mut small_retire_cfg = cfg
+    small_retire_cfg.max_pending_retires = 3
+    let mut flood_reg = result
+        .unwrap(multipath.registry_new(mp, small_retire_cfg, c_init, s_init, None, 0))
+    let _ = result
+        .unwrap(multipath.on_recv_frame(
+        mut flood_reg,
+        OneRtt,
+        multipath
+            .PathNewConnectionId(multipath.PathNewCidFields(
+            path_id: 0,
+            sequence: 2,
+            retire_prior_to: 2,
+            cid: make_cid_bytes(0x5e, 0, 2),
+            reset_token: make_token_bytes(0x5e, 0, 2),
+        )),
+    ))
+    let _ = result
+        .unwrap(multipath.on_recv_frame(
+        mut flood_reg,
+        OneRtt,
+        multipath
+            .PathNewConnectionId(multipath.PathNewCidFields(
+            path_id: 0,
+            sequence: 3,
+            retire_prior_to: 3,
+            cid: make_cid_bytes(0x5e, 0, 3),
+            reset_token: make_token_bytes(0x5e, 0, 3),
+        )),
+    ))
+    // 4th pending retirement exceeds max_pending_retires = 3 -> ERR_CONNECTION_ID_LIMIT_ERROR.
+    match multipath.on_recv_frame(
+        mut flood_reg,
+        OneRtt,
+        multipath
+            .PathNewConnectionId(multipath.PathNewCidFields(
+            path_id: 0,
+            sequence: 4,
+            retire_prior_to: 4,
+            cid: make_cid_bytes(0x5e, 0, 4),
+            reset_token: make_token_bytes(0x5e, 0, 4),
+        )),
+    ) {
+        Error(e) => {
+            if multipath.registry_error_code(e) != Some(multipath.ERR_CONNECTION_ID_LIMIT_ERROR) {
+                fail("retire flood must map to ERR_CONNECTION_ID_LIMIT_ERROR")
+            }
+        },
+        _ => fail("retire flood must fail"),
+    }
+
+    // 9. Local supply guards: wrong length, duplicate CID across paths, unhandled frame.
+    match multipath.supply_local_cid(
+        mut client,
+        1,
+        b"\x01\x02\x03",
+        make_token_bytes(0xc1, 1, 1),
+        0,
+    ) {
+        Error(CidLengthMismatch) => {},
+        _ => fail("mismatched local CID length must fail"),
+    }
+    match multipath.supply_local_cid(
+        mut client,
+        1,
+        make_cid_bytes(0xc1, 0, 1),
+        make_token_bytes(0xc1, 1, 1),
+        0,
+    ) {
+        Error(DuplicateLocalCid) => {},
+        _ => fail("duplicate local CID across paths must fail"),
+    }
+    match multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath.PathStatusBackup(path_id: 0, status_seq_no: 1),
+    ) {
+        Error(UnhandledFrame(ft)) => {
+            if ft != multipath.FRAME_PATH_STATUS_BACKUP {
+                fail("wrong frame type on UnhandledFrame")
+            }
+        },
+        _ => fail("non-CID/path-ID frame must return UnhandledFrame"),
+    }
+
+    // 10. PATH_CIDS_BLOCKED with next_seq > 0 before any CID is issued for an active path is refused.
+    match multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath.PathCidsBlocked(path_id: 1, next_seq: 1),
+    ) {
+        Error(e) => {
+            if multipath.registry_error_code(e) != Some(multipath.ERR_PROTOCOL_VIOLATION) {
+                fail(
+                    "PATH_CIDS_BLOCKED next_seq > 0 on uninitialized path must be PROTOCOL_VIOLATION",
+                )
+            }
+        },
+        _ => fail("PATH_CIDS_BLOCKED next_seq > 0 on uninitialized path must fail"),
+    }
+    if result
+        .unwrap(multipath.on_recv_frame(
+        mut client,
+        OneRtt,
+        multipath.PathCidsBlocked(path_id: 1, next_seq: 0),
+    ))
+        != PathCidsBlockedObserved(path_id: 1, next_seq: 0) {
+        fail("PATH_CIDS_BLOCKED next_seq == 0 on uninitialized path should be accepted")
+    }
+    Ok(())
+}
+
+@test
+fn rotation_loss_draining_retire_and_server_send_blocking() -> Result[(), ()] {
+    let cid_limit = multipath.CID_QUEUE_LEN
+    let c_init = make_cid_bytes(0xc1, 0, 0)
+    let s_init = make_cid_bytes(0x5e, 0, 0)
+    let mut cfg = multipath.registry_default_config(cid_limit)
+    cfg.local_cid_lifetime = Some(1000)
+
+    let mut server = result
+        .unwrap(multipath.registry_new(mp_negotiated(Server, 3, 3), cfg, s_init, c_init, None, 0))
+    // Server accepts remote path 1 before client's PATH_NEW_CONNECTION_ID arrives:
+    // require_remote_cid_for_send must queue PATH_CIDS_BLOCKED(1, 0).
+    if !result.unwrap(multipath.accept_remote_path(mut server, 1)) {
+        fail("server should accept path 1")
+    }
+    match multipath.require_remote_cid_for_send(mut server, 1) {
+        Error(RemoteCidsExhausted(1)) => {},
+        _ => fail("expected RemoteCidsExhausted(1) on server without client CIDs"),
+    }
+    // discard_remote_cids must refuse to wipe an active non-abandoned path.
+    if multipath.discard_remote_cids(mut server, 0) {
+        fail("discard_remote_cids must return false for non-abandoned path")
+    }
+
+    // Supply path-0 CIDs, send them, then lose seq 1 while on_cid_timeout advances retire_seq to 5.
+    let mut s_counter = 10u64
+    let _ = fulfill_all_cid_needs(mut server, 0x5e, mut s_counter, 0)
+    let mut w1: Bytes = list.new()
+    let mut sent1: List[multipath.SentControlFrame] = list.new()
+    let _ = result
+        .unwrap(multipath.write_control_frames(mut server, OneRtt, 4096, mut w1, mut sent1))
+    // Advance lifetime to t=1000 so retire_seq on path 0 becomes 5, while seq 1 was lost!
+    let req = multipath.on_cid_timeout(mut server, 1000)
+    if req != 3 {
+        fail("expected 3 rotation CIDs requested across paths 0..2")
+    }
+    multipath.on_control_frame_lost(mut server, SentPathNewCid(path_id: 0, sequence: 1))
+    // Retransmitting lost seq 1 must clamp retire_prior_to <= sequence (never InvalidValue!).
+    let mut w2: Bytes = list.new()
+    let mut sent2: List[multipath.SentControlFrame] = list.new()
+    let written2 = result
+        .unwrap(multipath.write_control_frames(mut server, OneRtt, 4096, mut w2, mut sent2))
+    if written2 == 0
+        || list.len(sent2) != 1
+        || sent2[0] != SentPathNewCid(path_id: 0, sequence: 1) {
+        fail("expected clean retransmission of lost seq 1 after timeout")
+    }
+    let dec = result.unwrap(multipath.decode_frame(w2, 0, list.len(w2)))
+    match dec.frame {
+        PathNewConnectionId(f) => {
+            if f.path_id != 0 || f.sequence != 1 || f.retire_prior_to > f.sequence {
+                fail("retransmitted frame violated retire_prior_to <= sequence")
+            }
+        },
+        _ => fail("expected PathNewConnectionId frame"),
+    }
+
+    // Abandon path 1 (still draining, not discarded), then receive PATH_RETIRE_CONNECTION_ID(1, 0):
+    // must retire & unmap without requesting a replacement CID (needs_replacement == false).
+    let _ = result.unwrap(multipath.abandon_path(mut server, 1, 0, false))
+    if multipath.local_cid_deficit(server, 1) != 0 {
+        fail("abandoned path must have zero local_cid_deficit")
+    }
+    match result
+        .unwrap(multipath.on_recv_frame(
+        mut server,
+        OneRtt,
+        multipath.PathRetireConnectionId(path_id: 1, sequence: 0),
+    )) {
+        LocalCidRetired(path_id: 1, sequence: 0, cid: retired_cid, needs_replacement: nr) => {
+            if nr || multipath.resolve_local_cid_key(server, retired_cid) != None {
+                fail("retiring CID on abandoned path must unmap without replacement")
+            }
+        },
+        _ => fail("expected LocalCidRetired for draining path 1"),
+    }
+    if multipath.local_cid_deficit(server, 1) != 0 {
+        fail("retiring CID on abandoned path must not increase deficit")
+    }
+
+    // Interleaved MAX_PATH_ID in-flight ack/loss: raise to 4, send P1(4), raise to 5, send P2(5),
+    // lose P2 then ack P1 -> must still retransmit MAX_PATH_ID(5).
+    let _ = result.unwrap(multipath.set_max_concurrent_paths(mut server, 4))
+    let mut mp1: Bytes = list.new()
+    let mut ms1: List[multipath.SentControlFrame] = list.new()
+    let _ = result.unwrap(multipath.write_control_frames(mut server, OneRtt, 16, mut mp1, mut ms1))
+    let _ = result.unwrap(multipath.set_max_concurrent_paths(mut server, 5))
+    let mut mp2: Bytes = list.new()
+    let mut ms2: List[multipath.SentControlFrame] = list.new()
+    let _ = result.unwrap(multipath.write_control_frames(mut server, OneRtt, 16, mut mp2, mut ms2))
+    lose_all_sent(mut server, ms2)
+    ack_all_sent(mut server, ms1)
+    let mut mp3: Bytes = list.new()
+    let mut ms3: List[multipath.SentControlFrame] = list.new()
+    let _ = result.unwrap(multipath.write_control_frames(mut server, OneRtt, 16, mut mp3, mut ms3))
+    if list.len(ms3) != 1 || ms3[0] != SentMaxPathId(max_path_id: 5) {
+        fail("interleaved loss of higher MAX_PATH_ID followed by lower ack must retransmit latest")
+    }
+    Ok(())
+}

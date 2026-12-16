@@ -1,0 +1,1922 @@
+pub const DEFAULT_MAX_TRACKED_PATHS: u32 = 64
+
+pub const MAX_TRACKED_PATHS: u32 = 256
+
+pub const DEFAULT_MAX_PENDING_RETIRES: u64 = 50
+
+pub const MAX_PENDING_RETIRES: u64 = 256
+
+pub type RegistryConfig: key {
+    local_cid_limit: u64,
+    remote_cid_window: u64,
+    local_cid_lifetime: Option[u64],
+    max_tracked_paths: u32,
+    max_pending_retires: u64,
+    defer_path0_topup: bool,
+}
+
+pub type LocalCidRoute: key {
+    path_id: u32,
+    sequence: u64,
+}
+
+pub type LocalCidNeed: key {
+    path_id: u32,
+    count: u64,
+}
+
+pub type SupplyCidOutcome: key =
+    SupplyQueued(path_id: u32, sequence: u64, cid: CidKey)
+    | SupplyDiscardedAbandoned(path_id: u32, cid: CidKey)
+
+pub type AbandonOutcome: key {
+    path_id: u32,
+    was_last_open_path: bool,
+    retire_remote_reset_token: bool,
+    new_local_max_path_id: Option[u32],
+}
+
+pub type DiscardOutcome {
+    path_id: u32,
+    retired_local_cids: List[CidKey],
+    had_remote_cids: bool,
+}
+
+pub type SentControlFrame: key =
+    SentMaxPathId(max_path_id: u32)
+    | SentPathsBlocked(max_path_id: u32)
+    | SentPathCidsBlocked(path_id: u32, next_seq: u64)
+    | SentPathNewCid(path_id: u32, sequence: u64)
+    | SentPathRetireCid(path_id: u32, sequence: u64)
+
+pub type RecvOutcome: key =
+    RecvNoChange
+    | RemoteMaxPathIdIncreased(new_remote_max: u32, effective_max: u32)
+    | PathsBlockedObserved(max_path_id: u32)
+    | PathCidsBlockedObserved(path_id: u32, next_seq: u64)
+    | RemoteCidStored(path_id: u32, sequence: u64)
+    | RemoteCidUpdated(path_id: u32, active: ActiveRemoteCid, retired_count: u64)
+    | RemoteCidRetiredImmediate(path_id: u32, sequence: u64)
+    | LocalCidRetired(path_id: u32, sequence: u64, cid: CidKey, needs_replacement: bool)
+    | LocalCidAlreadyRetired(path_id: u32, sequence: u64)
+    | PathAbandonedByPeer(outcome: AbandonOutcome)
+    | IgnoredClosedPath(u32)
+
+pub type WireRecvOutcome: key {
+    consumed: u64,
+    outcome: RecvOutcome,
+}
+
+pub type RegistryError =
+    Wire(WireError)
+    | InvalidConfig
+    | PathCapacityExceeded
+    | CidLengthMismatch
+    | DuplicateLocalCid
+    | LocalCidLimitExceeded(u32)
+    | ServerCannotOpenPath
+    | ClientCannotAcceptRemotePath
+    | MaxPathIdReached
+    | RemoteCidsExhausted(u32)
+    | PathAlreadyClosed(u32)
+    | LastOpenPath
+    | ConnectionIdLimitExceeded(u64)
+    | ProtocolViolation(u64)
+    | UnhandledFrame(u64)
+
+type LocalCidEntry: key {
+    sequence: u64,
+    cid: CidKey,
+    reset_token: ResetToken,
+    pending: bool,
+    in_flight: u32,
+    acked: bool,
+}
+
+type CidTimestamp: key {
+    sequence: u64,
+    expire_at: u64,
+}
+
+type LocalPathState {
+    initialized: bool,
+    next_seq: u64,
+    sent: u64,
+    prev_retire_seq: u64,
+    retire_seq: u64,
+    active: List[LocalCidEntry],
+    retire_timestamps: List[CidTimestamp],
+}
+
+type PathSlot {
+    path_id: u32,
+    open: bool,
+    peer_abandoned: bool,
+    local: LocalPathState,
+    local_need: u64,
+    remote: Option[RemoteCidQueue],
+}
+
+type TrackedRetireCid: key {
+    path_id: u32,
+    sequence: u64,
+    pending: bool,
+    in_flight: u32,
+}
+
+type TrackedCidsBlocked: key {
+    path_id: u32,
+    next_seq: u64,
+    pending: bool,
+    in_flight: u32,
+}
+
+/// Bounded path-ID and per-path connection-ID registry for negotiated QUIC multipath.
+/// The caller supplies concrete local CIDs and reset tokens from its own steered issuer.
+pub type PathCidRegistry {
+    negotiated: NegotiatedExtensions,
+    config: RegistryConfig,
+    local_cid_len: u64,
+    max_concurrent_paths: u32,
+    max_path_id_with_cids: u32,
+    max_ever_used_path_id: u32,
+    abandoned_paths: PathIdRangeSet,
+    paths: List[PathSlot],
+    path_index: Map[u32, u64],
+    cid_to_path: Map[CidKey, LocalCidRoute],
+    max_path_id_pending: bool,
+    max_path_id_acked: Option[u32],
+    max_path_id_in_flight: u32,
+    paths_blocked_pending: Option[u32],
+    paths_blocked_acked: Option[u32],
+    paths_blocked_in_flight: u32,
+    cids_blocked_out: List[TrackedCidsBlocked],
+    retire_out: List[TrackedRetireCid],
+}
+
+pub fn registry_default_config(local_cid_limit: u64) -> RegistryConfig noalloc {
+    RegistryConfig(
+        local_cid_limit: local_cid_limit,
+        remote_cid_window: CID_QUEUE_LEN,
+        local_cid_lifetime: None,
+        max_tracked_paths: DEFAULT_MAX_TRACKED_PATHS,
+        max_pending_retires: DEFAULT_MAX_PENDING_RETIRES,
+        defer_path0_topup: false,
+    )
+}
+
+/// Maps peer-caused registry errors to the QUIC transport error code for CONNECTION_CLOSE.
+pub fn registry_error_code(err: RegistryError) -> Option[u64] noalloc {
+    match err {
+        Wire(w) => transport_error_code(w),
+        ConnectionIdLimitExceeded(_) => Some(ERR_CONNECTION_ID_LIMIT_ERROR),
+        ProtocolViolation(_) => Some(ERR_PROTOCOL_VIOLATION),
+        _ => None,
+    }
+}
+
+/// Returns the offending frame type when a registry error is attributable to a wire frame.
+pub fn registry_error_frame_type(err: RegistryError) -> Option[u64] noalloc {
+    match err {
+        Wire(w) => error_frame_type(w),
+        ConnectionIdLimitExceeded(ft) | ProtocolViolation(ft) | UnhandledFrame(ft) => Some(ft),
+        _ => None,
+    }
+}
+
+fn empty_local_path_state() -> LocalPathState {
+    LocalPathState(
+        initialized: false,
+        next_seq: 0,
+        sent: 0,
+        prev_retire_seq: 0,
+        retire_seq: 0,
+        active: list.new(),
+        retire_timestamps: list.new(),
+    )
+}
+
+fn mp_state(reg: PathCidRegistry) -> MultipathNegotiated noalloc {
+    option.unwrap(reg.negotiated.multipath)
+}
+
+pub fn local_max_path_id(reg: PathCidRegistry) -> u32 noalloc {
+    mp_state(reg).local_max_path_id
+}
+
+pub fn remote_max_path_id(reg: PathCidRegistry) -> u32 noalloc {
+    mp_state(reg).remote_max_path_id
+}
+
+pub fn max_path_id(reg: PathCidRegistry) -> u32 noalloc {
+    let mp = mp_state(reg)
+    if mp.local_max_path_id < mp.remote_max_path_id {
+        mp.local_max_path_id
+    } else {
+        mp.remote_max_path_id
+    }
+}
+
+pub fn max_concurrent_paths(reg: PathCidRegistry) -> u32 noalloc {
+    reg.max_concurrent_paths
+}
+
+pub fn is_path_abandoned(reg: PathCidRegistry, path_id: u32) -> bool noalloc {
+    path_id_set_contains(reg.abandoned_paths, path_id)
+}
+
+pub fn abandoned_path_count(reg: PathCidRegistry) -> u64 noalloc {
+    path_id_set_len(reg.abandoned_paths)
+}
+
+pub fn tracked_path_count(reg: PathCidRegistry) -> u64 noalloc {
+    list.len(reg.paths)
+}
+
+pub fn local_cid_route_count(reg: PathCidRegistry) -> u64 noalloc {
+    map.len(reg.cid_to_path)
+}
+
+pub fn pending_retire_count(reg: PathCidRegistry) -> u64 noalloc {
+    list.len(reg.retire_out)
+}
+
+pub fn is_path_open(reg: PathCidRegistry, path_id: u32) -> bool noalloc {
+    if is_path_abandoned(reg, path_id) {
+        return false
+    }
+    match map.get(reg.path_index, path_id) {
+        Some(idx) => reg.paths[idx].open,
+        None => false,
+    }
+}
+
+pub fn open_path_count(reg: PathCidRegistry) -> u64 noalloc {
+    let mut count = 0u64
+    let n = list.len(reg.paths)
+    for i in 0u64 .. n {
+        if reg.paths[i].open && !is_path_abandoned(reg, reg.paths[i].path_id) {
+            count += 1
+        }
+    }
+    count
+}
+
+pub fn resolve_local_cid_key(reg: PathCidRegistry, key: CidKey) -> Option[LocalCidRoute] noalloc {
+    match map.get(reg.cid_to_path, key) {
+        Some(r) => Some(LocalCidRoute(path_id: r.path_id, sequence: r.sequence)),
+        None => None,
+    }
+}
+
+/// Resolves a destination CID slice directly from a packet buffer without heap allocation.
+pub fn resolve_local_cid_slice(
+    reg: PathCidRegistry,
+    packet: Bytes,
+    at: u64,
+    len: u64,
+) -> Option[LocalCidRoute] noalloc {
+    match cid_key_from_slice(packet, at, len) {
+        Ok(key) => resolve_local_cid_key(reg, key),
+        Error(_) => None,
+    }
+}
+
+pub fn active_remote_cid(reg: PathCidRegistry, path_id: u32) -> Option[ActiveRemoteCid] noalloc {
+    if is_path_abandoned(reg, path_id) {
+        return None
+    }
+    let Some(idx) = map.get(reg.path_index, path_id) else {
+        return None
+    }
+    let Some(q) = reg.paths[idx].remote else {
+        return None
+    }
+    remote_cid_active(q)
+}
+
+pub fn active_remote_cid_seq(reg: PathCidRegistry, path_id: u32) -> Option[u64] noalloc {
+    match active_remote_cid(reg, path_id) {
+        Some(a) => Some(a.sequence),
+        None => None,
+    }
+}
+
+pub fn remote_cid_count_remaining(reg: PathCidRegistry, path_id: u32) -> u64 noalloc {
+    if is_path_abandoned(reg, path_id) {
+        return 0
+    }
+    let Some(idx) = map.get(reg.path_index, path_id) else {
+        return 0
+    }
+    let Some(q) = reg.paths[idx].remote else {
+        return 0
+    }
+    remote_cid_remaining(q)
+}
+
+pub fn local_active_cid_count(reg: PathCidRegistry, path_id: u32) -> u64 noalloc {
+    let Some(idx) = map.get(reg.path_index, path_id) else {
+        return 0
+    }
+    list.len(reg.paths[idx].local.active)
+}
+
+pub fn local_active_cid_seq_bounds(
+    reg: PathCidRegistry,
+    path_id: u32,
+) -> Option[(u64, u64)] noalloc {
+    let Some(idx) = map.get(reg.path_index, path_id) else {
+        return None
+    }
+    let n = list.len(reg.paths[idx].local.active)
+    if n == 0 {
+        return None
+    }
+    let mut lo = reg.paths[idx].local.active[0].sequence
+    let mut hi = lo
+    for i in 1u64 .. n {
+        let s = reg.paths[idx].local.active[i].sequence
+        if s < lo {
+            lo = s
+        }
+        if s > hi {
+            hi = s
+        }
+    }
+    Some((lo, hi))
+}
+
+pub fn local_cid_deficit(reg: PathCidRegistry, path_id: u32) -> u64 noalloc {
+    if is_path_abandoned(reg, path_id) {
+        return 0
+    }
+    let Some(idx) = map.get(reg.path_index, path_id) else {
+        return 0
+    }
+    reg.paths[idx].local_need
+}
+
+pub fn total_local_cid_deficit(reg: PathCidRegistry) -> u64 noalloc {
+    let mut total = 0u64
+    let n = list.len(reg.paths)
+    for i in 0u64 .. n {
+        if !is_path_abandoned(reg, reg.paths[i].path_id) {
+            total += reg.paths[i].local_need
+        }
+    }
+    total
+}
+
+/// Returns the lowest path_id that currently needs locally issued CIDs from the caller.
+pub fn next_cid_need(reg: PathCidRegistry) -> Option[LocalCidNeed] noalloc {
+    let mut found: Option[LocalCidNeed] = None
+    let n = list.len(reg.paths)
+    for i in 0u64 .. n {
+        let pid = reg.paths[i].path_id
+        let need = reg.paths[i].local_need
+        if need > 0 && !is_path_abandoned(reg, pid) {
+            match found {
+                None => {
+                    found = Some(LocalCidNeed(path_id: pid, count: need))
+                },
+                Some(best) => {
+                    if pid < best.path_id {
+                        found = Some(LocalCidNeed(path_id: pid, count: need))
+                    }
+                },
+            }
+        }
+    }
+    found
+}
+
+/// Earliest local CID retirement deadline across all non-abandoned tracked paths.
+pub fn next_cid_retirement_at(reg: PathCidRegistry) -> Option[(u32, u64)] noalloc {
+    let mut best: Option[(u32, u64)] = None
+    let n = list.len(reg.paths)
+    for i in 0u64 .. n {
+        let pid = reg.paths[i].path_id
+        if is_path_abandoned(reg, pid) {
+            continue
+        }
+        if list.len(reg.paths[i].local.retire_timestamps) == 0 {
+            continue
+        }
+        let ts = reg.paths[i].local.retire_timestamps[0].expire_at
+        match best {
+            None => {
+                best = Some((pid, ts))
+            },
+            Some((best_pid, best_ts)) => {
+                if ts < best_ts || (ts == best_ts && pid < best_pid) {
+                    best = Some((pid, ts))
+                }
+            },
+        }
+    }
+    best
+}
+
+pub fn has_pending_control_frames(reg: PathCidRegistry) -> bool noalloc {
+    if reg.max_path_id_pending || reg.paths_blocked_pending != None {
+        return true
+    }
+    let cb_n = list.len(reg.cids_blocked_out)
+    for i in 0u64 .. cb_n {
+        if reg.cids_blocked_out[i].pending {
+            return true
+        }
+    }
+    let r_n = list.len(reg.retire_out)
+    for i in 0u64 .. r_n {
+        if reg.retire_out[i].pending {
+            return true
+        }
+    }
+    let p_n = list.len(reg.paths)
+    for i in 0u64 .. p_n {
+        if is_path_abandoned(reg, reg.paths[i].path_id) {
+            continue
+        }
+        let a_n = list.len(reg.paths[i].local.active)
+        for j in 0u64 .. a_n {
+            if reg.paths[i].local.active[j].pending {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn sat_add_u32(a: u32, b: u32) -> u32 noalloc {
+    let a64: u64 = int.widen(a)
+    let b64: u64 = int.widen(b)
+    let sum = a64 + b64
+    let max64: u64 = int.widen(MAX_PATH_ID)
+    if sum > max64 {
+        MAX_PATH_ID
+    } else {
+        int.narrow(sum)
+    }
+}
+
+fn sat_sub_u32(a: u32, b: u32) -> u32 noalloc {
+    if a > b {
+        a - b
+    } else {
+        0
+    }
+}
+
+fn track_local_lifetime(
+    mut state: LocalPathState,
+    sequence: u64,
+    now: u64,
+    lifetime: Option[u64],
+) -> Result[(), RegistryError] {
+    let Some(dur) = lifetime else {
+        return Ok(())
+    }
+    if now > int.U64_MAX - dur {
+        return Ok(())
+    }
+    let expire_at = now + dur
+    let n = list.len(state.retire_timestamps)
+    if n > 0 && state.retire_timestamps[n - 1].expire_at == expire_at {
+        if sequence > state.retire_timestamps[n - 1].sequence {
+            state.retire_timestamps[n - 1].sequence = sequence
+        }
+        return Ok(())
+    }
+    if let Error(e) = list.try_reserve(mut state.retire_timestamps, 1) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    list.push(mut state.retire_timestamps, CidTimestamp(sequence: sequence, expire_at: expire_at))
+    Ok(())
+}
+
+fn ensure_path_slot(mut reg: PathCidRegistry, path_id: u32) -> Result[u64, RegistryError] {
+    if let Some(idx) = map.get(reg.path_index, path_id) {
+        return Ok(idx)
+    }
+    if list.len(reg.paths) >= int.widen(reg.config.max_tracked_paths) {
+        return Error(PathCapacityExceeded)
+    }
+    if let Error(e) = list.try_reserve(mut reg.paths, 1) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    if let Error(e) = map.try_reserve(mut reg.path_index, 1) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    let idx = list.len(reg.paths)
+    list.push(
+        mut reg.paths,
+        PathSlot(
+            path_id: path_id,
+            open: false,
+            peer_abandoned: false,
+            local: empty_local_path_state(),
+            local_need: 0,
+            remote: None,
+        ),
+    )
+    map.insert(mut reg.path_index, path_id, idx)
+    Ok(idx)
+}
+
+fn queue_first_path_cids(mut reg: PathCidRegistry) -> Result[(), RegistryError] {
+    let eff = max_path_id(reg)
+    let eff64: u64 = int.widen(eff)
+    while true {
+        let cur64: u64 = int.widen(reg.max_path_id_with_cids)
+        if cur64 >= eff64 {
+            break
+        }
+        let next_p: u32 = reg.max_path_id_with_cids + 1
+        if !is_path_abandoned(reg, next_p) {
+            let idx = ensure_path_slot(mut reg, next_p)?
+            if reg.paths[idx].local.next_seq == 0 && reg.paths[idx].local_need == 0 {
+                reg.paths[idx].local_need = reg.config.local_cid_limit
+            }
+        }
+        reg.max_path_id_with_cids = next_p
+    }
+    Ok(())
+}
+
+fn queue_retire_cid(
+    mut reg: PathCidRegistry,
+    path_id: u32,
+    sequence: u64,
+) -> Result[(), RegistryError] {
+    let n = list.len(reg.retire_out)
+    for i in 0u64 .. n {
+        if reg.retire_out[i].path_id == path_id && reg.retire_out[i].sequence == sequence {
+            return Ok(())
+        }
+    }
+    if n >= reg.config.max_pending_retires {
+        return Error(ConnectionIdLimitExceeded(FRAME_PATH_NEW_CONNECTION_ID))
+    }
+    if let Error(e) = list.try_reserve(mut reg.retire_out, 1) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    list.push(
+        mut reg.retire_out,
+        TrackedRetireCid(path_id: path_id, sequence: sequence, pending: true, in_flight: 0),
+    )
+    Ok(())
+}
+
+fn queue_retire_range(
+    mut reg: PathCidRegistry,
+    path_id: u32,
+    start_seq: u64,
+    end_seq: u64,
+) -> Result[u64, RegistryError] {
+    let mut seq = start_seq
+    let mut queued = 0u64
+    while seq < end_seq {
+        queue_retire_cid(mut reg, path_id, seq)?
+        queued += 1
+        seq += 1
+    }
+    Ok(queued)
+}
+
+fn queue_paths_blocked(mut reg: PathCidRegistry, max_path: u32) noalloc {
+    match reg.paths_blocked_pending {
+        None => {
+            reg.paths_blocked_pending = Some(max_path)
+        },
+        Some(prev) => {
+            if max_path > prev {
+                reg.paths_blocked_pending = Some(max_path)
+            }
+        },
+    }
+}
+
+fn queue_path_cids_blocked(
+    mut reg: PathCidRegistry,
+    path_id: u32,
+    next_seq: u64,
+) -> Result[(), RegistryError] {
+    let n = list.len(reg.cids_blocked_out)
+    for i in 0u64 .. n {
+        if reg.cids_blocked_out[i].path_id == path_id {
+            if next_seq > reg.cids_blocked_out[i].next_seq {
+                reg.cids_blocked_out[i].next_seq = next_seq
+            }
+            reg.cids_blocked_out[i].pending = true
+            return Ok(())
+        }
+    }
+    if n >= int.widen(reg.config.max_tracked_paths) {
+        return Error(PathCapacityExceeded)
+    }
+    if let Error(e) = list.try_reserve(mut reg.cids_blocked_out, 1) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    list.push(
+        mut reg.cids_blocked_out,
+        TrackedCidsBlocked(path_id: path_id, next_seq: next_seq, pending: true, in_flight: 0),
+    )
+    Ok(())
+}
+
+fn drop_pending_cids_blocked(mut reg: PathCidRegistry, path_id: u32) noalloc {
+    let n = list.len(reg.cids_blocked_out)
+    for i in 0u64 .. n {
+        if reg.cids_blocked_out[i].path_id == path_id {
+            let last = n - 1
+            list.swap(mut reg.cids_blocked_out, i, last)
+            let _ = list.pop(mut reg.cids_blocked_out)
+            return
+        }
+    }
+}
+
+/// Creates a path-ID and CID registry for a negotiated multipath connection.
+/// Refuses non-multipath negotiations, zero-length CIDs, and invalid or excessive bounds.
+pub fn registry_new(
+    negotiated: NegotiatedExtensions,
+    config: RegistryConfig,
+    init_local_cid: Bytes,
+    init_remote_cid: Bytes,
+    init_remote_reset_token: Option[Bytes],
+    now: u64,
+) -> Result[PathCidRegistry, RegistryError] {
+    let Some(mp) = negotiated.multipath else {
+        return Error(Wire(NotNegotiated(0)))
+    }
+    if config.local_cid_limit < MIN_CID_LIMIT
+        || config.local_cid_limit > MAX_LOCAL_CID_LIMIT
+        || config.remote_cid_window < MIN_CID_LIMIT
+        || config.remote_cid_window > MAX_REMOTE_CID_WINDOW
+        || config.max_tracked_paths == 0
+        || config.max_tracked_paths > MAX_TRACKED_PATHS
+        || config.max_pending_retires == 0
+        || config.max_pending_retires > MAX_PENDING_RETIRES {
+        return Error(InvalidConfig)
+    }
+    let local_key = cid_key_from_bytes(init_local_cid) ?=> |e| Wire(e)
+    let remote_key = cid_key_from_bytes(init_remote_cid) ?=> |e| Wire(e)
+    let remote_tok = match init_remote_reset_token {
+        Some(tb) => Some(reset_token_from_bytes(tb) ?=> |e| Wire(e)),
+        None => None,
+    }
+    let initial_local_max64: u64 = int.widen(mp.local_max_path_id)
+    let initial_local_paths = initial_local_max64 + 1
+    let max_tracked64: u64 = int.widen(config.max_tracked_paths)
+    if initial_local_paths > max_tracked64 {
+        return Error(PathCapacityExceeded)
+    }
+    let max_conc: u32 = int.narrow(initial_local_paths)
+    let remote_q = remote_cid_queue_new(remote_key, remote_tok, config.remote_cid_window)
+        ?=> |_| InvalidConfig
+    let mut local0 = empty_local_path_state()
+    local0.initialized = true
+    local0.next_seq = 1
+    local0.sent = 1
+    if let Error(e) = list.try_reserve(mut local0.active, config.local_cid_limit + 1) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    list.push(
+        mut local0.active,
+        LocalCidEntry(
+            sequence: 0,
+            cid: local_key,
+            reset_token: zero_reset_token(),
+            pending: false,
+            in_flight: 0,
+            acked: true,
+        ),
+    )
+    track_local_lifetime(mut local0, 0, now, config.local_cid_lifetime)?
+    let mut paths: List[PathSlot] = list.new()
+    let mut path_index: Map[u32, u64] = map.new()
+    let mut cid_to_path: Map[CidKey, LocalCidRoute] = map.new()
+    let initial_eff_max64: u64 = int.widen(mp.initial_max_path_id)
+    let initial_eff_paths = initial_eff_max64 + 1
+    if let Error(e) = list.try_reserve(mut paths, initial_eff_paths) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    if let Error(e) = map.try_reserve(mut path_index, initial_eff_paths) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    if let Error(e) = map.try_reserve(mut cid_to_path, initial_eff_paths * config.local_cid_limit) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    let need0: u64 = if config.defer_path0_topup {
+        0u64
+    } else {
+        config.local_cid_limit - 1
+    }
+    list.push(
+        mut paths,
+        PathSlot(
+            path_id: 0,
+            open: true,
+            peer_abandoned: false,
+            local: take local0,
+            local_need: need0,
+            remote: Some(remote_q),
+        ),
+    )
+    map.insert(mut path_index, 0u32, 0u64)
+    map.insert(mut cid_to_path, local_key, LocalCidRoute(path_id: 0, sequence: 0))
+    let mut reg = PathCidRegistry(
+        negotiated: negotiated,
+        config: config,
+        local_cid_len: cid_key_len(local_key),
+        max_concurrent_paths: max_conc,
+        max_path_id_with_cids: 0,
+        max_ever_used_path_id: 0,
+        abandoned_paths: path_id_set_new(MAX_ABANDONED_RANGES),
+        paths: take paths,
+        path_index: take path_index,
+        cid_to_path: take cid_to_path,
+        max_path_id_pending: false,
+        max_path_id_acked: None,
+        max_path_id_in_flight: 0,
+        paths_blocked_pending: None,
+        paths_blocked_acked: None,
+        paths_blocked_in_flight: 0,
+        cids_blocked_out: list.new(),
+        retire_out: list.new(),
+    )
+    queue_first_path_cids(mut reg)?
+    Ok(take reg)
+}
+
+/// Registers a path-0 local CID that was already issued and sent during the handshake before
+/// multipath activation (e.g. server-side single-path NEW_CONNECTION_ID frames).
+pub fn register_preissued_path0_cid(
+    mut reg: PathCidRegistry,
+    sequence: u64,
+    cid: Bytes,
+    reset_token: Bytes,
+    now: u64,
+) -> Result[(), RegistryError] {
+    if sequence == 0 || sequence > MAX_VARINT {
+        return Error(Wire(InvalidValue))
+    }
+    let cid_key = cid_key_from_bytes(cid) ?=> |e| Wire(e)
+    if cid_key_len(cid_key) != reg.local_cid_len {
+        return Error(CidLengthMismatch)
+    }
+    let tok = reset_token_from_bytes(reset_token) ?=> |e| Wire(e)
+    if is_path_abandoned(reg, 0) {
+        return Error(PathAlreadyClosed(0))
+    }
+    if map.contains(reg.cid_to_path, cid_key) {
+        return Error(DuplicateLocalCid)
+    }
+    let Some(idx) = map.get(reg.path_index, 0u32) else {
+        return Error(PathAlreadyClosed(0))
+    }
+    if list.len(reg.paths[idx].local.active) >= reg.config.local_cid_limit {
+        return Error(LocalCidLimitExceeded(0))
+    }
+    let active_n = list.len(reg.paths[idx].local.active)
+    for i in 0u64 .. active_n {
+        if reg.paths[idx].local.active[i].sequence == sequence {
+            return Error(DuplicateLocalCid)
+        }
+    }
+    if let Error(e) = list.try_reserve(mut reg.paths[idx].local.active, 1) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    if let Error(e) = map.try_reserve(mut reg.cid_to_path, 1) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    list.push(
+        mut reg.paths[idx].local.active,
+        LocalCidEntry(
+            sequence: sequence,
+            cid: cid_key,
+            reset_token: tok,
+            pending: false,
+            in_flight: 0,
+            acked: true,
+        ),
+    )
+    if sequence >= reg.paths[idx].local.next_seq {
+        reg.paths[idx].local.next_seq = sequence + 1
+    }
+    if sequence >= reg.paths[idx].local.sent {
+        reg.paths[idx].local.sent = sequence + 1
+    }
+    if reg.paths[idx].local_need > 0 {
+        reg.paths[idx].local_need -= 1
+    }
+    track_local_lifetime(mut reg.paths[idx].local, sequence, now, reg.config.local_cid_lifetime)?
+    map.insert(mut reg.cid_to_path, cid_key, LocalCidRoute(path_id: 0, sequence: sequence))
+    Ok(())
+}
+
+/// Registers a newly generated local CID and reset token for path_id and queues its
+/// PATH_NEW_CONNECTION_ID frame. If path_id was abandoned while issuance was in flight,
+/// the CID is discarded without queuing a frame so the caller can retire it immediately.
+pub fn supply_local_cid(
+    mut reg: PathCidRegistry,
+    path_id: u32,
+    cid: Bytes,
+    reset_token: Bytes,
+    now: u64,
+) -> Result[SupplyCidOutcome, RegistryError] {
+    let cid_key = cid_key_from_bytes(cid) ?=> |e| Wire(e)
+    if cid_key_len(cid_key) != reg.local_cid_len {
+        return Error(CidLengthMismatch)
+    }
+    let tok = reset_token_from_bytes(reset_token) ?=> |e| Wire(e)
+    let local_limit = local_max_path_id(reg)
+    if path_id > local_limit {
+        return Error(Wire(PathIdLimitExceeded(
+            frame_type: FRAME_PATH_NEW_CONNECTION_ID,
+            path_id: path_id,
+            limit: local_limit,
+        )))
+    }
+    if is_path_abandoned(reg, path_id) {
+        return Ok(SupplyDiscardedAbandoned(path_id: path_id, cid: cid_key))
+    }
+    if map.contains(reg.cid_to_path, cid_key) {
+        return Error(DuplicateLocalCid)
+    }
+    let idx = ensure_path_slot(mut reg, path_id)?
+    let active_len = list.len(reg.paths[idx].local.active)
+    // Allow local_cid_limit + 1 temporarily during lifetime-driven rotation with retire_prior_to.
+    if reg.paths[idx].local_need == 0 && active_len >= reg.config.local_cid_limit {
+        return Error(LocalCidLimitExceeded(path_id))
+    }
+    if active_len >= reg.config.local_cid_limit + 1 {
+        return Error(LocalCidLimitExceeded(path_id))
+    }
+    let seq = reg.paths[idx].local.next_seq
+    if seq > MAX_VARINT {
+        return Error(Wire(VarintOverflow))
+    }
+    if let Error(e) = list.try_reserve(mut reg.paths[idx].local.active, 1) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    if let Error(e) = map.try_reserve(mut reg.cid_to_path, 1) {
+        return Error(Wire(NoCapacity(e)))
+    }
+    reg.paths[idx].local.initialized = true
+    reg.paths[idx].local.next_seq = seq + 1
+    list.push(
+        mut reg.paths[idx].local.active,
+        LocalCidEntry(
+            sequence: seq,
+            cid: cid_key,
+            reset_token: tok,
+            pending: true,
+            in_flight: 0,
+            acked: false,
+        ),
+    )
+    track_local_lifetime(mut reg.paths[idx].local, seq, now, reg.config.local_cid_lifetime)?
+    map.insert(mut reg.cid_to_path, cid_key, LocalCidRoute(path_id: path_id, sequence: seq))
+    if reg.paths[idx].local_need > 0 {
+        reg.paths[idx].local_need -= 1
+    }
+    Ok(SupplyQueued(path_id: path_id, sequence: seq, cid: cid_key))
+}
+
+fn active_has_seq_in_range(active: List[LocalCidEntry], lo: u64, hi: u64) -> bool noalloc {
+    let n = list.len(active)
+    for i in 0u64 .. n {
+        let s = active[i].sequence
+        if s >= lo && s < hi {
+            return true
+        }
+    }
+    false
+}
+
+fn pop_front_timestamp(mut ts: List[CidTimestamp]) -> Option[CidTimestamp] noalloc {
+    let n = list.len(ts)
+    if n == 0 {
+        return None
+    }
+    let first = ts[0]
+    let mut i = 0u64
+    while i + 1 < n {
+        ts[i] = ts[i + 1]
+        i += 1
+    }
+    let _ = list.pop(mut ts)
+    Some(first)
+}
+
+fn local_state_on_timeout(mut state: LocalPathState) -> bool noalloc {
+    let unretired_ids_found = active_has_seq_in_range(
+        state.active,
+        state.prev_retire_seq,
+        state.retire_seq,
+    )
+    let current_retire_prior_to = state.retire_seq
+    let next_retire_seq = match pop_front_timestamp(mut state.retire_timestamps) {
+        Some(entry) => {
+            if entry.sequence < int.U64_MAX {
+                Some(entry.sequence + 1)
+            } else {
+                Some(int.U64_MAX)
+            }
+        },
+        None => None,
+    }
+    if !unretired_ids_found {
+        state.prev_retire_seq = state.retire_seq
+        if let Some(next_rpt) = next_retire_seq {
+            if next_rpt > state.retire_seq {
+                state.retire_seq = next_rpt
+            }
+        }
+    }
+    active_has_seq_in_range(state.active, current_retire_prior_to, state.retire_seq)
+}
+
+/// Processes all expired local CID lifetimes at or before `now`.
+/// Advances `retire_prior_to` per RFC 9000 §5.1.2 and records 1 replacement CID need for each
+/// path that still has active expired CIDs to push. Returns the number of rotation CIDs requested.
+pub fn on_cid_timeout(mut reg: PathCidRegistry, now: u64) -> u64 noalloc {
+    let mut requested = 0u64
+    let n = list.len(reg.paths)
+    for i in 0u64 .. n {
+        if is_path_abandoned(reg, reg.paths[i].path_id) {
+            continue
+        }
+        while list.len(reg.paths[i].local.retire_timestamps) > 0
+            && reg.paths[i].local.retire_timestamps[0].expire_at <= now {
+            if local_state_on_timeout(mut reg.paths[i].local) {
+                reg.paths[i].local_need += 1
+                requested += 1
+            }
+        }
+    }
+    requested
+}
+
+/// Updates path 0's initial remote CID before any remote CID rotation occurs.
+pub fn update_initial_remote_cid(
+    mut reg: PathCidRegistry,
+    cid: Bytes,
+) -> Result[(), RegistryError] {
+    let cid_key = cid_key_from_bytes(cid) ?=> |e| Wire(e)
+    if is_path_abandoned(reg, 0) {
+        return Error(PathAlreadyClosed(0))
+    }
+    let Some(idx_v) = map.get(reg.path_index, 0u32) else {
+        return Error(PathAlreadyClosed(0))
+    }
+    let idx: u64 = idx_v
+    let Some(q0) = reg.paths[idx].remote else {
+        return Error(RemoteCidsExhausted(0))
+    }
+    let mut q = q0
+    if !remote_cid_update_initial(mut q, cid_key) {
+        return Error(Wire(InvalidValue))
+    }
+    reg.paths[idx].remote = Some(q)
+    Ok(())
+}
+
+/// Allocates the next unused monotonic path ID (client-only). Never reuses retired path IDs.
+/// Queues PATHS_BLOCKED when the effective MAX_PATH_ID limit is reached, or PATH_CIDS_BLOCKED
+/// when the peer has not yet supplied a remote CID for the candidate path.
+pub fn allocate_path_id(mut reg: PathCidRegistry) -> Result[u32, RegistryError] {
+    if reg.negotiated.role != Client {
+        return Error(ServerCannotOpenPath)
+    }
+    let eff_max = max_path_id(reg)
+    let highest_abandoned = match path_id_set_max(reg.abandoned_paths) {
+        Some(m) => m,
+        None => 0u32,
+    }
+    let base = if highest_abandoned > reg.max_ever_used_path_id {
+        highest_abandoned
+    } else {
+        reg.max_ever_used_path_id
+    }
+    if base == MAX_PATH_ID {
+        queue_paths_blocked(mut reg, remote_max_path_id(reg))
+        return Error(MaxPathIdReached)
+    }
+    let candidate: u32 = base + 1
+    if candidate > eff_max {
+        queue_paths_blocked(mut reg, remote_max_path_id(reg))
+        return Error(MaxPathIdReached)
+    }
+    let idx_opt: Option[u64] = match map.get(reg.path_index, candidate) {
+        Some(i) => Some(i),
+        None => None,
+    }
+    let Some(idx) = idx_opt else {
+        queue_path_cids_blocked(mut reg, candidate, 0)?
+        return Error(RemoteCidsExhausted(candidate))
+    }
+    let q_opt = reg.paths[idx].remote
+    let Some(q0) = q_opt else {
+        queue_path_cids_blocked(mut reg, candidate, 0)?
+        return Error(RemoteCidsExhausted(candidate))
+    }
+    let mut q = q0
+    let _ = remote_cid_promote_active(mut q)
+    reg.paths[idx].remote = Some(q)
+    reg.paths[idx].open = true
+    reg.max_ever_used_path_id = candidate
+    Ok(candidate)
+}
+
+/// Accepts a peer-initiated path ID on the server when a packet arrives on a local CID for it.
+/// Refuses abandoned/retired path IDs across epochs and path IDs exceeding local_max_path_id.
+/// Returns Ok(true) if newly opened, Ok(false) if already open.
+pub fn accept_remote_path(mut reg: PathCidRegistry, path_id: u32) -> Result[bool, RegistryError] {
+    if reg.negotiated.role != Server {
+        return Error(ClientCannotAcceptRemotePath)
+    }
+    if is_path_abandoned(reg, path_id) {
+        return Error(PathAlreadyClosed(path_id))
+    }
+    let local_limit = local_max_path_id(reg)
+    if path_id > local_limit {
+        return Error(Wire(PathIdLimitExceeded(frame_type: 0, path_id: path_id, limit: local_limit)))
+    }
+    let idx = ensure_path_slot(mut reg, path_id)?
+    if reg.paths[idx].open {
+        return Ok(false)
+    }
+    if let Some(mut q) = reg.paths[idx].remote {
+        let _ = remote_cid_promote_active(mut q)
+    }
+    reg.paths[idx].open = true
+    if path_id > reg.max_ever_used_path_id {
+        reg.max_ever_used_path_id = path_id
+    }
+    Ok(true)
+}
+
+/// Fetches the active remote CID to transmit on `path_id`, or queues PATH_CIDS_BLOCKED(path_id, 0)
+/// and returns RemoteCidsExhausted when no remote CID is available for that non-abandoned path.
+pub fn require_remote_cid_for_send(
+    mut reg: PathCidRegistry,
+    path_id: u32,
+) -> Result[ActiveRemoteCid, RegistryError] {
+    if is_path_abandoned(reg, path_id) {
+        return Error(PathAlreadyClosed(path_id))
+    }
+    let idx_opt: Option[u64] = match map.get(reg.path_index, path_id) {
+        Some(i) => Some(i),
+        None => None,
+    }
+    if let Some(idx) = idx_opt {
+        if let Some(mut q) = reg.paths[idx].remote {
+            let _ = remote_cid_promote_active(mut q)
+            if let Some(active) = remote_cid_active(q) {
+                return Ok(active)
+            }
+        }
+    }
+    queue_path_cids_blocked(mut reg, path_id, 0)?
+    Error(RemoteCidsExhausted(path_id))
+}
+
+/// Reserves an unused remote CID on `path_id` for probing without switching the active CID.
+pub fn reserve_remote_cid(mut reg: PathCidRegistry, path_id: u32) -> Option[CidKey] noalloc {
+    if is_path_abandoned(reg, path_id) {
+        return None
+    }
+    let Some(idx_v) = map.get(reg.path_index, path_id) else {
+        return None
+    }
+    let idx: u64 = idx_v
+    if let Some(mut q) = reg.paths[idx].remote {
+        return remote_cid_next_reserved(mut q)
+    }
+    None
+}
+
+/// Switches `path_id` to its next unused remote CID and queues PATH_RETIRE_CONNECTION_ID
+/// frames for the retired range. Returns Ok(None) when no spare remote CID is available.
+pub fn switch_remote_cid(
+    mut reg: PathCidRegistry,
+    path_id: u32,
+) -> Result[Option[ActiveRemoteCid], RegistryError] {
+    if is_path_abandoned(reg, path_id) {
+        return Error(PathAlreadyClosed(path_id))
+    }
+    let idx_opt: Option[u64] = match map.get(reg.path_index, path_id) {
+        Some(i) => Some(i),
+        None => None,
+    }
+    let Some(idx) = idx_opt else {
+        return Ok(None)
+    }
+    let mut retired_opt: Option[RemoteCidRetired] = None
+    if let Some(mut q) = reg.paths[idx].remote {
+        retired_opt = remote_cid_next(mut q)
+    }
+    let Some(retired) = retired_opt else {
+        return Ok(None)
+    }
+    let _ = queue_retire_range(mut reg, path_id, retired.start_seq, retired.end_seq)?
+    Ok(Some(retired.active))
+}
+
+fn advance_local_limit(
+    mut reg: PathCidRegistry,
+    new_max_path_id: u32,
+) -> Result[bool, RegistryError] {
+    let cur = local_max_path_id(reg)
+    if new_max_path_id <= cur {
+        return Ok(false)
+    }
+    let eff_before = max_path_id(reg)
+    let rem = remote_max_path_id(reg)
+    let eff_after = if new_max_path_id < rem {
+        new_max_path_id
+    } else {
+        rem
+    }
+    let eff_after64: u64 = int.widen(eff_after)
+    let eff_before64: u64 = int.widen(eff_before)
+    let newly_needed: u64 = if eff_after64 > eff_before64 {
+        eff_after64 - eff_before64
+    } else {
+        0u64
+    }
+    let max_tracked64: u64 = int.widen(reg.config.max_tracked_paths)
+    if list.len(reg.paths) + newly_needed > max_tracked64 {
+        return Error(PathCapacityExceeded)
+    }
+    let changed = advance_local_max_path_id(mut reg.negotiated, new_max_path_id) ?=> |e| Wire(e)
+    if changed {
+        reg.max_path_id_pending = true
+        queue_first_path_cids(mut reg)?
+    }
+    Ok(changed)
+}
+
+/// Updates the target number of concurrently usable paths.
+/// Increasing it monotonically raises local_max_path_id, queues MAX_PATH_ID, and records initial
+/// local CID needs for newly eligible paths. Decreasing it delays future MAX_PATH_ID advances.
+pub fn set_max_concurrent_paths(
+    mut reg: PathCidRegistry,
+    count: u32,
+) -> Result[u32, RegistryError] {
+    if count == 0 || count > reg.config.max_tracked_paths {
+        return Error(PathCapacityExceeded)
+    }
+    reg.max_concurrent_paths = count
+    let local_max64: u64 = int.widen(local_max_path_id(reg))
+    let total_permitted = local_max64 + 1
+    let abandoned = abandoned_path_count(reg)
+    let in_use: u64 = if total_permitted > abandoned {
+        total_permitted - abandoned
+    } else {
+        0
+    }
+    let target: u64 = int.widen(count)
+    if target > in_use {
+        let extra: u32 = int.narrow(target - in_use)
+        let new_max = sat_add_u32(local_max_path_id(reg), extra)
+        let _ = advance_local_limit(mut reg, new_max)?
+    }
+    Ok(local_max_path_id(reg))
+}
+
+fn replenish_local_max_path_id(mut reg: PathCidRegistry) -> Result[Option[u32], RegistryError] {
+    let local_max64: u64 = int.widen(local_max_path_id(reg))
+    let total_permitted = local_max64 + 1
+    let abandoned = abandoned_path_count(reg)
+    let in_use: u64 = if total_permitted > abandoned {
+        total_permitted - abandoned
+    } else {
+        0
+    }
+    let target: u64 = int.widen(reg.max_concurrent_paths)
+    if target > in_use && local_max_path_id(reg) < MAX_PATH_ID {
+        let next_max = local_max_path_id(reg) + 1
+        let changed = advance_local_limit(mut reg, next_max)?
+        if changed {
+            return Ok(Some(next_max))
+        }
+    }
+    Ok(None)
+}
+
+/// Marks `path_id` as abandoned so it can never be reused, cancels pending PATH_NEW_CONNECTION_ID
+/// frames and issuance demand for it, and replenishes local_max_path_id on remote abandon.
+/// Local abandon refuses to close the last open path; remote abandon permits it and reports
+/// `was_last_open_path = true` so the transport can start its grace timer.
+pub fn abandon_path(
+    mut reg: PathCidRegistry,
+    path_id: u32,
+    error_code: u64,
+    is_remote: bool,
+) -> Result[AbandonOutcome, RegistryError] {
+    if error_code > MAX_VARINT {
+        return Error(Wire(VarintOverflow))
+    }
+    if is_path_abandoned(reg, path_id) {
+        if is_remote {
+            let idx_opt: Option[u64] = match map.get(reg.path_index, path_id) {
+                Some(i) => Some(i),
+                None => None,
+            }
+            if let Some(idx) = idx_opt {
+                if !reg.paths[idx].peer_abandoned {
+                    reg.paths[idx].peer_abandoned = true
+                    let new_local_max = replenish_local_max_path_id(mut reg)?
+                    return Ok(AbandonOutcome(
+                        path_id: path_id,
+                        was_last_open_path: false,
+                        retire_remote_reset_token: false,
+                        new_local_max_path_id: new_local_max,
+                    ))
+                }
+            }
+        }
+        return Error(PathAlreadyClosed(path_id))
+    }
+    if path_id > local_max_path_id(reg) {
+        return Error(PathAlreadyClosed(path_id))
+    }
+    let was_open = is_path_open(reg, path_id)
+    if !is_remote && !was_open {
+        return Error(PathAlreadyClosed(path_id))
+    }
+    let open_now = open_path_count(reg)
+    let is_last = was_open && open_now <= 1
+    if is_last && !is_remote {
+        return Error(LastOpenPath)
+    }
+    let _ = path_id_set_insert(mut reg.abandoned_paths, path_id) ?=> |e| Wire(e)
+    if path_id > reg.max_ever_used_path_id {
+        reg.max_ever_used_path_id = path_id
+    }
+    let mut had_remote = false
+    if let Some(idx) = map.get(reg.path_index, path_id) {
+        reg.paths[idx].open = false
+        if is_remote {
+            reg.paths[idx].peer_abandoned = true
+        }
+        reg.paths[idx].local_need = 0
+        let a_n = list.len(reg.paths[idx].local.active)
+        for j in 0u64 .. a_n {
+            reg.paths[idx].local.active[j].pending = false
+        }
+        had_remote = reg.paths[idx].remote != None
+    }
+    drop_pending_cids_blocked(mut reg, path_id)
+    let new_local_max = if is_remote {
+        replenish_local_max_path_id(mut reg)?
+    } else {
+        None
+    }
+    Ok(AbandonOutcome(
+        path_id: path_id,
+        was_last_open_path: is_last,
+        retire_remote_reset_token: had_remote,
+        new_local_max_path_id: new_local_max,
+    ))
+}
+
+/// Drops remote CIDs for an abandoned path after PATH_ABANDON has been written on the wire.
+/// Returns false if the path is not abandoned or has no remote CIDs.
+pub fn discard_remote_cids(mut reg: PathCidRegistry, path_id: u32) -> bool noalloc {
+    if !is_path_abandoned(reg, path_id) {
+        return false
+    }
+    let Some(idx) = map.get(reg.path_index, path_id) else {
+        return false
+    }
+    let had = reg.paths[idx].remote != None
+    reg.paths[idx].remote = None
+    had
+}
+
+/// Finalizes an abandoned path after its drain period: unmaps and returns all remaining local CIDs
+/// for caller endpoint unmapping, frees the path slot, and preserves the path ID in abandoned_paths.
+pub fn discard_path(mut reg: PathCidRegistry, path_id: u32) -> DiscardOutcome {
+    let mut retired: List[CidKey] = list.new()
+    let mut had_remote = false
+    let _ = path_id_set_insert(mut reg.abandoned_paths, path_id)
+    if path_id > reg.max_ever_used_path_id {
+        reg.max_ever_used_path_id = path_id
+    }
+    drop_pending_cids_blocked(mut reg, path_id)
+    let mut i = 0u64
+    while i < list.len(reg.retire_out) {
+        if reg.retire_out[i].path_id == path_id {
+            let last = list.len(reg.retire_out) - 1
+            list.swap(mut reg.retire_out, i, last)
+            let _ = list.pop(mut reg.retire_out)
+        } else {
+            i += 1
+        }
+    }
+    if let Some(idx) = map.remove(mut reg.path_index, path_id) {
+        let last = list.len(reg.paths) - 1
+        if idx != last {
+            list.swap(mut reg.paths, idx, last)
+            let moved_id = reg.paths[idx].path_id
+            map.insert(mut reg.path_index, moved_id, idx)
+        }
+        if let Some(take slot) = list.pop(mut reg.paths) {
+            had_remote = slot.remote != None
+            let a_n = list.len(slot.local.active)
+            for j in 0u64 .. a_n {
+                let key = slot.local.active[j].cid
+                let _ = map.remove(mut reg.cid_to_path, key)
+                list.push(mut retired, key)
+            }
+        }
+    }
+    DiscardOutcome(path_id: path_id, retired_local_cids: take retired, had_remote_cids: had_remote)
+}
+
+fn handle_recv_new_cid(
+    mut reg: PathCidRegistry,
+    fields: PathNewCidFields,
+) -> Result[RecvOutcome, RegistryError] {
+    if fields.sequence > MAX_VARINT || fields.retire_prior_to > MAX_VARINT {
+        return Error(Wire(FrameEncodingError(FRAME_PATH_NEW_CONNECTION_ID)))
+    }
+    if fields.retire_prior_to > fields.sequence {
+        return Error(ProtocolViolation(FRAME_PATH_NEW_CONNECTION_ID))
+    }
+    let cid_key = cid_key_from_bytes(fields.cid)
+        ?=> |_| ProtocolViolation(FRAME_PATH_NEW_CONNECTION_ID)
+    let reset_tok = reset_token_from_bytes(fields.reset_token)
+        ?=> |_| Wire(FrameEncodingError(FRAME_PATH_NEW_CONNECTION_ID))
+    if is_path_abandoned(reg, fields.path_id) {
+        return Ok(IgnoredClosedPath(fields.path_id))
+    }
+    let idx = ensure_path_slot(mut reg, fields.path_id)?
+    let mut q = match reg.paths[idx].remote {
+        Some(existing) => existing,
+        None => remote_cid_queue_empty(reg.config.remote_cid_window),
+    }
+    match remote_cid_insert(mut q, fields.sequence, fields.retire_prior_to, cid_key, reset_tok) {
+        Ok(None) => {
+            reg.paths[idx].remote = Some(q)
+            if reg.negotiated.role == Server && fields.path_id == 0 {
+                if let Some(0) = remote_cid_active_seq(q) {
+                    if let Some(switched) = switch_remote_cid(mut reg, 0)? {
+                        return Ok(RemoteCidUpdated(
+                            path_id: 0,
+                            active: switched,
+                            retired_count: switched.sequence,
+                        ))
+                    }
+                }
+            }
+            Ok(RemoteCidStored(path_id: fields.path_id, sequence: fields.sequence))
+        },
+        Ok(Some(retired)) => {
+            reg.paths[idx].remote = Some(q)
+            let queued = queue_retire_range(
+                mut reg,
+                fields.path_id,
+                retired.start_seq,
+                retired.end_seq,
+            )?
+            Ok(RemoteCidUpdated(
+                path_id: fields.path_id,
+                active: retired.active,
+                retired_count: queued,
+            ))
+        },
+        Error(CidAlreadyRetired) => {
+            queue_retire_cid(mut reg, fields.path_id, fields.sequence)?
+            Ok(RemoteCidRetiredImmediate(path_id: fields.path_id, sequence: fields.sequence))
+        },
+        Error(CidExceedsLimit) => {
+            Error(ConnectionIdLimitExceeded(FRAME_PATH_NEW_CONNECTION_ID))
+        },
+        Error(CidConflict) | Error(CidInvalidWindow) => {
+            Error(ProtocolViolation(FRAME_PATH_NEW_CONNECTION_ID))
+        },
+    }
+}
+
+fn handle_recv_retire_cid(
+    mut reg: PathCidRegistry,
+    path_id: u32,
+    sequence: u64,
+) -> Result[RecvOutcome, RegistryError] {
+    if sequence > MAX_VARINT {
+        return Error(Wire(FrameEncodingError(FRAME_PATH_RETIRE_CONNECTION_ID)))
+    }
+    let local_limit = local_max_path_id(reg)
+    if path_id > local_limit {
+        return Error(Wire(PathIdLimitExceeded(
+            frame_type: FRAME_PATH_RETIRE_CONNECTION_ID,
+            path_id: path_id,
+            limit: local_limit,
+        )))
+    }
+    let Some(idx) = map.get(reg.path_index, path_id) else {
+        if is_path_abandoned(reg, path_id) {
+            return Ok(IgnoredClosedPath(path_id))
+        }
+        return Error(ProtocolViolation(FRAME_PATH_RETIRE_CONNECTION_ID))
+    }
+    if sequence >= reg.paths[idx].local.sent {
+        return Error(ProtocolViolation(FRAME_PATH_RETIRE_CONNECTION_ID))
+    }
+    let n = list.len(reg.paths[idx].local.active)
+    for i in 0u64 .. n {
+        if reg.paths[idx].local.active[i].sequence == sequence {
+            let cid = reg.paths[idx].local.active[i].cid
+            let last = n - 1
+            list.swap(mut reg.paths[idx].local.active, i, last)
+            let _ = list.pop(mut reg.paths[idx].local.active)
+            let _ = map.remove(mut reg.cid_to_path, cid)
+            let still_open_space = !is_path_abandoned(reg, path_id)
+            let active_plus_need = list.len(reg.paths[idx].local.active) + reg.paths[idx].local_need
+            let needs_replacement = still_open_space
+                && active_plus_need < reg.config.local_cid_limit
+            if needs_replacement {
+                reg.paths[idx].local_need += 1
+            }
+            return Ok(LocalCidRetired(
+                path_id: path_id,
+                sequence: sequence,
+                cid: cid,
+                needs_replacement: needs_replacement,
+            ))
+        }
+    }
+    Ok(LocalCidAlreadyRetired(path_id: path_id, sequence: sequence))
+}
+
+fn handle_recv_path_cids_blocked(
+    reg: PathCidRegistry,
+    path_id: u32,
+    next_seq: u64,
+) -> Result[RecvOutcome, RegistryError] noalloc {
+    if let Some(idx) = map.get(reg.path_index, path_id) {
+        if reg.paths[idx].local.initialized {
+            let active_max = match local_active_cid_seq_bounds(reg, path_id) {
+                Some((_, hi)) => hi,
+                None => 0u64,
+            }
+            validate_path_cids_blocked_seq(next_seq, active_max) ?=> |e| Wire(e)
+        } else if !is_path_abandoned(reg, path_id) && next_seq > 0 {
+            return Error(Wire(SequenceLimitExceeded(
+                frame_type: FRAME_PATH_CIDS_BLOCKED,
+                next_seq: next_seq,
+                limit: 0,
+            )))
+        }
+    }
+    Ok(PathCidsBlockedObserved(path_id: path_id, next_seq: next_seq))
+}
+
+/// Validates and applies a received multipath path-ID or CID control frame.
+pub fn on_recv_frame(
+    mut reg: PathCidRegistry,
+    space: PacketSpace,
+    frame: ExtensionFrame,
+) -> Result[RecvOutcome, RegistryError] {
+    validate_recv_frame(reg.negotiated, space, frame) ?=> |e| Wire(e)
+    match frame {
+        PathNewConnectionId(fields) => handle_recv_new_cid(mut reg, fields),
+        PathRetireConnectionId(path_id, sequence) => {
+            handle_recv_retire_cid(mut reg, path_id, sequence)
+        },
+        MaxPathId(max_path_id: max_path) => {
+            let increased = apply_remote_max_path_id(mut reg.negotiated, max_path) ?=> |e| Wire(e)
+            if increased {
+                queue_first_path_cids(mut reg)?
+                Ok(RemoteMaxPathIdIncreased(
+                    new_remote_max: remote_max_path_id(reg),
+                    effective_max: max_path_id(reg),
+                ))
+            } else {
+                Ok(RecvNoChange)
+            }
+        },
+        PathsBlocked(max_path_id: max_path) => Ok(PathsBlockedObserved(max_path_id: max_path)),
+        PathCidsBlocked(path_id, next_seq) => {
+            handle_recv_path_cids_blocked(reg, path_id, next_seq)
+        },
+        PathAbandon(path_id, error_code) => {
+            match abandon_path(mut reg, path_id, error_code, true) {
+                Ok(outcome) => Ok(PathAbandonedByPeer(outcome: outcome)),
+                Error(PathAlreadyClosed(_)) => Ok(IgnoredClosedPath(path_id)),
+                Error(e) => Error(e),
+            }
+        },
+        other => Error(UnhandledFrame(frame_type(other))),
+    }
+}
+
+/// Decodes one multipath frame from [at..end] using `decode_frame` and applies it to the registry.
+pub fn on_recv_wire_frame(
+    mut reg: PathCidRegistry,
+    space: PacketSpace,
+    input: Bytes,
+    at: u64,
+    end: u64,
+) -> Result[WireRecvOutcome, RegistryError] {
+    let decoded = decode_frame(input, at, end) ?=> |e| Wire(e)
+    let outcome = on_recv_frame(mut reg, space, decoded.frame)?
+    Ok(WireRecvOutcome(consumed: decoded.consumed, outcome: outcome))
+}
+
+fn write_path_new_cid_inline(
+    mut out: Bytes,
+    path_id: u32,
+    sequence: u64,
+    retire_prior_to: u64,
+    cid: CidKey,
+    reset_token: ResetToken,
+) -> Result[u64, WireError] {
+    let cid_len = cid_key_len(cid)
+    let needed = path_new_cid_encoded_len(
+        path_id,
+        sequence,
+        retire_prior_to,
+        cid_len,
+        RESET_TOKEN_LEN,
+    )?
+    let mark = list.len(out)
+    if let Error(e) = reserve_bytes(mut out, needed) {
+        list.truncate(mut out, mark)
+        return Error(e)
+    }
+    put_varint_unchecked(mut out, FRAME_PATH_NEW_CONNECTION_ID)
+    put_varint_unchecked(mut out, int.widen(path_id))
+    put_varint_unchecked(mut out, sequence)
+    put_varint_unchecked(mut out, retire_prior_to)
+    list.push(mut out, cid.len)
+    for i in 0u64 .. cid_len {
+        list.push(mut out, cid.octets[i])
+    }
+    for i in 0u64 .. RESET_TOKEN_LEN {
+        list.push(mut out, reset_token.octets[i])
+    }
+    Ok(needed)
+}
+
+fn find_next_pending_cids_blocked(reg: PathCidRegistry) -> Option[u64] noalloc {
+    let mut best: Option[u64] = None
+    let n = list.len(reg.cids_blocked_out)
+    for i in 0u64 .. n {
+        if !reg.cids_blocked_out[i].pending {
+            continue
+        }
+        match best {
+            None => {
+                best = Some(i)
+            },
+            Some(bi) => {
+                if reg.cids_blocked_out[i].path_id < reg.cids_blocked_out[bi].path_id {
+                    best = Some(i)
+                }
+            },
+        }
+    }
+    best
+}
+
+fn find_next_pending_new_cid(reg: PathCidRegistry) -> Option[(u64, u64)] noalloc {
+    let mut best: Option[(u64, u64, u32, u64)] = None
+    let p_n = list.len(reg.paths)
+    for i in 0u64 .. p_n {
+        let pid = reg.paths[i].path_id
+        if is_path_abandoned(reg, pid) {
+            continue
+        }
+        let a_n = list.len(reg.paths[i].local.active)
+        for j in 0u64 .. a_n {
+            if !reg.paths[i].local.active[j].pending {
+                continue
+            }
+            let seq = reg.paths[i].local.active[j].sequence
+            match best {
+                None => {
+                    best = Some((i, j, pid, seq))
+                },
+                Some((_, _, bpid, bseq)) => {
+                    if pid < bpid || (pid == bpid && seq < bseq) {
+                        best = Some((i, j, pid, seq))
+                    }
+                },
+            }
+        }
+    }
+    match best {
+        Some((i, j, _, _)) => Some((i, j)),
+        None => None,
+    }
+}
+
+fn find_next_pending_retire(reg: PathCidRegistry) -> Option[u64] noalloc {
+    let mut best: Option[u64] = None
+    let n = list.len(reg.retire_out)
+    for i in 0u64 .. n {
+        if !reg.retire_out[i].pending {
+            continue
+        }
+        match best {
+            None => {
+                best = Some(i)
+            },
+            Some(bi) => {
+                let a = reg.retire_out[i]
+                let b = reg.retire_out[bi]
+                if a.path_id < b.path_id || (a.path_id == b.path_id && a.sequence < b.sequence) {
+                    best = Some(i)
+                }
+            },
+        }
+    }
+    best
+}
+
+/// Encodes queued multipath path-ID and CID control frames into `out` up to total byte cap `cap`,
+/// appending each transmitted frame's tracking token to `sent` for later ack or loss notification.
+pub fn write_control_frames(
+    mut reg: PathCidRegistry,
+    space: PacketSpace,
+    cap: u64,
+    mut out: Bytes,
+    mut sent: List[SentControlFrame],
+) -> Result[u64, RegistryError] {
+    if space != OneRtt {
+        return Error(Wire(WrongPacketSpace(0)))
+    }
+    if list.len(out) > cap {
+        return Error(Wire(Bounds))
+    }
+    let start_len = list.len(out)
+    if reg.max_path_id_pending {
+        let v = local_max_path_id(reg)
+        let f = MaxPathId(max_path_id: v)
+        let need = frame_encoded_len(f) ?=> |e| Wire(e)
+        if cap - list.len(out) >= need {
+            if let Error(e) = list.try_reserve(mut sent, 1) {
+                return Error(Wire(NoCapacity(e)))
+            }
+            let _ = encode_frame(mut out, f) ?=> |e| Wire(e)
+            reg.max_path_id_pending = false
+            reg.max_path_id_in_flight += 1
+            list.push(mut sent, SentMaxPathId(max_path_id: v))
+        }
+    }
+    if let Some(v) = reg.paths_blocked_pending {
+        let f = PathsBlocked(max_path_id: v)
+        let need = frame_encoded_len(f) ?=> |e| Wire(e)
+        if cap - list.len(out) >= need {
+            if let Error(e) = list.try_reserve(mut sent, 1) {
+                return Error(Wire(NoCapacity(e)))
+            }
+            let _ = encode_frame(mut out, f) ?=> |e| Wire(e)
+            reg.paths_blocked_pending = None
+            reg.paths_blocked_in_flight += 1
+            list.push(mut sent, SentPathsBlocked(max_path_id: v))
+        }
+    }
+    while true {
+        let Some(idx) = find_next_pending_cids_blocked(reg) else {
+            break
+        }
+        let pid = reg.cids_blocked_out[idx].path_id
+        let next_seq = reg.cids_blocked_out[idx].next_seq
+        let f = PathCidsBlocked(path_id: pid, next_seq: next_seq)
+        let need = frame_encoded_len(f) ?=> |e| Wire(e)
+        if cap - list.len(out) < need {
+            break
+        }
+        if let Error(e) = list.try_reserve(mut sent, 1) {
+            return Error(Wire(NoCapacity(e)))
+        }
+        let _ = encode_frame(mut out, f) ?=> |e| Wire(e)
+        reg.cids_blocked_out[idx].pending = false
+        reg.cids_blocked_out[idx].in_flight += 1
+        list.push(mut sent, SentPathCidsBlocked(path_id: pid, next_seq: next_seq))
+    }
+    while true {
+        let Some((pi, ei)) = find_next_pending_new_cid(reg) else {
+            break
+        }
+        let pid = reg.paths[pi].path_id
+        let entry = reg.paths[pi].local.active[ei]
+        // Keep retire_prior_to <= sequence even if a lost older CID retransmits after rotation.
+        let rpt = if reg.paths[pi].local.retire_seq <= entry.sequence {
+            reg.paths[pi].local.retire_seq
+        } else {
+            entry.sequence
+        }
+        let need = path_new_cid_encoded_len(
+            pid,
+            entry.sequence,
+            rpt,
+            cid_key_len(entry.cid),
+            RESET_TOKEN_LEN,
+        )
+            ?=> |e| Wire(e)
+        if cap - list.len(out) < need {
+            break
+        }
+        if let Error(e) = list.try_reserve(mut sent, 1) {
+            return Error(Wire(NoCapacity(e)))
+        }
+        let _ = write_path_new_cid_inline(
+            mut out,
+            pid,
+            entry.sequence,
+            rpt,
+            entry.cid,
+            entry.reset_token,
+        )
+            ?=> |e| Wire(e)
+        reg.paths[pi].local.active[ei].pending = false
+        reg.paths[pi].local.active[ei].in_flight += 1
+        if entry.sequence < int.U64_MAX && entry.sequence + 1 > reg.paths[pi].local.sent {
+            reg.paths[pi].local.sent = entry.sequence + 1
+        }
+        list.push(mut sent, SentPathNewCid(path_id: pid, sequence: entry.sequence))
+    }
+    while true {
+        let Some(ri) = find_next_pending_retire(reg) else {
+            break
+        }
+        let pid = reg.retire_out[ri].path_id
+        let seq = reg.retire_out[ri].sequence
+        let f = PathRetireConnectionId(path_id: pid, sequence: seq)
+        let need = frame_encoded_len(f) ?=> |e| Wire(e)
+        if cap - list.len(out) < need {
+            break
+        }
+        if let Error(e) = list.try_reserve(mut sent, 1) {
+            return Error(Wire(NoCapacity(e)))
+        }
+        let _ = encode_frame(mut out, f) ?=> |e| Wire(e)
+        reg.retire_out[ri].pending = false
+        reg.retire_out[ri].in_flight += 1
+        list.push(mut sent, SentPathRetireCid(path_id: pid, sequence: seq))
+    }
+    Ok(list.len(out) - start_len)
+}
+
+/// Settles a control frame whose carrying packet was acknowledged.
+pub fn on_control_frame_acked(mut reg: PathCidRegistry, frame: SentControlFrame) noalloc {
+    match frame {
+        SentMaxPathId(max_path_id) => {
+            reg.max_path_id_in_flight = sat_sub_u32(reg.max_path_id_in_flight, 1)
+            match reg.max_path_id_acked {
+                None => {
+                    reg.max_path_id_acked = Some(max_path_id)
+                },
+                Some(prev) => {
+                    if max_path_id > prev {
+                        reg.max_path_id_acked = Some(max_path_id)
+                    }
+                },
+            }
+            if let Some(acked) = reg.max_path_id_acked {
+                if local_max_path_id(reg) > acked && reg.max_path_id_in_flight == 0 {
+                    reg.max_path_id_pending = true
+                }
+            }
+        },
+        SentPathsBlocked(max_path_id) => {
+            reg.paths_blocked_in_flight = sat_sub_u32(reg.paths_blocked_in_flight, 1)
+            match reg.paths_blocked_acked {
+                None => {
+                    reg.paths_blocked_acked = Some(max_path_id)
+                },
+                Some(prev) => {
+                    if max_path_id > prev {
+                        reg.paths_blocked_acked = Some(max_path_id)
+                    }
+                },
+            }
+        },
+        SentPathCidsBlocked(path_id, next_seq) => {
+            let n = list.len(reg.cids_blocked_out)
+            for i in 0u64 .. n {
+                if reg.cids_blocked_out[i].path_id == path_id {
+                    reg.cids_blocked_out[i]
+                        .in_flight = sat_sub_u32(reg.cids_blocked_out[i].in_flight, 1)
+                    if reg.cids_blocked_out[i].next_seq <= next_seq
+                        && !reg.cids_blocked_out[i].pending {
+                        let last = n - 1
+                        list.swap(mut reg.cids_blocked_out, i, last)
+                        let _ = list.pop(mut reg.cids_blocked_out)
+                    }
+                    return
+                }
+            }
+        },
+        SentPathNewCid(path_id, sequence) => {
+            let Some(idx) = map.get(reg.path_index, path_id) else {
+                return
+            }
+            let n = list.len(reg.paths[idx].local.active)
+            for i in 0u64 .. n {
+                if reg.paths[idx].local.active[i].sequence == sequence {
+                    reg.paths[idx].local.active[i]
+                        .in_flight = sat_sub_u32(reg.paths[idx].local.active[i].in_flight, 1)
+                    reg.paths[idx].local.active[i].acked = true
+                    reg.paths[idx].local.active[i].pending = false
+                    return
+                }
+            }
+        },
+        SentPathRetireCid(path_id, sequence) => {
+            let n = list.len(reg.retire_out)
+            for i in 0u64 .. n {
+                if reg.retire_out[i].path_id == path_id && reg.retire_out[i].sequence == sequence {
+                    let last = n - 1
+                    list.swap(mut reg.retire_out, i, last)
+                    let _ = list.pop(mut reg.retire_out)
+                    return
+                }
+            }
+        },
+    }
+}
+
+/// Re-queues a control frame whose carrying packet was declared lost when it is still relevant.
+pub fn on_control_frame_lost(mut reg: PathCidRegistry, frame: SentControlFrame) noalloc {
+    match frame {
+        SentMaxPathId(max_path_id) => {
+            reg.max_path_id_in_flight = sat_sub_u32(reg.max_path_id_in_flight, 1)
+            let already_acked = match reg.max_path_id_acked {
+                Some(a) => a >= max_path_id,
+                None => false,
+            }
+            if !already_acked && reg.max_path_id_in_flight == 0 {
+                reg.max_path_id_pending = true
+            }
+        },
+        SentPathsBlocked(max_path_id) => {
+            reg.paths_blocked_in_flight = sat_sub_u32(reg.paths_blocked_in_flight, 1)
+            let already_acked = match reg.paths_blocked_acked {
+                Some(a) => a >= max_path_id,
+                None => false,
+            }
+            if !already_acked {
+                queue_paths_blocked(mut reg, max_path_id)
+            }
+        },
+        SentPathCidsBlocked(path_id, next_seq) => {
+            let n = list.len(reg.cids_blocked_out)
+            for i in 0u64 .. n {
+                if reg.cids_blocked_out[i].path_id == path_id {
+                    reg.cids_blocked_out[i]
+                        .in_flight = sat_sub_u32(reg.cids_blocked_out[i].in_flight, 1)
+                    if !is_path_abandoned(reg, path_id) && reg.cids_blocked_out[i].in_flight == 0 {
+                        if next_seq > reg.cids_blocked_out[i].next_seq {
+                            reg.cids_blocked_out[i].next_seq = next_seq
+                        }
+                        reg.cids_blocked_out[i].pending = true
+                    }
+                    return
+                }
+            }
+        },
+        SentPathNewCid(path_id, sequence) => {
+            if is_path_abandoned(reg, path_id) {
+                return
+            }
+            let Some(idx) = map.get(reg.path_index, path_id) else {
+                return
+            }
+            let n = list.len(reg.paths[idx].local.active)
+            for i in 0u64 .. n {
+                if reg.paths[idx].local.active[i].sequence == sequence {
+                    reg.paths[idx].local.active[i]
+                        .in_flight = sat_sub_u32(reg.paths[idx].local.active[i].in_flight, 1)
+                    if !reg.paths[idx].local.active[i].acked
+                        && reg.paths[idx].local.active[i].in_flight == 0 {
+                        reg.paths[idx].local.active[i].pending = true
+                    }
+                    return
+                }
+            }
+        },
+        SentPathRetireCid(path_id, sequence) => {
+            let n = list.len(reg.retire_out)
+            for i in 0u64 .. n {
+                if reg.retire_out[i].path_id == path_id && reg.retire_out[i].sequence == sequence {
+                    reg.retire_out[i].in_flight = sat_sub_u32(reg.retire_out[i].in_flight, 1)
+                    if reg.retire_out[i].in_flight == 0 {
+                        reg.retire_out[i].pending = true
+                    }
+                    return
+                }
+            }
+        },
+    }
+}
