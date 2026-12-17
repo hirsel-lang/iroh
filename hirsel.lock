@@ -5,7 +5,7 @@ pkg_v1.Lock(
             kind: Published(
                 version: "1.0.1",
                 root: "sha256:3892b8b313ed76b5baf34c376a9041c0958f5a094ad3b36b5fb267cd47a324a2",
-                source: Registry("https://pkg.hirsel.ai"),
+                source: Via("hirsel.ai/quic@1"),
             ),
             edges: ["std@1"],
         )),
@@ -25,7 +25,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/iroh@1", LockRow(
             kind: Member(
-                version: "1.0.0",
+                version: "1.0.1",
                 dir: "iroh",
             ),
             edges: ["hirsel.ai/quic@1", "std@1"],
@@ -34,6 +34,7 @@ pkg_v1.Lock(
             kind: Member(
                 version: "1.0.0",
                 dir: "libs/multipath",
+                exact_root: Some("sha256:487e37708a435831792249fbb1b836d2884008f931009d8a61659007a004f6dd"),
             ),
             edges: ["std@1"],
         )),
@@ -48,6 +49,7 @@ pkg_v1.Lock(
             kind: Member(
                 version: "1.0.0",
                 dir: "libs/path_keys",
+                exact_root: Some("sha256:95c990d3922ec930b6bf64d65637e643009ac709acb30872d2a18e59beb05c80"),
             ),
             edges: ["std@1"],
         )),
@@ -59,9 +61,10 @@ pkg_v1.Lock(
             edges: ["std@1"],
         )),
         ("hirsel.ai/quic@1", LockRow(
-            kind: Member(
-                version: "1.3.3",
-                dir: "libs/quic",
+            kind: Published(
+                version: "1.4.0",
+                root: "sha256:d4bce7cd70a8b022a6f7b306f76953b8b82269d2ec043440573b4b3c36d6c080",
+                source: Store,
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/multipath@1", "hirsel.ai/path_keys@1", "std@1"],
         )),
@@ -74,7 +77,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/relay_transport@1", LockRow(
             kind: Member(
-                version: "1.0.0",
+                version: "1.0.1",
                 dir: "libs/relay_transport",
             ),
             edges: ["hirsel.ai/blake3@1", "hirsel.ai/iroh@1", "hirsel.ai/quic@1", "hirsel.ai/relay@1", "hirsel.ai/relay_wire@1", "std@1"],

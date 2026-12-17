@@ -2,6 +2,12 @@
 
 A native Hirsel endpoint for applications that know a peer's public key and have a route to it. The wire target is iroh 1.7.0. This workspace is under development. Compatibility with stock peers and performance relative to Rust remain unqualified.
 
+## Building offline
+
+Pack [QUIC 1.4.0](https://github.com/hirsel-lang/quic) into the same Hirsel package
+store before building this workspace. The endpoint, relay transport, examples and
+tests share its exact root. Use `hirsel test tests/direct --frozen` to exercise the UDP endpoint.
+
 ## Direct connections
 
 The endpoint ID is the peer's 32-byte Ed25519 public key. Exchange it through a trusted channel. An address tells the dialer where to send packets. The expected ID tells it whose proof to accept. On the listening side, grant an ID access to the chosen application protocol before exchanging data. Keep resource-specific checks such as permission to read an object in the application.
