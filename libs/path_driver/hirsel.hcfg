@@ -12,6 +12,7 @@ pkg_v1.Package(
         ("trust.hirsel", "path_driver"),
         ("issue.hirsel", "path_driver"),
         ("traversal.hirsel", "path_driver"),
+        ("timing.hirsel", "path_driver"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),

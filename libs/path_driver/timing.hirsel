@@ -1,0 +1,224 @@
+/// Caller-owned aliases resolve the exact request, observer clock and class.
+/// Timestamps share a suspend-inclusive boot clock. Never subtract across hosts.
+pub type Window: key {
+    place: u64,
+    caller_class: u64,
+    clock_domain: u64,
+    start_ns: u64,
+    end_ns: u64,
+    complete: bool,
+}
+
+pub type Role: key = Service | Store | Front
+
+pub type StepKey: key {
+    directed: LegKey,
+    stage: u64,
+    branch: u64,
+    step: u64,
+    role: Role,
+}
+
+pub type Interval: key {
+    start_ns: u64,
+    end_ns: u64,
+}
+
+/// Workload and non-network observations supplied by the owning services.
+/// Known absence is zero. Missing work is None on Timing.
+pub type Work: key {
+    exchanges: u64,
+    bytes: u64,
+    service_ns: u64,
+    store_ns: u64,
+}
+
+pub type Timing: key {
+    observation: ObservedLeg,
+    window: Window,
+    key: StepKey,
+    setup: Interval,
+    queue: Interval,
+    round_trip: Interval,
+    transfer: Interval,
+    useful_bytes: u64,
+    queue_included: bool,
+    work: Option[Work],
+}
+
+pub type Cost: key {
+    setup_ns: u64,
+    rtt_ns: u64,
+    exchanges: u64,
+    bytes: u64,
+    bytes_per_second: u64,
+    queue_ns: u64,
+    queue_included: bool,
+    service_ns: u64,
+    store_ns: u64,
+}
+
+pub type Step: key {
+    key: StepKey,
+    cost: Cost,
+    measured_at_ns: u64,
+    ns: u64,
+}
+
+pub type CriticalPath {
+    window: Window,
+    coverage: Evidence,
+    steps: List[Step],
+}
+
+const WINDOW_NS: u64 = 30000000000
+
+fn duration(span: Interval, first: u64, last: u64) -> Result[u64, Reason] {
+    if span.start_ns < first || span.end_ns > last || span.end_ns < span.start_ns {
+        return Error(Stale)
+    }
+    Ok(span.end_ns - span.start_ns)
+}
+
+fn rate(useful: u64, elapsed: u64) -> Result[u64, Reason] {
+    if useful == 0 {
+        return Ok(0)
+    }
+    if useful == int.U64_MAX || elapsed == 0 {
+        return Error(Unvalidated)
+    }
+    let (hi, lo) = int.mul_wide(useful, 1000000000)
+    let Some((whole, _)) = int.div_wide(hi, lo, elapsed) else {
+        return Error(Exhausted)
+    }
+    if whole == int.U64_MAX {
+        return Error(Exhausted)
+    }
+    Ok(whole)
+}
+
+fn oldest_sample(t: Timing) -> u64 {
+    order.min(
+        order.min(t.setup.end_ns, t.queue.end_ns),
+        order.min(t.round_trip.end_ns, t.transfer.end_ns),
+    )
+}
+
+fn measured(t: Timing, selected_at: u64, now: u64) -> Result[Cost, Reason] {
+    let Some(work) = t.work else {
+        return Error(Unvalidated)
+    }
+    let at = t.observation.leg.measured_at_ns
+    if at < t.window.start_ns || at >= t.window.end_ns || at > now {
+        return Error(Stale)
+    }
+    if work.exchanges == int.U64_MAX
+        || work.bytes == int.U64_MAX
+        || work.service_ns == int.U64_MAX
+        || work.store_ns == int.U64_MAX {
+        return Error(Unvalidated)
+    }
+    let first = order.max(t.window.start_ns, selected_at)
+    let setup_ns = duration(t.setup, t.window.start_ns, at)?
+    let queue_ns = duration(t.queue, first, at)?
+    let rtt_ns = duration(t.round_trip, first, at)?
+    let elapsed = duration(t.transfer, first, at)?
+    if now - oldest_sample(t) >= t.observation.leg.max_age_ns {
+        return Error(Stale)
+    }
+    let goodput = rate(t.useful_bytes, elapsed)?
+    if work.bytes != 0 && goodput == 0 {
+        return Error(NoProgress)
+    }
+    Ok(Cost(
+        setup_ns,
+        rtt_ns,
+        exchanges: work.exchanges,
+        bytes: work.bytes,
+        bytes_per_second: goodput,
+        queue_ns,
+        queue_included: t.queue_included,
+        service_ns: work.service_ns,
+        store_ns: work.store_ns,
+    ))
+}
+
+fn follows(previous: StepKey, next: StepKey) -> bool {
+    if next.stage != previous.stage {
+        return next.stage == previous.stage + 1 && next.branch == 0 && next.step == 0
+    }
+    if next.branch != previous.branch {
+        return next.branch == previous.branch + 1 && next.step == 0
+    }
+    next.step == previous.step + 1
+}
+
+/// Emit one ordered target path for the exact reviewed command and demand window.
+/// The consumer supplies its shared completion estimator. No placement decision,
+/// demand count, credit or assumption about a missing component originates here.
+pub fn critical_path(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    now: u64,
+    command: Command,
+    window: Window,
+    expected: List[StepKey],
+    take rows: List[Timing],
+    estimate: scoped[view] fn(Cost) -> u64,
+) -> Result[CriticalPath, Reason] {
+    current(mut d, mut ep, now)?
+    if !window.complete
+        || window.end_ns < window.start_ns
+        || window.end_ns - window.start_ns != WINDOW_NS
+        || window.end_ns > now
+        || now - window.end_ns >= WINDOW_NS {
+        return Error(Stale)
+    }
+    let n = list.len(expected)
+    if n == 0 || n > BATCH || n != list.len(rows) {
+        return Error(Unvalidated)
+    }
+    let mut keys: List[LegKey] = list.with_capacity(n)
+    let mut observations: List[ObservedLeg] = list.with_capacity(n)
+    let mut costs: List[Cost] = list.with_capacity(n)
+    let mut service = false
+    for i in 0u64 .. n {
+        let key = expected[i]
+        let row = rows[i]
+        if row.window != window || row.key != key || row.observation.directed != key.directed {
+            return Error(Stale)
+        }
+        if i == 0 {
+            if key.stage != 0 || key.branch != 0 || key.step != 0 {
+                return Error(Unvalidated)
+            }
+        } else if !follows(expected[i - 1], key) {
+            return Error(Unvalidated)
+        }
+        if key.role == Service {
+            service = true
+        }
+        if list.len(row.observation.leg.dependencies) > BATCH {
+            return Error(Exhausted)
+        }
+        list.push(mut keys, key.directed)
+        list.push(mut observations, clone(row.observation))
+        list.push(mut costs, measured(row, d.selected_at, now)?)
+    }
+    if !service {
+        return Error(Unvalidated)
+    }
+    let coverage = evidence(mut d, mut ep, now, command, keys, take observations)?
+    let mut steps: List[Step] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let ns = estimate(costs[i])
+        if ns == int.U64_MAX {
+            return Error(Exhausted)
+        }
+        list.push(
+            mut steps,
+            Step(key: expected[i], cost: costs[i], measured_at_ns: oldest_sample(rows[i]), ns),
+        )
+    }
+    Ok(CriticalPath(window, coverage: take coverage, steps: take steps))
+}

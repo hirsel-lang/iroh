@@ -42,6 +42,7 @@ pkg_v1.Package(
             ("relay_laws.hirsel", "laws"),
             ("trust_laws.hirsel", "laws"),
             ("migration_laws.hirsel", "laws"),
+            ("timing_laws.hirsel", "laws"),
         ],
         root_limit: Some(268435456),
         grants: [

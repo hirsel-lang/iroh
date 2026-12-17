@@ -1,0 +1,364 @@
+const END: u64 = 30000000000
+
+fn target() -> path_driver.Command {
+    path_driver.Command(
+        request_alias: 97,
+        session_id: Some(5),
+        snapshot: 11,
+        policy: 3,
+        scenario: 17,
+        operation: Placement,
+        node: 2,
+        incarnation: 7,
+        context: 1,
+        conn_gen: 1,
+        path_gen: 1,
+        path_id: 0,
+    )
+}
+
+fn window() -> path_driver.Window {
+    path_driver.Window(
+        place: 101,
+        caller_class: 3,
+        clock_domain: 79,
+        start_ns: 0,
+        end_ns: END,
+        complete: true,
+    )
+}
+
+fn order_of_work() -> List[path_driver.StepKey] {
+    [
+        path_driver.StepKey(
+            directed: path_driver.LegKey(leg_id: 1, from_endpoint: 1, to_endpoint: 3),
+            stage: 0,
+            branch: 0,
+            step: 0,
+            role: Service,
+        ),
+        path_driver.StepKey(
+            directed: path_driver.LegKey(leg_id: 2, from_endpoint: 3, to_endpoint: 4),
+            stage: 0,
+            branch: 0,
+            step: 1,
+            role: Store,
+        ),
+        path_driver.StepKey(
+            directed: path_driver.LegKey(leg_id: 3, from_endpoint: 1, to_endpoint: 4),
+            stage: 0,
+            branch: 1,
+            step: 0,
+            role: Front,
+        ),
+        path_driver.StepKey(
+            directed: path_driver.LegKey(leg_id: 4, from_endpoint: 4, to_endpoint: 2),
+            stage: 1,
+            branch: 0,
+            step: 0,
+            role: Service,
+        ),
+    ]
+}
+
+fn rows() -> List[path_driver.Timing] {
+    let mut out: List[path_driver.Timing] = list.new()
+    for key in order_of_work() {
+        let id = key.directed.leg_id
+        let observation = path_driver.ObservedLeg(
+            command: target(),
+            directed: key.directed,
+            leg: path_driver.Leg(
+                measured_at_ns: END - 1,
+                max_age_ns: network_lab.SECOND,
+                complete: true,
+                dependencies: [path_driver.AccessPath(id), path_driver.Relay(77)],
+                reservation: id,
+            ),
+        )
+        let work = path_driver.Work(exchanges: 2, bytes: 250, service_ns: id * 100, store_ns: 10)
+        list.push(
+            mut out,
+            path_driver.Timing(
+                observation: take observation,
+                window: window(),
+                key,
+                setup: path_driver.Interval(start_ns: END - 7000000, end_ns: END - 6500000),
+                queue: path_driver.Interval(start_ns: END - 6500000, end_ns: END - 6300000),
+                round_trip: path_driver.Interval(start_ns: END - 6300000, end_ns: END - 5300000),
+                transfer: path_driver.Interval(start_ns: END - 5300000, end_ns: END - 300000),
+                useful_bytes: 1250,
+                queue_included: id == 2,
+                work: Some(work),
+            ),
+        )
+    }
+    take out
+}
+
+fn live_pair(r: Random) -> network_lab.Pair {
+    let mut pair = network_lab.connect(r, network_lab.router(79, false, false), true)
+    let at = END - 8000000
+    let delivered = path_driver.Progress(
+        conn_gen: 1,
+        path_id: 0,
+        measured_at: at,
+        rtt: network_lab.MS,
+        delivered: 1250,
+    )
+    let _ = result
+        .unwrap(path_driver.progress(mut pair.client.driver, mut pair.client.ep, delivered, at, at))
+    take pair
+}
+
+@test
+fn critical_path_keeps_branch_order_and_measures_useful_rate(r: Random) {
+    let mut pair = live_pair(r)
+    let price: scoped[view] fn(path_driver.Cost) -> u64 = scoped fn(cost: path_driver.Cost) -> u64 {
+        assert(cost.setup_ns == 500000 && cost.rtt_ns == 1000000 && cost.queue_ns == 200000)
+        assert(cost.bytes_per_second == 250000 && cost.exchanges == 2 && cost.bytes == 250)
+        assert(cost.store_ns == 10)
+        if cost.queue_included {
+            3500210
+        } else {
+            3700010 + cost.service_ns
+        }
+    }
+    let page = result
+        .unwrap(path_driver.critical_path(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        END,
+        target(),
+        window(),
+        order_of_work(),
+        rows(),
+        price,
+    ))
+    assert(page.window == window() && page.coverage.command == target())
+    assert(page.steps[0].ns == 3700110 && page.steps[1].ns == 3500210)
+    assert(page.steps[2].ns == 3700310 && page.steps[3].ns == 3700410)
+    for i in 0u64 .. 4 {
+        assert(page.steps[i].key == order_of_work()[i])
+        assert(page.steps[i].measured_at_ns == END - 6500000)
+        assert(page.steps[i].cost.service_ns == (i + 1) * 100)
+        assert(
+            page.coverage.legs[i].leg.dependencies
+                == [path_driver.AccessPath(i + 1), path_driver.Relay(77)],
+        )
+        assert(page.coverage.legs[i].leg.measured_at_ns == END - 1)
+    }
+}
+
+@test
+fn incomplete_timing_never_becomes_a_free_step(r: Random) {
+    let mut pair = live_pair(r)
+    let price: scoped[view] fn(
+        path_driver.Cost,
+    ) -> u64 = scoped fn(_cost: path_driver.Cost) -> u64 {
+        1
+    }
+    for i in 0u64 .. 23 {
+        let mut observed = rows()
+        let mut expected = order_of_work()
+        let mut requested = window()
+        if i == 0 {
+            observed[1].observation.command.request_alias += 1
+        }
+        if i == 1 {
+            observed[1].observation.command.incarnation += 1
+        }
+        if i == 2 {
+            observed[1].observation.leg.complete = false
+        }
+        if i == 3 {
+            observed[1].observation.leg.max_age_ns = 1
+        }
+        if i == 4 {
+            observed[1].window.clock_domain += 1
+        }
+        if i == 5 {
+            observed[1].window.caller_class += 1
+        }
+        if i == 6 {
+            observed[1].work = None
+        }
+        if i == 7 {
+            observed[1].useful_bytes = 0
+        }
+        if i == 8 {
+            observed[1].transfer.end_ns = END
+        }
+        if i == 9 {
+            observed[1].queue.end_ns = 0
+        }
+        if i == 10 {
+            observed[1].observation.command.policy += 1
+        }
+        if i == 11 {
+            observed[1].key.branch += 1
+        }
+        if i == 12 {
+            let _ = list.remove(mut observed, 1)
+        }
+        if i == 13 {
+            requested.complete = false
+        }
+        if i == 14 {
+            expected[1].step += 1
+            observed[1].key.step += 1
+        }
+        if i == 15 {
+            observed[1].observation.command.path_gen += 1
+        }
+        if i == 16 {
+            observed[1].observation.command.snapshot += 1
+        }
+        if i == 17 {
+            observed[1].observation.leg.dependencies = []
+        }
+        if i == 18 {
+            observed[1].useful_bytes = int.U64_MAX - 1
+        }
+        if i == 19 {
+            observed[1].transfer.start_ns = observed[1].transfer.end_ns
+        }
+        if i == 20 {
+            observed[1].observation.command.session_id = None
+        }
+        if i == 21 {
+            observed[1].window.place += 1
+        }
+        if i == 22 {
+            observed[1].observation.command.context += 1
+        }
+        let Error(
+            _,
+        ) = path_driver.critical_path(
+            mut pair.client.driver,
+            mut pair.client.ep,
+            END,
+            target(),
+            requested,
+            expected,
+            take observed,
+            price,
+        ) else {
+            fail("unknown cost accepted")
+        }
+    }
+    let saturated: scoped[view] fn(
+        path_driver.Cost,
+    ) -> u64 = scoped fn(_cost: path_driver.Cost) -> u64 {
+        int.U64_MAX
+    }
+    let Error(
+        _,
+    ) = path_driver.critical_path(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        END,
+        target(),
+        window(),
+        order_of_work(),
+        rows(),
+        saturated,
+    ) else {
+        fail("saturated cost accepted")
+    }
+}
+
+@test
+fn critical_path_cannot_redate_an_old_transfer(r: Random) {
+    let mut pair = live_pair(r)
+    let mut observed = rows()
+    observed[1]
+        .transfer = path_driver.Interval(
+        start_ns: END - 2 * network_lab.SECOND,
+        end_ns: END - network_lab.SECOND,
+    )
+    let price: scoped[view] fn(
+        path_driver.Cost,
+    ) -> u64 = scoped fn(_cost: path_driver.Cost) -> u64 {
+        1
+    }
+    let Error(
+        Stale,
+    ) = path_driver.critical_path(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        END,
+        target(),
+        window(),
+        order_of_work(),
+        take observed,
+        price,
+    ) else {
+        fail("new coverage refreshed old goodput")
+    }
+}
+
+@test
+fn critical_path_counts_delivered_stream_bytes(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(79, false, false), true)
+    pair.now = 15500000000
+    let mut payload: Bytes = list.with_capacity(2400)
+    for _ in 0u64 .. 2400 {
+        list.push(mut payload, 7)
+    }
+    let before = pair.net.relay_bytes
+    let begin = pair.now
+    network_lab.enqueue(mut pair, payload)
+    let mut delivered: Bytes = list.with_capacity(2500)
+    for _ in 0u64 .. 50 {
+        network_lab.step(mut pair)
+        let _ = quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut delivered)
+        if list.len(delivered) == list.len(payload) {
+            break
+        }
+    }
+    assert(delivered == payload)
+    let count = list.len(delivered)
+    assert(pair.net.relay_bytes - before > count)
+    let elapsed = pair.now - begin
+    let sample = path_driver.Progress(
+        conn_gen: 1,
+        path_id: 0,
+        measured_at: pair.now,
+        rtt: elapsed,
+        delivered: count,
+    )
+    let _ = result
+        .unwrap(path_driver.progress(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        sample,
+        pair.now,
+        pair.now,
+    ))
+    let mut row = clone(rows()[0])
+    row.observation.leg.measured_at_ns = pair.now
+    row.observation.leg.max_age_ns = END
+    row.setup = path_driver.Interval(start_ns: begin, end_ns: begin)
+    row.queue = row.setup
+    row.round_trip = row.setup
+    row.transfer = path_driver.Interval(start_ns: begin, end_ns: pair.now)
+    row.useful_bytes = count
+    row.work = Some(path_driver.Work(exchanges: 0, bytes: count, service_ns: 0, store_ns: 0))
+    let price: scoped[view] fn(path_driver.Cost) -> u64 = scoped fn(cost: path_driver.Cost) -> u64 {
+        (cost.bytes * network_lab.SECOND + cost.bytes_per_second - 1) / cost.bytes_per_second
+    }
+    let page = result
+        .unwrap(path_driver.critical_path(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        END,
+        target(),
+        window(),
+        [order_of_work()[0]],
+        [take row],
+        price,
+    ))
+    assert(page.steps[0].cost.bytes_per_second == 2400 * network_lab.SECOND / elapsed)
+    assert(page.steps[0].ns >= elapsed && page.steps[0].ns <= elapsed + 1000)
+}
