@@ -1,0 +1,12 @@
+pub fn main() -> Result[(), Exit] {
+    let mut slot: Bytes = list.new()
+    for i in 1u64 .. 5 {
+        list.put_word_be(mut slot, i)
+    }
+    let c = packet_relay.installed(slot, 3, 1500) ?=> |_| Exit(status: 1)
+    let wire = packet_relay.frame(c, [7u8, 8, 9], 0) ?=> |_| Exit(status: 2)
+    if list.len(wire) != 37 || wire[34] != 7 {
+        return Error(Exit(status: 3))
+    }
+    Ok(())
+}

@@ -1,0 +1,16 @@
+pkg_v1.Package(
+    name: "local/transit_isolation",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("packet_relay", Path(package: "hirsel.ai/packet_relay", major: 1,
+            path: "../../../libs/packet_relay", authority: [])),
+        ("packet_relay_service", Path(package: "hirsel.ai/packet_relay_service", major: 1,
+            path: "../../../libs/packet_relay/service", authority: [Dir])),
+    ],
+    program: Some(Program()),
+    build: Some(Build(root_limit: Some(16777216))),
+)

@@ -1,0 +1,59 @@
+// Synthetic installed service entry. The only authority is a private quota directory.
+pub fn main(d: Dir) -> Result[(), Exit] waits {
+    let cap = packet_relay_service.Limits(
+        total: 8,
+        per_source: 4,
+        per_owner: 4,
+        frame: 1500,
+        queued: 196608,
+        idle: 1000000000,
+        rate: 196608,
+        retries: 1,
+        control_reserve: 65536,
+    )
+    let pool: packet_relay_service.Pool = Relay(1)
+    packet_relay_service.fund(d, pool, 196608) ?=> |_| Exit(status: 1)
+    let (take service, _) = packet_relay_service.recover(d, pool, cap) ?=> |_| Exit(status: 2)
+    let mut s = take service
+    let g = packet_relay_service.Grant(
+        pool,
+        boot: packet_relay_service.boot(s),
+        id: 1,
+        pair: packet_relay_service.Pair(left: 5, right: 7),
+        source: 3,
+        owner: 9,
+        profile: 1,
+        revision: 1,
+        class: Control,
+        reverse: false,
+        expires: 100,
+        bytes: 3000,
+        attempts: 1,
+        mtu: 1500,
+        invitation: None,
+    )
+    let a = packet_relay_service.Approval(operator: g, left: Some(g), right: Some(g), proof: None)
+    let h = packet_relay_service.authorize(mut s, a, 0) ?=> |_| Exit(status: 3)
+    let c = packet_relay.installed(packet_relay_service.provision(h), 3, 1500)
+        ?=> |_| Exit(status: 4)
+    let wire = packet_relay.frame(c, [7u8, 8, 9], 0) ?=> |_| Exit(status: 5)
+    let binding = packet_relay_service.Session(
+        version: 3,
+        endpoint: 5,
+        peer: 7,
+        profile: 1,
+        revision: 1,
+        class: Control,
+    )
+    let debit = packet_relay_service.enqueue(mut s, Some(binding), h, wire, 99, 0, 1)
+        ?=> |_| Exit(status: 6)
+    let _ = packet_relay_service.charge(mut s, Control, debit.reservation_id, 2)
+        ?=> |_| Exit(status: 7)
+    let sent = packet_relay_service.issue(mut s, Control, debit.reservation_id, 3)
+        ?=> |_| Exit(status: 8)
+    if sent.destination != 7 || sent.wire[34] != 7 {
+        return Error(Exit(status: 9))
+    }
+    packet_relay_service.close(take s) ?=> |_| Exit(status: 10)
+    Ok(())
+}

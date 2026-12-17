@@ -1,0 +1,7 @@
+pub fn main() -> Result[(), Exit] {
+    let d = path_driver.discovery(None)
+    if path_driver.best(d) != None {
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
