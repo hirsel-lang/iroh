@@ -260,25 +260,27 @@ fn observed_legs_require_complete_current_command(r: Random) {
     )
     let outbound = path_driver.LegKey(leg_id: 3, from_endpoint: 1, to_endpoint: 6)
     let onward = path_driver.LegKey(leg_id: 9, from_endpoint: 6, to_endpoint: 2)
-    let first = path_driver.Leg(
+    let first = path_driver.ObservedLeg(
         command,
         directed: outbound,
-        measurement: None,
-        measured_at_ns: pair.now,
-        max_age_ns: network_lab.SECOND,
-        complete: true,
-        dependencies: [path_driver.AccessPath(1)],
-        reservation: 10,
+        leg: path_driver.Leg(
+            measured_at_ns: pair.now,
+            max_age_ns: network_lab.SECOND,
+            complete: true,
+            dependencies: [path_driver.AccessPath(1)],
+            reservation: 10,
+        ),
     )
-    let second = path_driver.Leg(
+    let second = path_driver.ObservedLeg(
         command,
         directed: onward,
-        measurement: None,
-        measured_at_ns: pair.now,
-        max_age_ns: network_lab.SECOND,
-        complete: true,
-        dependencies: [path_driver.Relay(4)],
-        reservation: 11,
+        leg: path_driver.Leg(
+            measured_at_ns: pair.now,
+            max_age_ns: network_lab.SECOND,
+            complete: true,
+            dependencies: [path_driver.Relay(4)],
+            reservation: 11,
+        ),
     )
     let page = result
         .unwrap(path_driver.evidence(
@@ -289,7 +291,8 @@ fn observed_legs_require_complete_current_command(r: Random) {
         [outbound, onward],
         [clone(first), clone(second)],
     ))
-    assert(page.legs == [clone(first), clone(second)] && page.carrier == Transit)
+    assert(page.legs == [clone(first), clone(second)])
+    assert(option.unwrap(path_driver.route(pair.client.driver)).carrier == Transit)
     let Connected(conn_gen: 1, ..) = clone(page.connection) else {
         fail("missing peer generation")
     }
@@ -299,10 +302,10 @@ fn observed_legs_require_complete_current_command(r: Random) {
             bad.command.request_alias += 1
         }
         if i == 1 {
-            bad.complete = false
+            bad.leg.complete = false
         }
         if i == 2 {
-            bad.measured_at_ns -= network_lab.SECOND
+            bad.leg.measured_at_ns -= network_lab.SECOND
         }
         if i == 3 {
             bad.directed.leg_id = 3

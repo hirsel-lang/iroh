@@ -144,7 +144,7 @@ pub fn approval(client: bool, main_direct: bool, pin: Bytes, now: u64) -> path_d
             Either
         },
         contacts: [
-            path_driver.Contact(
+            path_driver.TransportContact(
                 addr: main,
                 carrier: if main_direct {
                     Direct
@@ -153,8 +153,8 @@ pub fn approval(client: bool, main_direct: bool, pin: Bytes, now: u64) -> path_d
                 },
                 mtu: 1452,
             ),
-            path_driver.Contact(addr: alt, carrier: Direct, mtu: 1452),
-            path_driver.Contact(addr: moved, carrier: Direct, mtu: 1452),
+            path_driver.TransportContact(addr: alt, carrier: Direct, mtu: 1452),
+            path_driver.TransportContact(addr: moved, carrier: Direct, mtu: 1452),
         ],
         first_send: now,
         expires: now + 30 * SECOND,

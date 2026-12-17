@@ -2,7 +2,7 @@ pub type Carrier: key = Direct | Transit
 
 pub type Profile: key = DirectOnly | Either
 
-pub type Contact: key {
+pub type TransportContact: key {
     addr: Addr,
     carrier: Carrier,
     mtu: u16,
@@ -18,7 +18,7 @@ pub type Approval: key {
     snapshot: u64,
     policy: u64,
     profile: Profile,
-    contacts: List[Contact],
+    contacts: List[TransportContact],
     first_send: u64,
     expires: u64,
     min_mtu: u16,
@@ -91,7 +91,7 @@ pub opaque type Driver {
     generation: u64,
     path: u32,
     path_gen: u64,
-    contact: Contact,
+    contact: TransportContact,
     rtt: u64,
     last: u64,
     progress: u64,
@@ -101,7 +101,7 @@ pub opaque type Driver {
     staged: u64,
 }
 
-pub fn approved(a: Approval, addr: Addr) -> Option[Contact] {
+pub fn approved(a: Approval, addr: Addr) -> Option[TransportContact] {
     for c in a.contacts {
         if c.addr == addr && c.mtu >= a.min_mtu && (c.carrier == Direct || a.profile == Either) {
             return Some(c)
@@ -232,7 +232,7 @@ pub fn open(
     Ok(quic.open_path(mut ep, d.handle, to, mono) ?=> |_| Transport)
 }
 
-fn ranked(c: Contact, rtt: u64) -> paths.SelectionCandidate {
+fn ranked(c: TransportContact, rtt: u64) -> paths.SelectionCandidate {
     let path = if c.carrier == Direct {
         paths.ip_path(c.addr)
     } else {
@@ -355,7 +355,7 @@ pub fn progress(
     Error(Unvalidated)
 }
 
-pub fn route(d: Driver) -> Option[Contact] {
+pub fn route(d: Driver) -> Option[TransportContact] {
     if d.lost != None {
         return None
     }
@@ -469,7 +469,7 @@ pub type Dependency: key =
     HostDomain(u64)
     | AccessPath(u64)
     | Overlay(u64)
-    | ContactDependency(u64)
+    | Contact(u64)
     | Relay(u64)
     | Front(u64)
     | Controller(u64)
@@ -490,7 +490,7 @@ pub type Command: key {
     context: u64,
     conn_gen: u64,
     path_gen: u64,
-    path_id: u32,
+    path_id: u64,
 }
 
 pub type LegKey: key {
@@ -499,19 +499,7 @@ pub type LegKey: key {
     to_endpoint: u64,
 }
 
-pub type Measurement: key {
-    end_ns: u64,
-    setup_ns: u64,
-    rtt_ns: u64,
-    bytes_per_second: u64,
-    queue_ns: u64,
-    queue_included: bool,
-}
-
 pub type Leg: key {
-    command: Command,
-    directed: LegKey,
-    measurement: Option[Measurement],
     measured_at_ns: u64,
     max_age_ns: u64,
     complete: bool,
@@ -519,11 +507,16 @@ pub type Leg: key {
     reservation: u64,
 }
 
+pub type ObservedLeg: key {
+    command: Command,
+    directed: LegKey,
+    leg: Leg,
+}
+
 pub type Evidence {
     connection: Event,
     command: Command,
-    carrier: Carrier,
-    legs: List[Leg],
+    legs: List[ObservedLeg],
 }
 
 /// Join externally measured dependencies to the live route. No underlay is inferred
@@ -534,7 +527,7 @@ pub fn evidence(
     now: u64,
     command: Command,
     expected: List[LegKey],
-    take legs: List[Leg],
+    take legs: List[ObservedLeg],
 ) -> Result[Evidence, Reason] {
     current(mut d, mut ep, now)?
     if command.request_alias != d.approval.request_alias
@@ -546,7 +539,7 @@ pub fn evidence(
         || command.snapshot != d.approval.snapshot
         || command.policy != d.approval.policy
         || command.path_gen != d.path_gen
-        || command.path_id != d.path
+        || command.path_id != int.widen(d.path)
         || now - d.progress >= d.approval.progress_window {
         return Error(Stale)
     }
@@ -554,9 +547,10 @@ pub fn evidence(
         return Error(Unvalidated)
     }
     for i in 0u64 .. list.len(legs) {
-        let leg = legs[i]
-        if leg.command != command
-            || leg.directed != expected[i]
+        let row = legs[i]
+        let leg = row.leg
+        if row.command != command
+            || row.directed != expected[i]
             || !leg.complete
             || list.len(leg.dependencies) == 0
             || list.len(leg.dependencies) > BATCH
@@ -571,5 +565,5 @@ pub fn evidence(
             }
         }
     }
-    Ok(Evidence(connection: active(d), command, carrier: d.contact.carrier, legs: take legs))
+    Ok(Evidence(connection: active(d), command, legs: take legs))
 }
