@@ -1,0 +1,295 @@
+pub const CONTROL_BYTES: u64 = 196608
+
+pub type Session: key {
+    version: u8,
+    endpoint: u64,
+    peer: u64,
+    profile: u64,
+    revision: u64,
+    class: Class
+}
+
+type Packet {
+    handle: Mapping,
+    wire: Bytes,
+    destination: u64,
+    deadline: u64,
+    class: Class,
+    id: u64,
+    charged: bool,
+    remaining: u64
+}
+
+pub opaque type Service {
+    dir: Dir,
+    lock: HostFile,
+    journal: Journal,
+    routes: Table,
+    failed: bool,
+    window: u64,
+    control: u64,
+    bulk: u64,
+    queue: List[Packet]
+}
+
+pub fn boot(s: Service) -> u64 {
+    s.journal.boot
+}
+
+pub fn authorize(mut s: Service, a: Approval, now: u64) -> Result[Mapping, Refusal] {
+    if s.failed {
+        return Error(Storage)
+    }
+    bind(mut s.routes, a, now)
+}
+
+fn find(t: Table, h: Mapping) -> Result[u64, Refusal] {
+    for i in 0u64 .. list.len(t.entries) {
+        if t.entries[i].handle == h {
+            return Ok(i)
+        }
+    }
+    Error(Stale)
+}
+
+pub fn withdraw(mut s: Service, h: Mapping) -> Result[(), Refusal] {
+    let i = find(s.routes, h)?
+    let _ = list.remove(mut s.routes.entries, i)
+    Ok(())
+}
+
+pub fn close(take s: Service) -> Result[(), Refusal] waits {
+    let Service(lock: take file, ..) = take s
+    host.close(take file) ?=> |_| Storage
+    Ok(())
+}
+
+// No destination is taken from the packet. Only the authenticated carrier
+// can supply a Session. The mapping slot is compared after that check.
+fn destination(g: Grant, session: Session) -> Result[u64, Refusal] {
+    if session.version != 3
+        || session.profile != g.profile
+        || session.revision != g.revision
+        || session.class != g.class {
+        return Error(Denied)
+    }
+    if session.endpoint == g.pair.left && session.peer == g.pair.right {
+        return Ok(g.pair.right)
+    }
+    if g.reverse && session.endpoint == g.pair.right && session.peer == g.pair.left {
+        return Ok(g.pair.left)
+    }
+    Error(Denied)
+}
+
+fn pending(s: Service, class: Class) -> Option[u64] {
+    for i in 0u64 .. list.len(s.queue) {
+        if s.queue[i].class == class {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// One cell and one deadline per class. The byte limit covers both legs,
+// framing and every permitted retry. A stopped bulk writer owns no control cell.
+pub fn enqueue(
+    mut s: Service,
+    binding: Option[Session],
+    h: Mapping,
+    wire: Bytes,
+    deadline: u64,
+    retries: u64,
+    now: u64,
+) -> Result[PoolDelta, Refusal] waits {
+    advance(mut s.routes, now)?
+    let i = find(s.routes, h)?
+    let g = s.routes.entries[i].grant
+    let Some(session) = binding else {
+        return Error(Denied)
+    }
+    let dest = destination(g, session)?
+    let cap = s.routes.cap
+    if !packet_relay.check_frame(
+        slot(h),
+        wire,
+        order.min(g.mtu, cap.frame),
+        ClientToRelayDatagram,
+    ) {
+        return Error(BadFrame)
+    }
+    if deadline <= now || deadline > g.expires {
+        return Error(Expired)
+    }
+    if pending(s, g.class) != None {
+        return Error(Backpressure)
+    }
+    let cost = list.len(wire) * 2
+    let budget = if g.class == Control {
+        order.min(cap.queued, CONTROL_BYTES)
+    } else {
+        cap.queued
+    }
+    if retries > cap.retries
+        || retries >= budget / cost
+        || retries >= s.routes.entries[i].attempts {
+        return Error(Exhausted)
+    }
+    let units = cost * (retries + 1)
+    if units > s.routes.entries[i].remaining {
+        return Error(Exhausted)
+    }
+    let window = now / 1000000000
+    if s.window != window {
+        s.window = window
+        s.control = 0
+        s.bulk = 0
+    }
+    let used = if g.class == Control {
+        s.control
+    } else {
+        s.bulk
+    }
+    if units > cap.rate - used {
+        return Error(RateLimited)
+    }
+    let mut j = s.journal
+    let delta = debit(mut j, g.class, units)?
+    // Protect the operator's funded control headroom even while the bulk
+    // writer is blocked. Neither class can borrow past the common hard cap.
+    if g.class == Bulk && j.balance.available < cap.control_reserve {
+        return Error(Exhausted)
+    }
+    let mut out = clone(wire)
+    let _ = list.set(mut out, 0, relay_wire.frame_type_code(RelayToClientDatagram))
+    commit(mut s, j)?
+    if g.class == Control {
+        s.control += units
+    } else {
+        s.bulk += units
+    }
+    s.routes.entries[i].remaining -= units
+    s.routes.entries[i].attempts -= retries + 1
+    s.routes.entries[i].last = now
+    list.push(
+        mut s.queue,
+        Packet(
+            handle: h,
+            wire: take out,
+            destination: dest,
+            deadline,
+            class: g.class,
+            id: delta.reservation_id,
+            charged: false,
+            remaining: retries + 1,
+        ),
+    )
+    Ok(delta)
+}
+
+fn queued(s: Service, class: Class, id: u64) -> Result[u64, Refusal] {
+    let Some(i) = pending(s, class) else {
+        return Error(Stale)
+    }
+    if s.queue[i].id != id {
+        return Error(Stale)
+    }
+    Ok(i)
+}
+
+// Only an unissued packet still owned by this queue proves non-use.
+pub fn cancel(mut s: Service, class: Class, id: u64) -> Result[PoolDelta, Refusal] waits {
+    let i = queued(s, class, id)?
+    if s.queue[i].charged {
+        return Error(Stale)
+    }
+    let mut j = s.journal
+    let delta = settle(mut j, class, id, Cancel)?
+    commit(mut s, j)?
+    let _ = list.remove(mut s.queue, i)
+    Ok(delta)
+}
+
+fn current(s: Service, i: u64) -> Result[(), Refusal] {
+    if s.failed {
+        return Error(Storage)
+    }
+    if s.routes.now >= s.queue[i].deadline {
+        return Error(Expired)
+    }
+    let _ = find(s.routes, s.queue[i].handle)?
+    Ok(())
+}
+
+// The caller may wait for a ready writer before charging. A crash or uncertain
+// result after this point cannot refund a possible transmission.
+pub fn charge(mut s: Service, class: Class, id: u64, now: u64) -> Result[PoolDelta, Refusal] waits {
+    advance(mut s.routes, now)?
+    let i = queued(s, class, id)?
+    current(s, i)?
+    let mut j = s.journal
+    let delta = settle(mut j, class, id, Forward)?
+    commit(mut s, j)?
+    s.queue[i].charged = true
+    Ok(delta)
+}
+
+pub type Transmission {
+    destination: u64,
+    wire: Bytes
+}
+
+// Sample the clock again after the durability wait. Only paid attempts may
+// leave, and the same mapping must still be active at this synchronous cut.
+pub fn issue(mut s: Service, class: Class, id: u64, now: u64) -> Result[Transmission, Refusal] {
+    advance(mut s.routes, now)?
+    let i = queued(s, class, id)?
+    current(s, i)?
+    if !s.queue[i].charged {
+        return Error(Denied)
+    }
+    let out = Transmission(destination: s.queue[i].destination, wire: clone(s.queue[i].wire))
+    s.queue[i].remaining -= 1
+    if s.queue[i].remaining == 0 {
+        let _ = list.remove(mut s.queue, i)
+    }
+    Ok(take out)
+}
+
+// Retire unused retries without returning any potentially spent units.
+pub fn finish(mut s: Service, class: Class, id: u64) -> Result[(), Refusal] {
+    let i = queued(s, class, id)?
+    if !s.queue[i].charged {
+        return Error(Denied)
+    }
+    let _ = list.remove(mut s.queue, i)
+    Ok(())
+}
+
+// The caller arms at most two queue timers. Wake on a withdrawal too.
+pub fn timer(s: Service, class: Class) -> Option[u64] {
+    let Some(i) = pending(s, class) else {
+        return None
+    }
+    let Ok(k) = find(s.routes, s.queue[i].handle) else {
+        return Some(s.routes.now)
+    }
+    let idle = int.saturating_add(s.routes.entries[k].last, s.routes.cap.idle)
+    Some(order.min(s.queue[i].deadline, idle))
+}
+
+pub fn expire(mut s: Service, class: Class, now: u64) -> Result[Option[PoolDelta], Refusal] waits {
+    advance(mut s.routes, now)?
+    let Some(i) = pending(s, class) else {
+        return Ok(None)
+    }
+    if result.is_ok(current(s, i)) {
+        return Ok(None)
+    }
+    let id = s.queue[i].id
+    if s.queue[i].charged {
+        finish(mut s, class, id)?
+        return Ok(None)
+    }
+    Ok(Some(cancel(mut s, class, id)?))
+}

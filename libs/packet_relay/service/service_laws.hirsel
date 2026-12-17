@@ -1,0 +1,348 @@
+fn start(dir: Dir, pool: Pool, units: u64, cap: Limits) -> Service waits {
+    result.unwrap(fund(dir, pool, units))
+    let (take service, _) = result.unwrap(recover(dir, pool, cap))
+    take service
+}
+
+fn session(g: Grant) -> Session {
+    Session(
+        version: 3,
+        endpoint: g.pair.left,
+        peer: g.pair.right,
+        profile: g.profile,
+        revision: g.revision,
+        class: g.class,
+    )
+}
+
+fn route(mut s: Service, id: u64, class: Class, now: u64) -> (Mapping, Session, Bytes) {
+    let mut g = grant(id, id, id, 1, now + 3000000000)
+    g.pool = s.journal.balance.pool
+    g.boot = boot(s)
+    g.class = class
+    let h = result.unwrap(authorize(mut s, approved(g), now))
+    let c = result.unwrap(packet_relay.installed(provision(h), 3, g.mtu))
+    let wire = result.unwrap(packet_relay.frame(c, [7u8, 8, 9], 3))
+    (h, session(g), take wire)
+}
+
+@test
+fn public_slot_and_handle_never_grant_service(dir: Dir) -> Result[(), ()] waits {
+    let mut s = start(dir, Transit(1), 1024, limits(4, 4, 4))
+    let mut g = grant(1, 1, 1, 1, 200)
+    g.class = Control
+    g.invitation = Some(22)
+    let mut a = approved(g)
+    assert(authorize(mut s, a, 0) == Error(Denied))
+    let mut other = g
+    other.invitation = Some(23)
+    a.proof = Some(other)
+    assert(authorize(mut s, a, 0) == Error(Denied))
+    a.proof = Some(g)
+    a.right = None
+    assert(authorize(mut s, a, 0) == Error(Denied))
+    a.right = Some(g)
+    let h = result.unwrap(authorize(mut s, a, 0))
+    assert(result.is_err(packet_relay.installed(provision(h), 2, 96)))
+    let c = result.unwrap(packet_relay.installed(provision(h), 3, 96))
+    let wire = result.unwrap(packet_relay.frame(c, [7u8, 8, 9], 3))
+    assert(enqueue(mut s, None, h, wire, 99, 0, 1) == Error(Denied))
+    let mut wrong = session(g)
+    wrong.version = 2
+    assert(enqueue(mut s, Some(wrong), h, wire, 99, 0, 1) == Error(Denied))
+    wrong = session(g)
+    wrong.endpoint = 2
+    assert(enqueue(mut s, Some(wrong), h, wire, 99, 0, 1) == Error(Denied))
+    wrong = session(g)
+    wrong.profile = 6
+    assert(enqueue(mut s, Some(wrong), h, wire, 99, 0, 1) == Error(Denied))
+    wrong = session(g)
+    wrong.endpoint = 999
+    wrong.peer = 1
+    assert(enqueue(mut s, Some(wrong), h, wire, 99, 0, 1) == Error(Denied))
+    let mut bad = clone(wire)
+    let _ = list.set(mut bad, 20, 1u8)
+    assert(enqueue(mut s, Some(session(g)), h, bad, 99, 0, 1) == Error(BadFrame))
+    let d = result.unwrap(enqueue(mut s, Some(session(g)), h, wire, 99, 0, 1))
+    assert(d.units == 74)
+    assert(result.is_err(issue(mut s, Control, d.reservation_id, 2)))
+    let _ = result.unwrap(charge(mut s, Control, d.reservation_id, 2))
+    let sent = result.unwrap(issue(mut s, Control, d.reservation_id, 3))
+    assert(
+        sent.destination == 999 && result.unwrap(packet_relay.receive(c, sent.wire)) == [7u8, 8, 9],
+    )
+    assert(result.is_err(packet_relay.receive(c, wire)))
+    Ok(())
+}
+
+@test
+fn last_credit_and_return_replay(dir: Dir) -> Result[(), ()] waits {
+    // Enumerate both serializations at the single writer and refuse a second writer.
+    for seed in 0u64 .. 2 {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(host.mkdtemp(dir, mut name))
+        let cap = limits(4, 4, 4)
+        let mut s = start(d, Relay(7), 74, cap)
+        assert(result.is_err(recover(d, Relay(7), cap)))
+        assert(result.is_err(fund(d, Relay(7), 74)))
+        let first: Class = if seed == 0 {
+            Bulk
+        } else {
+            Control
+        }
+        let second: Class = if seed == 0 {
+            Control
+        } else {
+            Bulk
+        }
+        let (a, x, take left) = route(mut s, 1, first, 0)
+        let (b, y, take right) = route(mut s, 2, second, 0)
+        let hold = result.unwrap(enqueue(mut s, Some(x), a, left, 100, 0, 1))
+        assert(
+            hold.pool == Relay(7)
+                && hold.units == 74
+                && hold.from_state == Available
+                && hold.to_state == Reserved,
+        )
+        assert(enqueue(mut s, Some(y), b, right, 100, 0, 1) == Error(Exhausted))
+        let returned = result.unwrap(cancel(mut s, first, hold.reservation_id))
+        assert(
+            returned.from_state == Reserved
+                && returned.to_state == Available
+                && returned.units == 74,
+        )
+        let win = result.unwrap(enqueue(mut s, Some(y), b, right, 100, 0, 2))
+        assert(cancel(mut s, second, hold.reservation_id) == Error(Stale))
+        assert(enqueue(mut s, Some(x), a, left, 100, 0, 2) == Error(Exhausted))
+        let paid = result.unwrap(charge(mut s, second, win.reservation_id, 3))
+        assert(paid.to_state == Spent && paid.units == 74)
+        assert(cancel(mut s, second, win.reservation_id) == Error(Stale))
+        let _ = result.unwrap(issue(mut s, second, win.reservation_id, 4))
+        result.unwrap(close(take s))
+        let (take fresh, take r) = result.unwrap(recover(d, Relay(7), cap))
+        assert(
+            r.balance
+                == PoolReconciled(
+                    pool: Relay(7),
+                    funded: 74,
+                    available: 0,
+                    reserved: 0,
+                    spent: 74,
+                    stranded: 0,
+                ),
+        )
+        result.unwrap(close(take fresh))
+    }
+    Ok(())
+}
+
+@test
+fn restart_strands_unknown_only_once(dir: Dir) -> Result[(), ()] waits {
+    let cap = limits(4, 4, 4)
+    let mut s = start(dir, Transit(7), 148, cap)
+    let (h, x, take wire) = route(mut s, 1, Bulk, 0)
+    let hold = result.unwrap(enqueue(mut s, Some(x), h, wire, 100, 0, 1))
+    // Lose the entire volatile service with its live reservation, no orderly drain.
+    result.unwrap(close(take s))
+    let (take recovered, take r) = result.unwrap(recover(dir, Transit(7), cap))
+    let mut fresh = take recovered
+    let expected = PoolReconciled(
+        pool: Transit(7),
+        funded: 148,
+        available: 74,
+        reserved: 0,
+        spent: 0,
+        stranded: 74,
+    )
+    assert(r.balance == expected)
+    assert(
+        r.deltas
+            == [
+                PoolDelta(
+                    pool: Transit(7),
+                    reservation_id: hold.reservation_id,
+                    from_state: Reserved,
+                    to_state: Stranded,
+                    units: 74,
+                    cause: Crash,
+                ),
+            ],
+    )
+    assert(cancel(mut fresh, Bulk, hold.reservation_id) == Error(Stale))
+    assert(enqueue(mut fresh, Some(x), h, wire, 100, 0, 1) == Error(Stale))
+    result.unwrap(close(take fresh))
+    let (take again, take next) = result.unwrap(recover(dir, Transit(7), cap))
+    assert(next.balance == expected && list.len(next.deltas) == 0)
+    result.unwrap(close(take again))
+    Ok(())
+}
+
+@test
+fn blocked_bulk_does_not_consume_control(dir: Dir) -> Result[(), ()] waits {
+    let mut cap = limits(4, 4, 4)
+    cap.rate = 148
+    let mut s = start(dir, Transit(9), 2048, cap)
+    let (a, x, take left) = route(mut s, 1, Bulk, 0)
+    let (b, y, take right) = route(mut s, 2, Control, 0)
+    assert(enqueue(mut s, Some(x), a, left, 100, 2, 0) == Error(Exhausted))
+    let stopped = result.unwrap(enqueue(mut s, Some(x), a, left, 100, 1, 0))
+    assert(stopped.units == 148 && timer(s, Bulk) == Some(100))
+    assert(enqueue(mut s, Some(x), a, left, 200, 0, 1) == Error(Backpressure))
+    let chosen = result.unwrap(enqueue(mut s, Some(y), b, right, 50, 1, 1))
+    let id = chosen.reservation_id
+    let _ = result.unwrap(charge(mut s, Control, id, 2))
+    for tick in 3u64 .. 5 {
+        let packet = result.unwrap(issue(mut s, Control, id, tick))
+        assert(packet.destination == 999 && packet.wire[34] == 7)
+    }
+    assert(result.is_err(issue(mut s, Control, id, 5)))
+    assert(timer(s, Control) == None)
+    assert(enqueue(mut s, Some(y), b, right, 200, 0, 6) == Error(RateLimited))
+    assert(result.unwrap(expire(mut s, Bulk, 99)) == None)
+    assert(charge(mut s, Bulk, stopped.reservation_id, 100) == Error(Expired))
+    let returned = option.unwrap(result.unwrap(expire(mut s, Bulk, 100)))
+    assert(returned.units == 148 && returned.to_state == Available)
+    assert(result.unwrap(expire(mut s, Bulk, 100)) == None)
+    Ok(())
+}
+
+@test
+fn final_release_rechecks_deadline_and_withdrawal(dir: Dir) -> Result[(), ()] waits {
+    let mut cap = limits(4, 4, 4)
+    cap.idle = 10
+    cap.queued = 128
+    let mut s = start(dir, Relay(1), 1024, cap)
+    let (a, x, take wire) = route(mut s, 1, Bulk, 0)
+    assert(enqueue(mut s, Some(x), a, wire, 20, 1, 0) == Error(Exhausted))
+    let hold = result.unwrap(enqueue(mut s, Some(x), a, wire, 20, 0, 0))
+    assert(timer(s, Bulk) == Some(10))
+    let _ = result.unwrap(charge(mut s, Bulk, hold.reservation_id, 9))
+    assert(result.is_err(issue(mut s, Bulk, hold.reservation_id, 10)))
+    assert(result.unwrap(expire(mut s, Bulk, 10)) == None)
+    let (b, y, take next) = route(mut s, 2, Bulk, 10)
+    let h = result.unwrap(enqueue(mut s, Some(y), b, next, 15, 0, 10))
+    let _ = result.unwrap(charge(mut s, Bulk, h.reservation_id, 11))
+    result.unwrap(withdraw(mut s, b))
+    assert(result.is_err(issue(mut s, Bulk, h.reservation_id, 12)))
+    assert(result.unwrap(expire(mut s, Bulk, 12)) == None)
+    assert(timer(s, Bulk) == None)
+    Ok(())
+}
+
+@test
+fn mapping_is_scoped_to_its_pool(dir: Dir) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let other = result.unwrap(host.mkdtemp(dir, mut name))
+    let cap = limits(4, 4, 4)
+    let mut a = start(dir, Transit(7), 2048, cap)
+    let mut b = start(other, Relay(7), 2048, cap)
+    let (h, x, take left) = route(mut a, 1, Bulk, 0)
+    let (k, _, take right) = route(mut b, 1, Bulk, 0)
+    assert(enqueue(mut b, Some(x), h, left, 10, 0, 0) == Error(Stale))
+    assert(enqueue(mut a, Some(x), h, right, 10, 0, 0) == Error(BadFrame))
+    assert(result.is_err(withdraw(mut a, k)))
+    Ok(())
+}
+
+// A power cut loses the volatile queue. The simulated disk retains only its
+// crash image. Compare the projected delta sequence to independent funding.
+@test
+fn cuts_preserve_debit_cancel_and_unknown(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    for seed in 0u64 .. 3 {
+        let (dir, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+        let cap = limits(4, 4, 4)
+        let mut s = start(dir, Transit(11), 222, cap)
+        let (h, x, take wire) = route(mut s, 1, Bulk, 0)
+        let d = result.unwrap(enqueue(mut s, Some(x), h, wire, 20, 1, 0))
+        assert(
+            d
+                == PoolDelta(
+                    pool: Transit(11),
+                    reservation_id: 1,
+                    from_state: Available,
+                    to_state: Reserved,
+                    units: 148,
+                    cause: Hold,
+                ),
+        )
+        if seed == 1 {
+            let refund = result.unwrap(cancel(mut s, Bulk, d.reservation_id))
+            assert(refund.cause == Cancel && refund.units == 148 && refund.to_state == Available)
+        } else if seed == 2 {
+            let paid = result.unwrap(charge(mut s, Bulk, d.reservation_id, 1))
+            assert(paid.cause == Forward && paid.units == 148 && paid.to_state == Spent)
+            let _ = result.unwrap(issue(mut s, Bulk, d.reservation_id, 2))
+        }
+        drop(take s)
+        let image = result.unwrap(std.sim.fs.power_cut(take disk, std.sim.world.plan(seed)))
+        let (fresh, remounted) = std.sim.fs.mount(tasks, clock, take image, 65536, bytes 4194304)
+        let (take service, take r) = result.unwrap(recover(fresh, Transit(11), cap))
+        let mut after = take service
+        let expected = PoolReconciled(
+            pool: Transit(11),
+            funded: 222,
+            reserved: 0,
+            available: if seed == 1 {
+                222
+            } else {
+                74
+            },
+            spent: if seed == 2 {
+                148
+            } else {
+                0
+            },
+            stranded: if seed == 0 {
+                148
+            } else {
+                0
+            },
+        )
+        assert(r.balance == expected)
+        assert(cancel(mut after, Bulk, d.reservation_id) == Error(Stale))
+        let (k, y, take next) = route(mut after, 1, Bulk, 0)
+        let again = enqueue(mut after, Some(y), k, next, 20, 1, 0)
+        if seed == 1 {
+            assert(result.unwrap(again).reservation_id == 2)
+        } else {
+            assert(again == Error(Exhausted))
+        }
+        drop(take after)
+        let _ = result.unwrap(task.join(take remounted))
+    }
+    drop(take hand)
+    Ok(())
+}
+
+@test
+fn blocked_bulk_cannot_take_funded_control_credit(dir: Dir) -> Result[(), ()] waits {
+    let mut cap = limits(4, 4, 4)
+    cap.queued = 148
+    cap.control_reserve = 74
+    let mut s = start(dir, Transit(1), 148, cap)
+    let (a, x, take left) = route(mut s, 1, Bulk, 0)
+    let (b, y, take right) = route(mut s, 2, Control, 0)
+    assert(enqueue(mut s, Some(x), a, left, 100, 1, 0) == Error(Exhausted))
+    let _ = result.unwrap(enqueue(mut s, Some(x), a, left, 100, 0, 0))
+    let d = result.unwrap(enqueue(mut s, Some(y), b, right, 100, 0, 1))
+    let _ = result.unwrap(charge(mut s, Control, d.reservation_id, 2))
+    let _ = result.unwrap(issue(mut s, Control, d.reservation_id, 3))
+    Ok(())
+}
+
+@test
+fn losing_the_fence_cannot_refund_spent_bytes(dir: Dir) -> Result[(), ()] waits {
+    let cap = limits(4, 4, 4)
+    let mut s = start(dir, Transit(1), 74, cap)
+    let (a, x, take left) = route(mut s, 1, Bulk, 0)
+    let d = result.unwrap(enqueue(mut s, Some(x), a, left, 100, 0, 0))
+    let _ = result.unwrap(charge(mut s, Bulk, d.reservation_id, 1))
+    result.unwrap(close(take s))
+    result.unwrap(host.remove(dir, "writer"))
+    assert(fund(dir, Transit(1), 74) == Error(Storage))
+    let (take service, take r) = result.unwrap(recover(dir, Transit(1), cap))
+    assert(r.balance.spent == 74 && r.balance.available == 0)
+    result.unwrap(close(take service))
+    Ok(())
+}

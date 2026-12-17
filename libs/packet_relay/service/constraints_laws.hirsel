@@ -1,0 +1,117 @@
+// Adapted from go-libp2p 594ac373, constraints_test.go:27,122. See NOTICES.md.
+// All times in these scenarios are virtual boot nanoseconds.
+fn limits(total: u64, source: u64, owner: u64) -> Limits {
+    Limits(
+        total,
+        per_source: source,
+        per_owner: owner,
+        frame: 128,
+        queued: 256,
+        idle: 2000000000000,
+        rate: 512,
+        retries: 1,
+        control_reserve: 0,
+    )
+}
+
+fn grant(id: u64, peer: u64, source: u64, owner: u64, expires: u64) -> Grant {
+    Grant(
+        pool: Transit(1),
+        boot: 1,
+        id,
+        pair: Pair(left: peer, right: 999),
+        source,
+        owner,
+        profile: 5,
+        revision: 3,
+        class: Bulk,
+        reverse: false,
+        expires,
+        bytes: 512,
+        attempts: 4,
+        mtu: 96,
+        invitation: None,
+    )
+}
+
+fn approved(g: Grant) -> Approval {
+    Approval(operator: g, left: Some(g), right: Some(g), proof: None)
+}
+
+fn reserve_peer(
+    mut t: Table,
+    id: u64,
+    peer: u64,
+    source: u64,
+    owner: u64,
+    now: u64,
+    expires: u64,
+) -> Result[(), Refusal] {
+    let g = grant(id, peer, source, owner, expires)
+    let _ = bind(mut t, approved(g), now)?
+    Ok(())
+}
+
+// The eighth offer must fail in exactly the limiting scope.
+fn saturate(mut t: Table, same_source: bool, same_owner: bool, expiry: u64, reason: Refusal) {
+    for i in 1u64 .. 9 {
+        let source = if same_source {
+            1u64
+        } else {
+            i
+        }
+        let owner = if same_owner {
+            1u64
+        } else {
+            i
+        }
+        let got = reserve_peer(mut t, i, i, source, owner, 0, expiry)
+        if i <= 7 {
+            result.unwrap(got)
+        } else {
+            assert(got == Error(reason))
+        }
+    }
+}
+
+@test
+fn test_constraints() -> Result[(), ()] {
+    let end = 1800000000000u64
+    let mut total = table(Transit(1), 1, limits(7, 64, 64))
+    saturate(mut total, false, false, end, Full)
+    let mut renew = table(Transit(1), 1, limits(64, 1, 64))
+    result.unwrap(reserve_peer(mut renew, 1, 1, 1, 1, 0, end))
+    assert(reserve_peer(mut renew, 2, 2, 1, 2, 0, end) == Error(SourceFull))
+    result.unwrap(reserve_peer(mut renew, 3, 1, 2, 1, 0, end))
+    result.unwrap(reserve_peer(mut renew, 4, 2, 1, 2, 0, end))
+    let mut source = table(Transit(1), 1, limits(64, 7, 64))
+    saturate(mut source, true, false, end, SourceFull)
+    result.unwrap(reserve_peer(mut source, 9, 9, 2, 9, 0, end))
+    let mut owner = table(Transit(1), 1, limits(64, 64, 7))
+    saturate(mut owner, false, true, end, OwnerFull)
+    result.unwrap(reserve_peer(mut owner, 9, 9, 9, 2, 0, end))
+    Ok(())
+}
+
+@test
+fn test_constraints_cleanup() -> Result[(), ()] {
+    let mut t = table(Transit(1), 1, limits(7, 64, 64))
+    saturate(mut t, false, false, 500000000, Full)
+    assert(reserve_peer(mut t, 9, 9, 9, 9, 499999999, 900000000) == Error(Full))
+    // Upstream accepts its expired replacement at 501ms. Only fresh authority may use the freed slot.
+    assert(reserve_peer(mut t, 10, 10, 10, 10, 501000000, 500000000) == Error(Expired))
+    result.unwrap(reserve_peer(mut t, 11, 11, 11, 11, 501000000, 900000000))
+    Ok(())
+}
+
+@test
+fn rejected_refresh_keeps_the_authorized_mapping() -> Result[(), ()] {
+    let mut t = table(Transit(1), 1, limits(2, 1, 2))
+    let h = result.unwrap(bind(mut t, approved(grant(1, 1, 1, 1, 100)), 0))
+    result.unwrap(reserve_peer(mut t, 2, 2, 2, 1, 0, 100))
+    assert(reserve_peer(mut t, 3, 1, 2, 1, 1, 100) == Error(SourceFull))
+    assert(result.is_ok(find(t, h)))
+    advance(mut t, 100) ?=> |_| ()
+    assert(result.is_err(find(t, h)))
+    Ok(())
+}

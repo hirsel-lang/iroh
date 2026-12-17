@@ -1,0 +1,43 @@
+pub type Refusal: key = BadFrame | UnsupportedVersion
+
+pub opaque type Client {
+    handle: Bytes,
+    mtu: u64
+}
+
+// An installed client gets only the negotiated mapping, without the service directory.
+pub fn installed(raw: Bytes, version: u8, mtu: u64) -> Result[Client, Refusal] {
+    if version != 3 {
+        return Error(UnsupportedVersion)
+    }
+    if list.len(raw) != 32 || mtu <= 34 || mtu > relay_wire.MAX_PACKET_SIZE {
+        return Error(BadFrame)
+    }
+    Ok(Client(handle: clone(raw), mtu))
+}
+
+pub fn frame(c: Client, packet: Bytes, ecn: u8) -> Result[Bytes, Refusal] {
+    let n = list.len(packet)
+    if n == 0 || n > c.mtu - 34 {
+        return Error(BadFrame)
+    }
+    let mut wire: Bytes = list.new()
+    let batch = relay_wire.Batch(ecn, segment: 0, at: 0, len: n)
+    relay_wire.put_client_datagrams(mut wire, c.handle, batch, packet) ?=> |_| BadFrame
+    Ok(take wire)
+}
+
+pub fn check_frame(h: Bytes, wire: Bytes, mtu: u64, kind: relay_wire.FrameType) -> bool {
+    list.len(wire) > 34
+        && list.len(wire) <= mtu
+        && wire[0] == relay_wire.frame_type_code(kind)
+        && list.slice(wire, 1, 33) == h
+        && wire[33] <= 3
+}
+
+pub fn receive(c: Client, wire: Bytes) -> Result[Bytes, Refusal] {
+    if !check_frame(c.handle, wire, c.mtu, RelayToClientDatagram) {
+        return Error(BadFrame)
+    }
+    Ok(clone(list.slice(wire, 34, list.len(wire))))
+}

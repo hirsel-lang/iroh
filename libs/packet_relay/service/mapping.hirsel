@@ -1,0 +1,194 @@
+// Inputs are local verdicts from the authenticated carrier and its policy owner.
+// Neither verdicts nor the peer and owner aliases are parsed from packet bytes.
+pub type Class: key = Control | Bulk
+
+pub type Pair: key {
+    left: u64,
+    right: u64
+}
+
+pub type Grant: key {
+    pool: Pool,
+    boot: u64,
+    id: u64,
+    pair: Pair,
+    source: u64,
+    owner: u64,
+    profile: u64,
+    revision: u64,
+    class: Class,
+    reverse: bool,
+    expires: u64,
+    bytes: u64,
+    attempts: u64,
+    mtu: u64,
+    invitation: Option[u64]
+}
+
+pub type Approval {
+    operator: Grant,
+    left: Option[Grant],
+    right: Option[Grant],
+    // Verified possession of the scoped reservation for a bootstrap invitation.
+    proof: Option[Grant]
+}
+
+pub type Limits {
+    total: u64,
+    per_source: u64,
+    per_owner: u64,
+    frame: u64,
+    queued: u64,
+    idle: u64,
+    rate: u64,
+    retries: u64,
+    control_reserve: u64
+}
+
+pub type Refusal: key =
+    Denied
+    | Full
+    | SourceFull
+    | OwnerFull
+    | Expired
+    | BadFrame
+    | Exhausted
+    | Busy
+    | Storage
+    | Stale
+    | Backpressure
+    | RateLimited
+
+pub opaque type Mapping: key {
+    pool: Pool,
+    boot: u64,
+    id: u64,
+    revision: u64
+}
+
+type Entry {
+    grant: Grant,
+    handle: Mapping,
+    last: u64,
+    remaining: u64,
+    attempts: u64,
+}
+
+type Table {
+    pool: Pool,
+    boot: u64,
+    high: u64,
+    now: u64,
+    cap: Limits,
+    entries: List[Entry]
+}
+
+fn table(pool: Pool, boot: u64, cap: Limits) -> Table {
+    Table(pool, boot, high: 0, now: 0, cap, entries: list.new())
+}
+
+fn advance(mut t: Table, now: u64) -> Result[(), Refusal] {
+    if now < t.now {
+        return Error(Stale)
+    }
+    t.now = now
+    let mut i = list.len(t.entries)
+    while i > 0 {
+        i -= 1
+        if now >= t.entries[i].grant.expires || now - t.entries[i].last >= t.cap.idle {
+            let _ = list.remove(mut t.entries, i)
+        }
+    }
+    Ok(())
+}
+
+fn bind(mut t: Table, a: Approval, now: u64) -> Result[Mapping, Refusal] {
+    advance(mut t, now)?
+    let g = a.operator
+    if g.expires <= now {
+        return Error(Expired)
+    }
+    if g.pool != t.pool
+        || g.boot != t.boot
+        || g.id <= t.high
+        || g.revision == 0
+        || g.profile == 0
+        || g.pair.left == 0
+        || g.pair.right == 0
+        || g.pair.left == g.pair.right
+        || g.owner == 0
+        || g.source == 0
+        || g.bytes == 0
+        || g.attempts == 0
+        || g.mtu <= 34
+        || a.left != Some(g)
+        || a.right != Some(g) {
+        return Error(Denied)
+    }
+    if let Some(slot) = g.invitation {
+        if slot == 0 || a.proof != Some(g) || g.class != Control {
+            return Error(Denied)
+        }
+    }
+    let mut old = list.len(t.entries)
+    let mut sources = 0u64
+    let mut owners = 0u64
+    for i in 0u64 .. list.len(t.entries) {
+        let cur = t.entries[i].grant
+        if cur.pair == g.pair
+            && cur.owner == g.owner
+            && cur.profile == g.profile
+            && cur.class == g.class {
+            if cur.revision > g.revision {
+                return Error(Stale)
+            }
+            old = i
+        } else {
+            if cur.source == g.source {
+                sources += 1
+            }
+            if cur.owner == g.owner {
+                owners += 1
+            }
+        }
+    }
+    if old == list.len(t.entries) && old >= t.cap.total {
+        return Error(Full)
+    }
+    if sources >= t.cap.per_source {
+        return Error(SourceFull)
+    }
+    if owners >= t.cap.per_owner {
+        return Error(OwnerFull)
+    }
+    if old < list.len(t.entries) {
+        let _ = list.remove(mut t.entries, old)
+    }
+    let handle = Mapping(pool: t.pool, boot: t.boot, id: g.id, revision: g.revision)
+    t.high = g.id
+    list.push(
+        mut t.entries,
+        Entry(grant: g, handle, last: now, remaining: g.bytes, attempts: g.attempts),
+    )
+    Ok(handle)
+}
+
+fn slot(h: Mapping) -> Bytes {
+    let mut out: Bytes = list.with_capacity(32)
+    // The strictly increasing grant ID already binds the revision within a boot.
+    let tag: u64 = match h.pool {
+        Transit(_) => 1,
+        Relay(_) => 2,
+    }
+    list.put_word_be(mut out, tag)
+    list.put_word_be(mut out, allocation(h.pool))
+    list.put_word_be(mut out, h.boot)
+    list.put_word_be(mut out, h.id)
+    take out
+}
+
+// Deliver this slot over the caller's authenticated channel. Receiving a
+// slot grants no authority at the service. Only a live session can use it.
+pub fn provision(h: Mapping) -> Bytes {
+    slot(h)
+}

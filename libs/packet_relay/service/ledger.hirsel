@@ -1,0 +1,245 @@
+// One already partitioned allowance per service directory. T0 observes the
+// owner-local specialization of the reservation schema at 1340b128.
+pub type Pool: codec + key + send = Transit(u64) | Relay(u64)
+
+pub type State: codec + key + send = Available | Reserved | Spent | Stranded
+
+pub type Cause: codec + key + send = Hold | Cancel | Forward | Crash
+
+pub type PoolDelta: codec + key + send {
+    pool: Pool,
+    reservation_id: u64,
+    from_state: State,
+    to_state: State,
+    units: u64,
+    cause: Cause
+}
+
+pub type PoolReconciled: codec + key + send {
+    pool: Pool,
+    funded: u64,
+    available: u64,
+    reserved: u64,
+    spent: u64,
+    stranded: u64
+}
+
+pub type Recovery {
+    deltas: List[PoolDelta],
+    balance: PoolReconciled
+}
+
+type Debit: codec + key {
+    id: u64,
+    units: u64
+}
+
+type Journal: codec + key {
+    balance: PoolReconciled,
+    boot: u64,
+    serial: u64,
+    control: Option[Debit],
+    bulk: Option[Debit]
+}
+
+fn allocation(pool: Pool) -> u64 {
+    match pool {
+        Transit(id) => id,
+        Relay(id) => id,
+    }
+}
+
+fn held(j: Journal, class: Class) -> Option[Debit] {
+    if class == Control {
+        j.control
+    } else {
+        j.bulk
+    }
+}
+
+fn set_hold(mut j: Journal, class: Class, debit: Option[Debit]) {
+    if class == Control {
+        j.control = debit
+    } else {
+        j.bulk = debit
+    }
+}
+
+// Reserve for one packet. Each class can independently wait on its writer.
+fn debit(mut j: Journal, class: Class, units: u64) -> Result[PoolDelta, Refusal] {
+    if held(j, class) != None {
+        return Error(Busy)
+    }
+    if units == 0 || units > j.balance.available || j.serial == 0xffffffffffffffff {
+        return Error(Exhausted)
+    }
+    j.serial += 1
+    j.balance.available -= units
+    j.balance.reserved += units
+    let id = j.serial
+    set_hold(mut j, class, Some(Debit(id, units)))
+    Ok(PoolDelta(
+        pool: j.balance.pool,
+        reservation_id: j.serial,
+        from_state: Available,
+        to_state: Reserved,
+        units,
+        cause: Hold,
+    ))
+}
+
+fn settle(mut j: Journal, class: Class, id: u64, cause: Cause) -> Result[PoolDelta, Refusal] {
+    let Some(d) = held(j, class) else {
+        return Error(Stale)
+    }
+    if d.id != id {
+        return Error(Stale)
+    }
+    let units = d.units
+    let to_state: State = match cause {
+        Cancel => {
+            j.balance.available += units
+            Available
+        },
+        Forward => {
+            j.balance.spent += units
+            Spent
+        },
+        Crash => {
+            j.balance.stranded += units
+            Stranded
+        },
+        Hold => return Error(Stale),
+    }
+    j.balance.reserved -= units
+    set_hold(mut j, class, None)
+    Ok(PoolDelta(
+        pool: j.balance.pool,
+        reservation_id: id,
+        from_state: Reserved,
+        to_state,
+        units,
+        cause,
+    ))
+}
+
+fn save(dir: Dir, j: Journal) -> Result[(), Refusal] waits {
+    let codec: std.codec.Codec[Journal] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    std.codec.encode(codec, mut raw, j) ?=> |_| Storage
+    std.file.replace(dir, "balance", raw) ?=> |_| Storage
+    Ok(())
+}
+
+// Creating a pool is a distinct operator action. Missing or corrupt recovery
+// state must never implicitly mint another allocation.
+pub fn fund(dir: Dir, pool: Pool, units: u64) -> Result[(), Refusal] waits {
+    if units == 0 || allocation(pool) == 0 {
+        return Error(Denied)
+    }
+    let mut lock = host.open(dir, "writer", CreateNew) ?=> |_| Storage
+    if !(host.try_lock(mut lock) ?=> |_| Storage) {
+        return Error(Busy)
+    }
+    // Never overwrite an existing balance, even if its fence was lost.
+    let Error(NotFound) = host.stat(dir, "balance") else {
+        return Error(Storage)
+    }
+    let balance = PoolReconciled(
+        pool,
+        funded: units,
+        available: units,
+        reserved: 0,
+        spent: 0,
+        stranded: 0,
+    )
+    save(dir, Journal(balance, boot: 0, serial: 0, control: None, bulk: None))?
+    host.close(take lock) ?=> |_| Storage
+    Ok(())
+}
+
+fn valid(j: Journal) -> bool {
+    let b = j.balance
+    if b.available > b.funded || b.spent > b.funded - b.available {
+        return false
+    }
+    let left = b.funded - b.available - b.spent
+    if b.reserved > left || b.stranded != left - b.reserved {
+        return false
+    }
+    let mut pending = b.reserved
+    for d in [j.control, j.bulk] {
+        if let Some(item) = d {
+            if item.units == 0 || item.units > pending || item.id == 0 || item.id > j.serial {
+                return false
+            }
+            pending -= item.units
+        }
+    }
+    pending == 0
+}
+
+pub fn recover(dir: Dir, pool: Pool, cap: Limits) -> Result[(Service, Recovery), Refusal] waits {
+    if cap.total == 0
+        || cap.total > 4096
+        || cap.per_source == 0
+        || cap.per_owner == 0
+        || cap.frame <= 34
+        || cap.frame > relay_wire.MAX_PACKET_SIZE
+        || cap.queued < cap.frame
+        || cap.rate == 0
+        || cap.idle == 0 {
+        return Error(Denied)
+    }
+    let mut lock = host.open(dir, "writer", Read) ?=> |_| Storage
+    if !(host.try_lock(mut lock) ?=> |_| Storage) {
+        return Error(Busy)
+    }
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(dir, mut raw, "balance", 512) ?=> |_| Storage
+    let codec: std.codec.Codec[Journal] = std.codec.of()
+    let mut j = std.codec.decode(codec, raw) ?=> |_| Storage
+    if !valid(j)
+        || cap.control_reserve > j.balance.funded
+        || j.balance.pool != pool
+        || j.boot == 0xffffffffffffffff {
+        return Error(Storage)
+    }
+    let mut deltas: List[PoolDelta] = list.new()
+    for class in [Control, Bulk] {
+        if let Some(d) = held(j, class) {
+            list.push(mut deltas, settle(mut j, class, d.id, Crash)?)
+        }
+    }
+    j.boot += 1
+    save(dir, j)?
+    let recovery = Recovery(deltas: take deltas, balance: j.balance)
+    let t = table(pool, j.boot, cap)
+    Ok((
+        Service(
+            dir,
+            lock: take lock,
+            journal: j,
+            routes: take t,
+            failed: false,
+            window: 0,
+            control: 0,
+            bulk: 0,
+            queue: list.new(),
+        ),
+        take recovery,
+    ))
+}
+
+// A failed or cancelled replacement may be visible. No subsequent transition
+// may use the old in-memory head until a fresh locked recovery.
+fn commit(mut s: Service, j: Journal) -> Result[(), Refusal] waits {
+    if s.failed {
+        return Error(Storage)
+    }
+    s.failed = true
+    save(s.dir, j)?
+    s.journal = j
+    s.failed = false
+    Ok(())
+}

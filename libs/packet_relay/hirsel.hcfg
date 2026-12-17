@@ -1,0 +1,13 @@
+pkg_v1.Package(
+    name: "hirsel.ai/packet_relay",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("Client framing for session-bound packet relay mappings."),
+    topics: Some(["networking", "relay"]),
+    charge: ChargeV1,
+    sources: [("client.hirsel", "packet_relay")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("relay_wire", Path(package: "hirsel.ai/relay_wire", major: 1, path: "../relay_wire", authority: [])),
+    ],
+)
