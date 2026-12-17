@@ -1,0 +1,360 @@
+const PROTOCOL: String = "network-lab/1"
+
+fn transport() -> quic.TransportConfig {
+    quic.TransportConfig(
+        max_idle_ms: 30000,
+        initial_max_data: 262144,
+        initial_max_stream_data: 65536,
+        max_streams_bidi: 4,
+        max_streams_uni: 1,
+        max_datagram_frame: 0,
+        send_bytes: 65536,
+        flow: quic.flow_defaults(),
+        alpn: [PROTOCOL],
+        client_pins: None,
+    )
+}
+
+fn material(r: Random, policy: String) -> Secret {
+    let mut random: Bytes = list.with_capacity(32)
+    host.random(r, mut random)
+    result.unwrap(secret.seal(take random, policy))
+}
+
+fn endpoint(r: Random, server: bool, multipath_on: bool) -> quic.Endpoint {
+    let config = quic.EndpointConfig(
+        member: 0,
+        members: 1,
+        cid: quic.cid_defaults(),
+        max_mtu: 1452,
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
+        reset_key: material(r, "mac"),
+        token_key: material(r, "kdf"),
+        limits: quic.EndpointLimits(connections: 1, unvalidated: 1, datagram_bytes: 65536),
+    )
+    let mut profiles: List[quic.ListenerProfile] = list.new()
+    if server {
+        list.push(mut profiles, quic.ListenerProfile(identity: None, transport: transport()))
+    }
+    let mut ep = result.unwrap(quic.endpoint(r, take config, take profiles))
+    if multipath_on {
+        result.unwrap(quic.set_multipath(mut ep, 4))
+    }
+    take ep
+}
+
+pub type Peer {
+    ep: quic.Endpoint,
+    handle: quic.ConnectionHandle,
+    driver: path_driver.Driver,
+    events: List[quic.Event],
+}
+
+pub type Pair {
+    client: Peer,
+    server: Peer,
+    net: FirewallRouter,
+    now: u64,
+    stream: quic.StreamId,
+}
+
+fn handshake(
+    mut sender: quic.Endpoint,
+    mut receiver: quic.Endpoint,
+    client: bool,
+    mut net: FirewallRouter,
+    now: u64,
+    server_addr: Addr,
+    mut events: List[quic.Event],
+) {
+    let mut data: Bytes = list.with_capacity(64 * 1452)
+    let mut tx: List[quic.Output] = list.with_capacity(64)
+    let _ = quic.poll(mut sender, mut data, mut tx, now)
+    let mut n = 0u64
+    for packet in tx {
+        if let Transmit(to: to, at: at, len: len, ecn: ecn, ..) = packet {
+            n += 1
+            let destination = if client && to == server_addr {
+                SERVER
+            } else {
+                to
+            }
+            if let Some(src) = route(mut net, client, destination, len) {
+                let from = if client {
+                    src
+                } else {
+                    server_addr
+                }
+                quic.receive_datagram(mut receiver, mut events, now, from, ecn, mut data, at, len)
+            }
+        }
+    }
+    quic.committed(mut sender, now, n)
+}
+
+fn connected(events: List[quic.Event]) -> quic.ConnectionHandle {
+    for e in events {
+        if let Connected(c: c, alpn: protocol) = e {
+            if protocol == PROTOCOL {
+                return c
+            }
+        }
+    }
+    fail("no authenticated handshake")
+}
+
+pub fn approval(client: bool, main_direct: bool, pin: Bytes, now: u64) -> path_driver.Approval {
+    let main = if client {
+        SERVER
+    } else {
+        CLIENT
+    }
+    let alt = if client {
+        SERVER_ALT
+    } else {
+        CLIENT_ALT
+    }
+    let moved = if client {
+        SERVER_NEW
+    } else {
+        CLIENT_NEW
+    }
+    path_driver.Approval(
+        context: if client {
+            1
+        } else {
+            2
+        },
+        request_alias: 97,
+        session_id: Some(5),
+        peer: clone(pin),
+        node: if client {
+            2
+        } else {
+            1
+        },
+        incarnation: 7,
+        snapshot: 11,
+        policy: 3,
+        profile: if main_direct {
+            DirectOnly
+        } else {
+            Either
+        },
+        contacts: [
+            path_driver.Contact(
+                addr: main,
+                carrier: if main_direct {
+                    Direct
+                } else {
+                    Transit
+                },
+                mtu: 1452,
+            ),
+            path_driver.Contact(addr: alt, carrier: Direct, mtu: 1452),
+            path_driver.Contact(addr: moved, carrier: Direct, mtu: 1452),
+        ],
+        first_send: now,
+        expires: now + 30 * SECOND,
+        min_mtu: 1200,
+        progress_window: 15 * SECOND,
+        switch_cost: MS,
+    )
+}
+
+fn peer(
+    take ep: quic.Endpoint,
+    take events: List[quic.Event],
+    take a: path_driver.Approval,
+    now: u64,
+) -> Peer {
+    let handle = connected(events)
+    let mut attempts = path_driver.dials(a.context)
+    let _ = result.unwrap(path_driver.start(mut attempts, now, a.expires))
+    let driver = result.unwrap(path_driver.bind(mut attempts, 1, ep, handle, take a, now))
+    Peer(ep: take ep, handle, driver: take driver, events: take events)
+}
+
+pub fn connect(r: Random, take net: FirewallRouter, multipath_on: bool) -> Pair {
+    connect_at(r, take net, multipath_on, SERVER)
+}
+
+pub fn connect_at(
+    r: Random,
+    take net: FirewallRouter,
+    multipath_on: bool,
+    server_addr: Addr,
+) -> Pair {
+    let mut router = take net
+    let mut c = endpoint(r, false, multipath_on)
+    let mut s = endpoint(r, true, multipath_on)
+    let mut server_key: Bytes = list.with_capacity(32)
+    let mut client_key: Bytes = list.with_capacity(32)
+    let sk = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut server_key))
+    let ck = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut client_key))
+    result.unwrap(quic.listen_raw(mut s, PROTOCOL, server_key, take sk))
+    let mut now = SECOND
+    let id = result
+        .unwrap(quic.connect_raw(mut c, now, server_addr, server_key, client_key, ck, transport()))
+    let mut ce: List[quic.Event] = list.new()
+    let mut se: List[quic.Event] = list.new()
+    for _ in 0u64 .. 20 {
+        quic.timeout(mut c, mut ce, now)
+        quic.timeout(mut s, mut se, now)
+        handshake(mut c, mut s, true, mut router, now, server_addr, mut se)
+        handshake(mut s, mut c, false, mut router, now, server_addr, mut ce)
+        now += advance(mut router)
+    }
+    let bound = now
+    let mut a = approval(true, router.main_direct, server_key, bound)
+    a.contacts[0].addr = server_addr
+    let mut client = peer(take c, take ce, take a, bound)
+    let server = peer(
+        take s,
+        take se,
+        approval(false, router.main_direct, client_key, bound),
+        bound,
+    )
+    assert(client.handle == id)
+    let stream = result.unwrap(quic.open(mut client.ep, id, true))
+    Pair(client: take client, server: take server, net: take router, now, stream)
+}
+
+fn tick(mut p: Peer, now: u64) {
+    let mut data = b""
+    result
+        .unwrap(path_driver.receive(
+        mut p.driver,
+        mut p.ep,
+        now,
+        now,
+        path_driver.Tick,
+        mut data,
+        mut p.events,
+    ))
+}
+
+fn flow(mut sender: Peer, mut receiver: Peer, client: bool, mut net: FirewallRouter, now: u64) {
+    let mut batch = result.unwrap(path_driver.poll(mut sender.driver, mut sender.ep, now, now))
+    let mut n = 0u64
+    for packet in batch.packets {
+        if let Transmit(to: to, at: at, len: len, ecn: ecn, send_at: send_at) = packet {
+            if send_at > now {
+                break
+            }
+            n += 1
+            if let Some(from) = route(mut net, client, to, len) {
+                let input = path_driver.Packet(from, ecn, at, len)
+                result
+                    .unwrap(path_driver.receive(
+                    mut receiver.driver,
+                    mut receiver.ep,
+                    now,
+                    now,
+                    input,
+                    mut batch.data,
+                    mut receiver.events,
+                ))
+            }
+        }
+    }
+    result.unwrap(path_driver.committed(mut sender.driver, mut sender.ep, now, n))
+}
+
+pub fn step(mut pair: Pair) {
+    tick(mut pair.client, pair.now)
+    tick(mut pair.server, pair.now)
+    flow(mut pair.client, mut pair.server, true, mut pair.net, pair.now)
+    flow(mut pair.server, mut pair.client, false, mut pair.net, pair.now)
+    pair.now += advance(mut pair.net)
+}
+
+pub fn run_for(mut pair: Pair, duration: u64) {
+    let end = pair.now + duration
+    while pair.now < end {
+        step(mut pair)
+        if end - order.min(pair.now, end) > 50 * MS {
+            pair.now += 40 * MS
+        }
+    }
+}
+
+pub fn lost(pair: Pair) -> bool {
+    for e in pair.client.events {
+        if let Closed(..) = e {
+            return true
+        }
+    }
+    for e in pair.server.events {
+        if let Closed(..) = e {
+            return true
+        }
+    }
+    false
+}
+
+pub fn enqueue(mut pair: Pair, data: Bytes) {
+    let n = result
+        .unwrap(path_driver.write(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.stream,
+        data,
+    ))
+    assert(n == list.len(data))
+}
+
+fn expect(mut pair: Pair, client: bool, data: Bytes) {
+    let mut got: Bytes = list.with_capacity(list.len(data) + 1)
+    for _ in 0u64 .. 4000 {
+        step(mut pair)
+        if client {
+            let _ = quic.read(mut pair.client.ep, pair.client.handle, pair.stream, mut got)
+        } else {
+            let _ = quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut got)
+        }
+        if list.len(got) >= list.len(data) {
+            break
+        }
+    }
+    if got != data {
+        fail("missing, reordered or duplicate stream bytes")
+    }
+}
+
+pub fn expect_echo(mut pair: Pair, data: Bytes) {
+    expect(mut pair, false, data)
+    let n = result
+        .unwrap(path_driver.write(
+        mut pair.server.driver,
+        mut pair.server.ep,
+        pair.now,
+        pair.stream,
+        data,
+    ))
+    assert(n == list.len(data))
+    expect(mut pair, true, data)
+}
+
+pub fn echo(mut pair: Pair, data: Bytes) {
+    enqueue(mut pair, data)
+    expect_echo(mut pair, data)
+}
+
+pub fn check_session(pair: Pair) {
+    let mut opens = 0u64
+    let mut connections = 0u64
+    for event in pair.server.events {
+        if let Opened(c: c, s: s, ..) = event {
+            assert(c == pair.server.handle && s == pair.stream)
+            opens += 1
+        }
+        if let Connected(..) = event {
+            connections += 1
+        }
+    }
+    assert(opens == 1 && connections == 1 && !lost(pair))
+}

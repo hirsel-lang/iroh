@@ -1,0 +1,55 @@
+pkg_v1.Package(
+    name: "local/network_lab",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    description: Some("Virtual links and raw-key QUIC peers for transport tests."),
+    topics: Some(["networking", "quic"]),
+    charge: ChargeV1,
+    sources: [("lab.hirsel", "network_lab"), ("peers.hirsel", "network_lab")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        (
+            "quic",
+            Published(
+                package: "hirsel.ai/quic",
+                major: 1,
+                root: "sha256:d4bce7cd70a8b022a6f7b306f76953b8b82269d2ec043440573b4b3c36d6c080",
+                locator: Store,
+                authority: [Net, Clock, Random, Secret],
+            ),
+        ),
+        (
+            "multipath",
+            Path(
+                package: "hirsel.ai/multipath",
+                major: 1,
+                path: "../../libs/multipath",
+                authority: [],
+            ),
+        ),
+        (
+            "path_driver",
+            Path(
+                package: "hirsel.ai/path_driver",
+                major: 1,
+                path: "../../libs/path_driver",
+                authority: [Net, Clock, Random, Secret],
+            ),
+        ),
+    ],
+    tests: Some(Tests(
+        sources: [
+            ("relay_laws.hirsel", "laws"),
+            ("trust_laws.hirsel", "laws"),
+            ("migration_laws.hirsel", "laws"),
+        ],
+        root_limit: Some(268435456),
+        grants: [
+            Random,
+            Clock,
+            Net(UdpBind(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+            Net(UdpSend(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+        ],
+        runs: [],
+    )),
+)

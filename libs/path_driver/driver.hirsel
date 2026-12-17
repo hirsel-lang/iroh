@@ -1,0 +1,575 @@
+pub type Carrier: key = Direct | Transit
+
+pub type Profile: key = DirectOnly | Either
+
+pub type Contact: key {
+    addr: Addr,
+    carrier: Carrier,
+    mtu: u16,
+}
+
+pub type Approval: key {
+    context: u64,
+    request_alias: u64,
+    session_id: Option[u64],
+    peer: Bytes,
+    node: u64,
+    incarnation: u64,
+    snapshot: u64,
+    policy: u64,
+    profile: Profile,
+    contacts: List[Contact],
+    first_send: u64,
+    expires: u64,
+    min_mtu: u16,
+    progress_window: u64,
+    switch_cost: u64,
+}
+
+pub type Reason: key =
+    Expired
+    | Withdrawn
+    | Rollback
+    | ConnectionLost
+    | Unauthorized
+    | Unsupported
+    | Unvalidated
+    | Stale
+    | NoProgress
+    | Busy
+    | Exhausted
+    | Transport
+
+pub type Event: key =
+    DialStarted(context: u64, dial_generation: u64, expiry: u64)
+    | Connected(context: u64, conn_gen: u64, verified_pin: Bytes)
+    | Lost(context: u64, conn_gen: u64, path_id: u32, path_gen: u64, reason: Reason)
+    | Moved(context: u64, conn_gen: u64, path_id: u32, path_gen: u64)
+
+pub opaque type Dials {
+    context: u64,
+    generation: u64,
+    pending: bool,
+    expires: u64,
+}
+
+pub fn dials(context: u64) -> Dials {
+    Dials(context, generation: 0, pending: false, expires: 0)
+}
+
+pub fn start(mut d: Dials, now: u64, expiry: u64) -> Result[Event, Reason] {
+    if expiry <= now {
+        return Error(Expired)
+    }
+    if d.generation == 0xffffffffffffffff {
+        return Error(Exhausted)
+    }
+    d.generation += 1
+    d.pending = true
+    d.expires = expiry
+    Ok(DialStarted(context: d.context, dial_generation: d.generation, expiry))
+}
+
+pub fn cancel(mut d: Dials, generation: u64) -> bool {
+    if !d.pending || d.generation != generation {
+        return false
+    }
+    d.pending = false
+    true
+}
+
+type Samples {
+    candidate: u32,
+    start: u64,
+    last: u64,
+    count: u64,
+}
+
+pub opaque type Driver {
+    approval: Approval,
+    handle: quic.ConnectionHandle,
+    generation: u64,
+    path: u32,
+    path_gen: u64,
+    contact: Contact,
+    rtt: u64,
+    last: u64,
+    progress: u64,
+    selected_at: u64,
+    samples: Option[Samples],
+    lost: Option[Reason],
+    staged: u64,
+}
+
+pub fn approved(a: Approval, addr: Addr) -> Option[Contact] {
+    for c in a.contacts {
+        if c.addr == addr && c.mtu >= a.min_mtu && (c.carrier == Direct || a.profile == Either) {
+            return Some(c)
+        }
+    }
+    None
+}
+
+pub fn active(d: Driver) -> Event {
+    if let Some(reason) = d.lost {
+        return Lost(
+            context: d.approval.context,
+            conn_gen: d.generation,
+            path_id: d.path,
+            path_gen: d.path_gen,
+            reason,
+        )
+    }
+    Connected(
+        context: d.approval.context,
+        conn_gen: d.generation,
+        verified_pin: clone(d.approval.peer),
+    )
+}
+
+/// Bind only the winning dial to a QUIC connection whose TLS proof matches the approved peer.
+/// Each endpoint is dedicated to one context because QUIC output is endpoint-wide.
+pub fn bind(
+    mut attempts: Dials,
+    generation: u64,
+    ep: quic.Endpoint,
+    handle: quic.ConnectionHandle,
+    take a: Approval,
+    now: u64,
+) -> Result[Driver, Reason] {
+    if attempts.context != a.context || !cancel(mut attempts, generation) {
+        return Error(Stale)
+    }
+    if now < a.first_send || now >= a.expires || now >= attempts.expires {
+        return Error(Expired)
+    }
+    if list.len(a.contacts) > int.widen(paths.DEFAULT_MAX_TOTAL_CANDIDATES)
+        || a.min_mtu < 1200
+        || a.progress_window == 0
+        || quic.peer_raw_key(ep, handle) != Some(clone(a.peer)) {
+        return Error(Unauthorized)
+    }
+    for i in 0u64 .. list.len(a.contacts) {
+        for j in 0u64 .. i {
+            if a.contacts[i].addr == a.contacts[j].addr {
+                return Error(Unauthorized)
+            }
+        }
+    }
+    for p in quic.paths(ep, handle) {
+        if p.route && !p.closing && p.id == 0 {
+            let Some(contact) = approved(a, p.peer) else {
+                return Error(Unauthorized)
+            }
+            return Ok(Driver(
+                approval: take a,
+                handle,
+                generation,
+                path: 0,
+                path_gen: 1,
+                contact,
+                rtt: paths.DEFAULT_INITIAL_RTT_NS,
+                last: now,
+                progress: now,
+                selected_at: now,
+                samples: None,
+                lost: None,
+                staged: 0,
+            ))
+        }
+    }
+    Error(Unvalidated)
+}
+
+pub fn retire(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    generation: u64,
+    reason: Reason,
+) -> Option[Event] {
+    if d.generation != generation || d.lost != None {
+        return None
+    }
+    d.lost = Some(reason)
+    quic.close(mut ep, d.handle, 0, b"")
+    Some(active(d))
+}
+
+fn current(mut d: Driver, mut ep: quic.Endpoint, now: u64) -> Result[(), Reason] {
+    if let Some(reason) = d.lost {
+        return Error(reason)
+    }
+    if now < d.last || now >= d.approval.expires {
+        let reason: Reason = if now < d.last {
+            Rollback
+        } else {
+            Expired
+        }
+        let _ = retire(mut d, mut ep, d.generation, reason)
+        return Error(reason)
+    }
+    d.last = now
+    Ok(())
+}
+
+pub fn open(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    to: Addr,
+    boot: u64,
+    mono: u64,
+) -> Result[u32, Reason] {
+    current(mut d, mut ep, boot)?
+    let Some(c) = approved(d.approval, to) else {
+        return Error(Unauthorized)
+    }
+    if c.carrier != Direct {
+        return Error(Unauthorized)
+    }
+    if !quic.multipath_negotiated(ep, d.handle) {
+        return Error(Unsupported)
+    }
+    Ok(quic.open_path(mut ep, d.handle, to, mono) ?=> |_| Transport)
+}
+
+fn ranked(c: Contact, rtt: u64) -> paths.SelectionCandidate {
+    let path = if c.carrier == Direct {
+        paths.ip_path(c.addr)
+    } else {
+        paths.relay_path("")
+    }
+    paths.SelectionCandidate(
+        path: take path,
+        rtt_ns: rtt,
+        loss_rate_ppm: 0,
+        consecutive_losses: 0,
+        remote_status: Available,
+        relay_degraded: false,
+        validated: true,
+    )
+}
+
+pub type Progress: key {
+    conn_gen: u64,
+    path_id: u32,
+    measured_at: u64,
+    rtt: u64,
+    delivered: u64,
+}
+
+/// Only newly acknowledged profile-sized payload is progress. A small successful
+/// challenge cannot keep a black-holed route alive.
+pub fn progress(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    sample: Progress,
+    now: u64,
+    mono: u64,
+) -> Result[Option[Event], Reason] {
+    current(mut d, mut ep, now)?
+    let at = sample.measured_at
+    if sample.conn_gen != d.generation
+        || at > now
+        || at < d.selected_at
+        || now - at >= d.approval.progress_window
+        || sample.rtt == 0 {
+        return Error(Stale)
+    }
+    if sample.delivered < int.widen(d.approval.min_mtu) {
+        return Error(NoProgress)
+    }
+    for p in quic.paths(ep, d.handle) {
+        if p.id != sample.path_id || p.closing || !p.validated {
+            continue
+        }
+        let Some(c) = approved(d.approval, p.peer) else {
+            return Error(Unauthorized)
+        }
+        if p.id == d.path {
+            if at < d.progress {
+                return Error(Stale)
+            }
+            d.rtt = sample.rtt
+            d.progress = at
+            return Ok(None)
+        }
+        let mut history = Samples(candidate: p.id, start: at, last: at, count: 1)
+        if let Some(h) = d.samples {
+            if h.candidate == p.id {
+                if at <= h.last {
+                    return Error(Stale)
+                }
+                if at - h.last < d.approval.progress_window {
+                    history.start = h.start
+                    history.count = int.saturating_add(h.count, 1)
+                }
+            }
+        }
+        let elapsed = at - history.start
+        let promote = history.count >= 3 && elapsed >= paths.SEC_NS && sample.rtt <= elapsed / 2
+        d.samples = Some(take history)
+        if now - d.progress < d.approval.progress_window {
+            if !promote {
+                return Ok(None)
+            }
+            let cost = int.saturating_add(sample.rtt, d.approval.switch_cost)
+            let old = ranked(d.contact, d.rtt)
+            let next = ranked(c, cost)
+            if cost > d.rtt
+                || paths.select_best(
+                    paths.default_policy(),
+                    Some(clone(old.path)),
+                    [clone(old), clone(next)],
+                )
+                    != Some(clone(next.path)) {
+                return Ok(None)
+            }
+        }
+        if d.staged > 0 {
+            return Error(Busy)
+        }
+        if d.path_gen == 0xffffffffffffffff {
+            return Error(Exhausted)
+        }
+        quic.select_route(mut ep, d.handle, p.id) ?=> |_| Transport
+        if d.path != 0 && now - d.progress >= d.approval.progress_window {
+            if let Error(_) = quic.close_path(mut ep, d.handle, d.path, 0, mono) {
+                let _ = retire(mut d, mut ep, d.generation, Transport)
+                return Error(Transport)
+            }
+        }
+        d.selected_at = now
+        d.path = p.id
+        d.contact = c
+        d.path_gen += 1
+        d.rtt = sample.rtt
+        d.progress = at
+        d.samples = None
+        return Ok(Some(Moved(
+            context: d.approval.context,
+            conn_gen: d.generation,
+            path_id: d.path,
+            path_gen: d.path_gen,
+        )))
+    }
+    Error(Unvalidated)
+}
+
+pub fn route(d: Driver) -> Option[Contact] {
+    if d.lost != None {
+        return None
+    }
+    Some(d.contact)
+}
+
+pub fn write(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    now: u64,
+    stream: quic.StreamId,
+    data: Bytes,
+) -> Result[u64, Reason] {
+    current(mut d, mut ep, now)?
+    if now - d.progress >= d.approval.progress_window {
+        return Error(NoProgress)
+    }
+    Ok(quic.write(mut ep, d.handle, stream, data, false) ?=> |_| Transport)
+}
+
+pub type Batch {
+    data: Bytes,
+    packets: List[quic.Output],
+    next_mono: Option[u64],
+    next_boot: u64,
+}
+
+pub fn poll(mut d: Driver, mut ep: quic.Endpoint, boot: u64, mono: u64) -> Result[Batch, Reason] {
+    current(mut d, mut ep, boot)?
+    if d.staged > 0 {
+        return Error(Busy)
+    }
+    let mut data: Bytes = list.with_capacity(BATCH * int.widen(d.contact.mtu))
+    let mut packets: List[quic.Output] = list.with_capacity(BATCH)
+    let next_mono = quic.poll(mut ep, mut data, mut packets, mono)
+    let mut count = 0u64
+    for packet in packets {
+        if let Transmit(to: addr, len: size, ..) = packet {
+            let Some(c) = approved(d.approval, addr) else {
+                quic.committed(mut ep, mono, 0)
+                return Error(Unauthorized)
+            }
+            if size > int.widen(c.mtu) {
+                quic.committed(mut ep, mono, 0)
+                return Error(Unsupported)
+            }
+            count += 1
+        }
+    }
+    d.staged = count
+    Ok(Batch(
+        data: take data,
+        packets: take packets,
+        next_mono,
+        next_boot: order.min(
+            d.approval.expires,
+            int.saturating_add(d.progress, d.approval.progress_window),
+        ),
+    ))
+}
+
+pub fn committed(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    mono: u64,
+    count: u64,
+) -> Result[(), Reason] {
+    if count > d.staged {
+        return Error(Stale)
+    }
+    quic.committed(mut ep, mono, count)
+    d.staged = 0
+    Ok(())
+}
+
+pub type Input = Tick | Packet(from: Addr, ecn: u8, at: u64, len: u64)
+
+pub fn receive(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    boot: u64,
+    mono: u64,
+    event: Input,
+    mut data: Bytes,
+    mut events: List[quic.Event],
+) -> Result[(), Reason] {
+    current(mut d, mut ep, boot)?
+    let start = list.len(events)
+    match event {
+        Tick => quic.timeout(mut ep, mut events, mono),
+        Packet(from, ecn, at, len) => {
+            if approved(d.approval, from) == None
+                || at > list.len(data)
+                || len > list.len(data) - at {
+                return Error(Unauthorized)
+            }
+            quic.receive_datagram(mut ep, mut events, mono, from, ecn, mut data, at, len)
+        },
+    }
+    for i in start .. list.len(events) {
+        if let Closed(c, _) = events[i] {
+            if c == d.handle {
+                d.lost = Some(ConnectionLost)
+            }
+        }
+    }
+    Ok(())
+}
+
+pub type Dependency: key =
+    HostDomain(u64)
+    | AccessPath(u64)
+    | Overlay(u64)
+    | ContactDependency(u64)
+    | Relay(u64)
+    | Front(u64)
+    | Controller(u64)
+    | StoreRoute(u64)
+    | StorageDomain(u64)
+
+pub type Operation: key = Session | Bootstrap | Renewal | Read | Write | Placement | Publication
+
+pub type Command: key {
+    request_alias: u64,
+    session_id: Option[u64],
+    snapshot: u64,
+    policy: u64,
+    scenario: u64,
+    operation: Operation,
+    node: u64,
+    incarnation: u64,
+    context: u64,
+    conn_gen: u64,
+    path_gen: u64,
+    path_id: u32,
+}
+
+pub type LegKey: key {
+    leg_id: u64,
+    from_endpoint: u64,
+    to_endpoint: u64,
+}
+
+pub type Measurement: key {
+    end_ns: u64,
+    setup_ns: u64,
+    rtt_ns: u64,
+    bytes_per_second: u64,
+    queue_ns: u64,
+    queue_included: bool,
+}
+
+pub type Leg: key {
+    command: Command,
+    directed: LegKey,
+    measurement: Option[Measurement],
+    measured_at_ns: u64,
+    max_age_ns: u64,
+    complete: bool,
+    dependencies: List[Dependency],
+    reservation: u64,
+}
+
+pub type Evidence {
+    connection: Event,
+    command: Command,
+    carrier: Carrier,
+    legs: List[Leg],
+}
+
+/// Join externally measured dependencies to the live route. No underlay is inferred
+/// from a transport address. Missing, stale, duplicate or unrequested legs fail closed.
+pub fn evidence(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    now: u64,
+    command: Command,
+    expected: List[LegKey],
+    take legs: List[Leg],
+) -> Result[Evidence, Reason] {
+    current(mut d, mut ep, now)?
+    if command.request_alias != d.approval.request_alias
+        || command.session_id != d.approval.session_id
+        || command.context != d.approval.context
+        || command.conn_gen != d.generation
+        || command.node != d.approval.node
+        || command.incarnation != d.approval.incarnation
+        || command.snapshot != d.approval.snapshot
+        || command.policy != d.approval.policy
+        || command.path_gen != d.path_gen
+        || command.path_id != d.path
+        || now - d.progress >= d.approval.progress_window {
+        return Error(Stale)
+    }
+    if list.len(expected) == 0 || list.len(expected) != list.len(legs) || list.len(legs) > BATCH {
+        return Error(Unvalidated)
+    }
+    for i in 0u64 .. list.len(legs) {
+        let leg = legs[i]
+        if leg.command != command
+            || leg.directed != expected[i]
+            || !leg.complete
+            || list.len(leg.dependencies) == 0
+            || list.len(leg.dependencies) > BATCH
+            || leg.measured_at_ns < d.selected_at
+            || leg.measured_at_ns > now
+            || now - leg.measured_at_ns >= leg.max_age_ns {
+            return Error(Unvalidated)
+        }
+        for j in 0u64 .. i {
+            if expected[i].leg_id == expected[j].leg_id {
+                return Error(Unvalidated)
+            }
+        }
+    }
+    Ok(Evidence(connection: active(d), command, carrier: d.contact.carrier, legs: take legs))
+}

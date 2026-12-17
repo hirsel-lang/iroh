@@ -1,0 +1,244 @@
+pub const MS: u64 = 1000000
+
+pub const SECOND: u64 = 1000000000
+
+pub const CLIENT: Addr = std.net.localhost(4101)
+
+pub const SERVER: Addr = std.net.localhost(4201)
+
+pub const CLIENT_ALT: Addr = std.net.localhost(4102)
+
+pub const SERVER_ALT: Addr = std.net.localhost(4202)
+
+pub const CLIENT_NEW: Addr = std.net.localhost(4103)
+
+pub const SERVER_NEW: Addr = std.net.localhost(4203)
+
+pub type Fault: key =
+    BlockUdp(client: bool, server: bool)
+    | Link(client: bool, up: bool)
+    | Restart
+    | Restore
+    | CutDirect(bool)
+    | Mtu(u64)
+
+pub type Mapping: key {
+    client: bool,
+    destination: Addr,
+    public_addr: Addr,
+}
+
+pub type FirewallRouter {
+    strict: bool,
+    mappings: List[Mapping],
+    client_blocked: bool,
+    server_blocked: bool,
+    client_up: bool,
+    server_up: bool,
+    relay_up: bool,
+    relay_epoch: u64,
+    client_epoch: u64,
+    server_epoch: u64,
+    direct_down: bool,
+    mtu: u64,
+    main_direct: bool,
+    relay_bytes: u64,
+    direct_bytes: u64,
+    relayed: u64,
+    direct: u64,
+    drops: u64,
+    seed: u64,
+}
+
+pub fn router(seed: u64, strict: bool, main_direct: bool) -> FirewallRouter {
+    FirewallRouter(
+        strict,
+        mappings: list.new(),
+        client_blocked: false,
+        server_blocked: false,
+        client_up: true,
+        server_up: true,
+        relay_up: true,
+        relay_epoch: 1,
+        client_epoch: 1,
+        server_epoch: 1,
+        direct_down: false,
+        mtu: 65535,
+        main_direct,
+        relay_bytes: 0,
+        direct_bytes: 0,
+        relayed: 0,
+        direct: 0,
+        drops: 0,
+        seed: seed % 2147483647,
+    )
+}
+
+pub fn advance(mut net: FirewallRouter) -> u64 {
+    net.seed = (net.seed * 48271 + 1) % 2147483647
+    MS + net.seed % MS
+}
+
+pub fn inject(mut net: FirewallRouter, fault: Fault) {
+    match fault {
+        BlockUdp(client, server) => {
+            net.client_blocked = client
+            net.server_blocked = server
+        },
+        Link(client, up) => {
+            if client {
+                net.client_up = up
+                if !up {
+                    net.client_epoch = 0
+                }
+            } else {
+                net.server_up = up
+                if !up {
+                    net.server_epoch = 0
+                }
+            }
+        },
+        Restart => {
+            net.relay_up = false
+            net.relay_epoch += 1
+        },
+        Restore => {
+            net.relay_up = true
+        },
+        CutDirect(cut) => {
+            net.direct_down = cut
+        },
+        Mtu(size) => {
+            net.mtu = size
+        },
+    }
+}
+
+pub fn reconnect(mut net: FirewallRouter, client: bool) -> bool {
+    if !net.relay_up {
+        return false
+    }
+    if client && net.client_up {
+        net.client_epoch = net.relay_epoch
+        return true
+    }
+    if !client && net.server_up {
+        net.server_epoch = net.relay_epoch
+        return true
+    }
+    false
+}
+
+pub fn mapped(mut net: FirewallRouter, client: bool, destination: Addr) -> Addr {
+    for m in net.mappings {
+        if m.client == client && m.destination == destination {
+            return m.public_addr
+        }
+    }
+    if list.len(net.mappings) >= 128 {
+        fail("NAT mapping budget exhausted")
+    }
+    let port: u16 = int.narrow(12000u64 + list.len(net.mappings))
+    let public_addr = std.net.localhost(port)
+    list.push(mut net.mappings, Mapping(client, destination, public_addr))
+    public_addr
+}
+
+pub fn udp(mut net: FirewallRouter, client: bool, src: Addr, dst: Addr, len: u64) -> Option[Addr] {
+    if !net.client_up
+        || !net.server_up
+        || net.client_blocked
+        || net.server_blocked
+        || net.direct_down
+        || len > net.mtu {
+        return None
+    }
+    if !net.strict {
+        return Some(src)
+    }
+    let external = mapped(mut net, client, dst)
+    for m in net.mappings {
+        if client != m.client && m.public_addr == dst && m.destination == external {
+            return Some(external)
+        }
+    }
+    None
+}
+
+pub fn route(mut net: FirewallRouter, client: bool, to: Addr, len: u64) -> Option[Addr] {
+    let main = to
+        == if client {
+            SERVER
+        } else {
+            CLIENT
+        }
+    let alt = to
+        == if client {
+            SERVER_ALT
+        } else {
+            CLIENT_ALT
+        }
+    let moved = to
+        == if client {
+            SERVER_NEW
+        } else {
+            CLIENT_NEW
+        }
+    if !main && !alt && !moved {
+        fail("unauthorized destination")
+    }
+    let src = if main {
+        if client {
+            CLIENT
+        } else {
+            SERVER
+        }
+    } else if alt {
+        if client {
+            CLIENT_ALT
+        } else {
+            SERVER_ALT
+        }
+    } else {
+        if client {
+            CLIENT_NEW
+        } else {
+            SERVER_NEW
+        }
+    }
+    if main && !net.main_direct {
+        net.relay_bytes += len
+        if net.client_up
+            && net.server_up
+            && net.relay_up
+            && net.client_epoch == net.relay_epoch
+            && net.server_epoch == net.relay_epoch {
+            net.relayed += len
+            return Some(src)
+        }
+    } else {
+        net.direct_bytes += len
+        if let Some(from) = udp(mut net, client, src, to, len) {
+            net.direct += len
+            return Some(from)
+        }
+    }
+    net.drops += 1
+    None
+}
+
+pub fn carried(net: FirewallRouter, relay: bool, previous: u64) -> bool {
+    if relay {
+        net.relayed > previous
+    } else {
+        net.direct > previous
+    }
+}
+
+pub fn relay_only(net: FirewallRouter, previous: u64) -> bool {
+    net.relayed > previous && net.direct == 0 && net.direct_bytes > 0
+}
+
+pub fn direct_only(net: FirewallRouter) -> bool {
+    net.relay_bytes == 0 && net.direct > 0
+}

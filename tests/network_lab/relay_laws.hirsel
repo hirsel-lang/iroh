@@ -1,0 +1,82 @@
+fn relay_case(r: Random, fault: network_lab.Fault, strict: bool, seed: u64) {
+    let mut net = network_lab.router(seed, strict, false)
+    if !strict {
+        network_lab.inject(mut net, fault)
+    }
+    let mut pair = network_lab.connect(r, take net, true)
+    let mut deny = network_lab.approval(true, false, b"", pair.now)
+    deny.profile = DirectOnly
+    assert(path_driver.approved(deny, network_lab.SERVER) == None)
+    let _ = result
+        .unwrap(path_driver.open(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        network_lab.SERVER_ALT,
+        pair.now,
+        pair.now,
+    ))
+    network_lab.echo(mut pair, b"before")
+    assert(pair.net.relayed > 0)
+    let mark = pair.net.relayed
+    if strict {
+        network_lab.inject(mut pair.net, fault)
+        network_lab.enqueue(mut pair, b"during")
+        network_lab.run_for(mut pair, 5 * network_lab.SECOND)
+        assert(pair.net.drops > 0 && pair.net.relayed == mark)
+        assert(!network_lab.lost(pair))
+        match fault {
+            Link(client, ..) => {
+                assert(!network_lab.reconnect(mut pair.net, client))
+                network_lab.inject(mut pair.net, network_lab.Link(client, up: true))
+            },
+            Restart => {
+                assert(!network_lab.reconnect(mut pair.net, false))
+                network_lab.inject(mut pair.net, network_lab.Restore)
+                assert(network_lab.route(mut pair.net, true, network_lab.SERVER, 1) == None)
+            },
+            _ => fail("expected outage"),
+        }
+        assert(network_lab.reconnect(mut pair.net, true))
+        assert(network_lab.reconnect(mut pair.net, false))
+        network_lab.expect_echo(mut pair, b"during")
+    } else {
+        network_lab.run_for(mut pair, 3 * network_lab.SECOND)
+    }
+    network_lab.echo(mut pair, b"after")
+    assert(network_lab.relay_only(pair.net, mark))
+    let mut leaked = clone(pair.net)
+    leaked.direct = 1
+    assert(!network_lab.relay_only(leaked, mark))
+    assert(!network_lab.relay_only(pair.net, pair.net.relayed))
+    network_lab.check_session(pair)
+}
+
+@test
+fn relay_udp_blocked_both(r: Random) {
+    relay_case(r, network_lab.BlockUdp(client: true, server: true), false, 12)
+}
+
+@test
+fn relay_udp_blocked_client(r: Random) {
+    relay_case(r, network_lab.BlockUdp(client: true, server: false), false, 21)
+}
+
+@test
+fn relay_udp_blocked_server(r: Random) {
+    relay_case(r, network_lab.BlockUdp(client: false, server: true), false, 33)
+}
+
+@test
+fn relay_reconnect_link_outage_client(r: Random) {
+    relay_case(r, network_lab.Link(client: true, up: false), true, 44)
+}
+
+@test
+fn relay_reconnect_link_outage_server(r: Random) {
+    relay_case(r, network_lab.Link(client: false, up: false), true, 55)
+}
+
+@test
+fn relay_reconnect_relay_restart(r: Random) {
+    relay_case(r, network_lab.Restart, true, 66)
+}

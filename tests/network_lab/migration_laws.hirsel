@@ -1,0 +1,614 @@
+fn sample(
+    mut p: network_lab.Peer,
+    path: u32,
+    at: u64,
+    size: u64,
+) -> Result[Option[path_driver.Event], path_driver.Reason] {
+    path_driver.progress(
+        mut p.driver,
+        mut p.ep,
+        path_driver.Progress(
+            conn_gen: 1,
+            path_id: path,
+            measured_at: at,
+            rtt: if path == 0 {
+                50 * network_lab.MS
+            } else {
+                network_lab.MS
+            },
+            delivered: size,
+        ),
+        at,
+        at,
+    )
+}
+
+fn promote(mut pair: network_lab.Pair, path: u32, target: Addr) {
+    network_lab.run_for(mut pair, 20 * network_lab.MS)
+    for i in 0u64 .. 3 {
+        if i > 0 {
+            network_lab.run_for(mut pair, network_lab.SECOND / 2)
+        }
+        let Some(_) = network_lab.route(mut pair.net, true, target, 1200) else {
+            fail("missing probe payload")
+        }
+        let moved = result.unwrap(sample(mut pair.client, path, pair.now, 1200))
+        if i < 2 {
+            assert(moved == None)
+        } else {
+            assert(moved != None)
+        }
+        if i == 0 {
+            let Error(Stale) = sample(mut pair.client, path, pair.now, 1200) else {
+                fail("repeated interval")
+            }
+        }
+    }
+    assert(option.unwrap(path_driver.route(pair.client.driver)).addr == target)
+}
+
+@test
+fn migration_survives_silent_loss_and_address_change(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(71, false, false), true)
+    network_lab.echo(mut pair, b"relay")
+    let offer = multipath.config_params(4, 4)
+    let negotiated = result.unwrap(multipath.negotiate(multipath.Client, offer, offer, 8, 8))
+    let (
+        take pending,
+        frames,
+    ) = result
+        .unwrap(path_driver.begin_round(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        network_lab.CLIENT_ALT,
+        network_lab.SERVER_ALT,
+        negotiated,
+    ))
+    let mut round = take pending
+    assert(frames.probed_addrs == [network_lab.SERVER_ALT])
+    let to = result
+        .unwrap(path_driver.probe(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        mut round,
+        pair.now,
+        87,
+    ))
+    assert(to == Some(network_lab.SERVER_ALT))
+    let Error(
+        Unvalidated,
+    ) = path_driver.response(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        mut round,
+        pair.now,
+        pair.now,
+        network_lab.SERVER_NEW,
+        87,
+    ) else {
+        fail("challenge response from wrong address")
+    }
+    let path = result
+        .unwrap(path_driver.response(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        mut round,
+        pair.now,
+        pair.now,
+        network_lab.SERVER_ALT,
+        87,
+    ))
+    let Error(Unvalidated) = sample(mut pair.client, path, pair.now, 1200) else {
+        fail("unvalidated QUIC path")
+    }
+    promote(mut pair, path, network_lab.SERVER_ALT)
+    let before = pair.net.direct
+    network_lab.echo(mut pair, b"direct")
+    assert(network_lab.carried(pair.net, false, before))
+    network_lab.inject(mut pair.net, network_lab.Mtu(128))
+    assert(network_lab.route(mut pair.net, true, network_lab.SERVER_ALT, 32) != None)
+    assert(network_lab.route(mut pair.net, true, network_lab.SERVER_ALT, 1200) == None)
+    let Error(NoProgress) = sample(mut pair.client, path, pair.now, 32) else {
+        fail("small ping counted as progress")
+    }
+    network_lab.inject(mut pair.net, network_lab.CutDirect(true))
+    network_lab.enqueue(mut pair, b"only once")
+    network_lab.step(mut pair)
+    assert(!network_lab.lost(pair))
+    pair.now += 15 * network_lab.SECOND
+    let Error(
+        NoProgress,
+    ) = path_driver.write(
+        mut pair.server.driver,
+        mut pair.server.ep,
+        pair.now,
+        pair.stream,
+        b"stale",
+    ) else {
+        fail("silent server path authorized")
+    }
+    assert(network_lab.route(mut pair.net, false, network_lab.CLIENT, 1200) != None)
+    assert(result.unwrap(sample(mut pair.server, 0, pair.now, 1200)) == None)
+    assert(network_lab.route(mut pair.net, true, network_lab.SERVER, 1200) != None)
+    let Some(_) = result.unwrap(sample(mut pair.client, 0, pair.now, 1200)) else {
+        fail("silent loss pinned a dead route")
+    }
+    for state in quic.paths(pair.client.ep, pair.client.handle) {
+        if state.id == path {
+            assert(state.closing)
+        }
+    }
+    let mark = pair.net.relayed
+    network_lab.expect_echo(mut pair, b"only once")
+    assert(network_lab.carried(pair.net, true, mark))
+    network_lab.inject(mut pair.net, network_lab.CutDirect(false))
+    network_lab.inject(mut pair.net, network_lab.Mtu(1452))
+    network_lab.run_for(mut pair, 100 * network_lab.MS)
+    let mut discovery = path_driver.discovery(None)
+    assert(path_driver.ping(
+        mut discovery,
+        3,
+        network_lab.SERVER_NEW,
+        false,
+        pair.now - network_lab.MS,
+    ))
+    assert(path_driver.pong(mut discovery, 3, network_lab.SERVER_NEW, pair.now, network_lab.SECOND))
+    let changed = result
+        .unwrap(path_driver.open_best(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        discovery,
+        pair.now,
+        pair.now,
+    ))
+    promote(mut pair, changed, network_lab.SERVER_NEW)
+    network_lab.echo(mut pair, b"new address")
+    assert(
+        quic.received(pair.server.ep, pair.server.handle, pair.stream)
+            == list.len(b"relaydirectonly oncenew address"),
+    )
+    network_lab.check_session(pair)
+}
+
+@test
+fn sticky_direct_survives_outage(r: Random) {
+    let mut restricted = network_lab.connect(r, network_lab.router(72, false, true), false)
+    let mut control = network_lab.connect(r, network_lab.router(73, false, false), true)
+    network_lab.echo(mut restricted, b"before")
+    network_lab.inject(mut restricted.net, network_lab.CutDirect(true))
+    network_lab.enqueue(mut restricted, b"after")
+    for _ in 0u64 .. 4 {
+        let start = control.now
+        network_lab.run_for(mut restricted, network_lab.SECOND / 2)
+        network_lab.run_for(mut control, network_lab.SECOND / 2)
+        network_lab.echo(mut control, b"unrestricted")
+        assert(control.now - start < 2 * network_lab.SECOND)
+    }
+    let mut got: Bytes = list.with_capacity(8)
+    let _ = quic.read(
+        mut restricted.server.ep,
+        restricted.server.handle,
+        restricted.stream,
+        mut got,
+    )
+    assert(list.len(got) == 0 && restricted.net.drops > 0 && restricted.net.relay_bytes == 0)
+    assert(control.net.relayed > 0)
+    assert(
+        quic.received(control.server.ep, control.server.handle, control.stream)
+            == 4 * list.len(b"unrestricted"),
+    )
+    network_lab.inject(mut restricted.net, network_lab.CutDirect(false))
+    network_lab.expect_echo(mut restricted, b"after")
+    assert(network_lab.direct_only(restricted.net))
+    let mut leaked = clone(restricted.net)
+    leaked.relay_bytes = 1
+    assert(!network_lab.direct_only(leaked))
+    network_lab.check_session(restricted)
+}
+
+@test
+fn strict_mapping_and_fixed_path(r: Random) {
+    let mut net = network_lab.router(80, true, false)
+    let a = network_lab.mapped(mut net, true, network_lab.SERVER)
+    let b = network_lab.mapped(mut net, true, network_lab.SERVER_ALT)
+    assert(a != b && network_lab.mapped(mut net, true, network_lab.SERVER) == a)
+    let other = network_lab.mapped(mut net, false, network_lab.CLIENT)
+    assert(network_lab.udp(mut net, true, network_lab.CLIENT, other, 64) == None)
+    let mut pair = network_lab.connect(r, take net, false)
+    let Error(
+        Unsupported,
+    ) = path_driver.open(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        network_lab.SERVER_ALT,
+        pair.now,
+        pair.now,
+    ) else {
+        fail("opened unnegotiated path")
+    }
+    let Error(
+        Unauthorized,
+    ) = path_driver.open(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        std.net.localhost(123),
+        pair.now,
+        pair.now,
+    ) else {
+        fail("unauthorized alternate")
+    }
+    network_lab.echo(mut pair, b"fixed")
+}
+
+@test
+fn observed_legs_require_complete_current_command(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(75, false, false), true)
+    let command = path_driver.Command(
+        request_alias: 97,
+        session_id: Some(5),
+        snapshot: 11,
+        policy: 3,
+        scenario: 17,
+        operation: Placement,
+        node: 2,
+        incarnation: 7,
+        context: 1,
+        conn_gen: 1,
+        path_gen: 1,
+        path_id: 0,
+    )
+    let outbound = path_driver.LegKey(leg_id: 3, from_endpoint: 1, to_endpoint: 6)
+    let onward = path_driver.LegKey(leg_id: 9, from_endpoint: 6, to_endpoint: 2)
+    let first = path_driver.Leg(
+        command,
+        directed: outbound,
+        measurement: None,
+        measured_at_ns: pair.now,
+        max_age_ns: network_lab.SECOND,
+        complete: true,
+        dependencies: [path_driver.AccessPath(1)],
+        reservation: 10,
+    )
+    let second = path_driver.Leg(
+        command,
+        directed: onward,
+        measurement: None,
+        measured_at_ns: pair.now,
+        max_age_ns: network_lab.SECOND,
+        complete: true,
+        dependencies: [path_driver.Relay(4)],
+        reservation: 11,
+    )
+    let page = result
+        .unwrap(path_driver.evidence(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        command,
+        [outbound, onward],
+        [clone(first), clone(second)],
+    ))
+    assert(page.legs == [clone(first), clone(second)] && page.carrier == Transit)
+    let Connected(conn_gen: 1, ..) = clone(page.connection) else {
+        fail("missing peer generation")
+    }
+    for i in 0u64 .. 7 {
+        let mut bad = clone(second)
+        if i == 0 {
+            bad.command.request_alias += 1
+        }
+        if i == 1 {
+            bad.complete = false
+        }
+        if i == 2 {
+            bad.measured_at_ns -= network_lab.SECOND
+        }
+        if i == 3 {
+            bad.directed.leg_id = 3
+        }
+        if i == 4 {
+            bad.command.incarnation += 1
+        }
+        if i == 5 {
+            bad.directed.to_endpoint = 1
+        }
+        if i == 6 {
+            bad.command.session_id = None
+        }
+        let Error(
+            _,
+        ) = path_driver.evidence(
+            mut pair.client.driver,
+            mut pair.client.ep,
+            pair.now,
+            command,
+            [outbound, onward],
+            [clone(first), take bad],
+        ) else {
+            fail("incomplete or stale route accepted")
+        }
+    }
+    let Error(
+        _,
+    ) = path_driver.evidence(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        command,
+        [outbound, onward],
+        [clone(first)],
+    ) else {
+        fail("missing leg accepted")
+    }
+    assert(path_driver.retire(mut pair.client.driver, mut pair.client.ep, 2, Withdrawn) == None)
+    let Some(
+        Lost(conn_gen: 1, reason: Withdrawn, ..),
+    ) = path_driver.retire(mut pair.client.driver, mut pair.client.ep, 1, Withdrawn) else {
+        fail("missing loss")
+    }
+    let Error(
+        Withdrawn,
+    ) = path_driver.poll(mut pair.client.driver, mut pair.client.ep, pair.now, pair.now) else {
+        fail("polled withdrawn endpoint")
+    }
+}
+
+@test
+fn reachability_cannot_renew_or_resurrect(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(76, false, false), true)
+    let mut discovery = path_driver.discovery(None)
+    let expiry = pair.now + 30 * network_lab.SECOND
+    assert(path_driver.ping(mut discovery, 1, network_lab.SERVER_ALT, false, expiry - 1))
+    assert(path_driver.pong(mut discovery, 1, network_lab.SERVER_ALT, expiry, network_lab.SECOND))
+    assert(option.unwrap(path_driver.best(discovery)).until > expiry)
+    let Error(
+        Expired,
+    ) = path_driver.open_best(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        discovery,
+        expiry,
+        expiry,
+    ) else {
+        fail("pong reopened expired route")
+    }
+    let Error(
+        Expired,
+    ) = path_driver.write(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        expiry,
+        pair.stream,
+        b"late",
+    ) else {
+        fail("reachability refreshed authority")
+    }
+    let Lost(reason: Expired, ..) = path_driver.active(pair.client.driver) else {
+        fail("expiry left the session alive")
+    }
+    let Error(
+        Expired,
+    ) = path_driver.open(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        network_lab.SERVER_ALT,
+        pair.now,
+        pair.now,
+    ) else {
+        fail("rollback restored expired route")
+    }
+}
+
+@test
+fn dial_supersession_and_expiry(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(79, false, false), true)
+    let mut dials = path_driver.dials(1)
+    let pin = option.unwrap(quic.peer_raw_key(pair.client.ep, pair.client.handle))
+    let mut a = network_lab.approval(true, false, pin, pair.now)
+    let _ = result.unwrap(path_driver.start(mut dials, pair.now, a.expires))
+    let _ = result.unwrap(path_driver.start(mut dials, pair.now, a.expires))
+    let Error(
+        Stale,
+    ) = path_driver.bind(
+        mut dials,
+        1,
+        pair.client.ep,
+        pair.client.handle,
+        clone(a),
+        pair.now,
+    ) else {
+        fail("late dial won")
+    }
+    a.peer = b"wrong peer"
+    let Error(
+        Unauthorized,
+    ) = path_driver.bind(
+        mut dials,
+        2,
+        pair.client.ep,
+        pair.client.handle,
+        clone(a),
+        pair.now,
+    ) else {
+        fail("wrong pin")
+    }
+    assert(!path_driver.cancel(mut dials, 2))
+    let _ = result.unwrap(path_driver.start(mut dials, pair.now, a.expires))
+    let Error(
+        Expired,
+    ) = path_driver.bind(
+        mut dials,
+        3,
+        pair.client.ep,
+        pair.client.handle,
+        clone(a),
+        a.expires,
+    ) else {
+        fail("expired dial completed")
+    }
+    let Error(
+        Rollback,
+    ) = path_driver.poll(mut pair.client.driver, mut pair.client.ep, pair.now - 1, pair.now) else {
+        fail("boot rollback")
+    }
+}
+
+@test
+fn guarded_quic_prefix_reaches_socket(r: Random, n: Net, host_clock: Clock) waits {
+    let options = UdpOptions(
+        slots: 8,
+        slot_bytes: 2048,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    let (take bound, addr) = result.unwrap(host.udp_bind(n, std.net.localhost(0), options))
+    let mut receiver = take bound
+    let mut socket = result.unwrap(host.udp_open(n, false, options))
+    let mut pair = network_lab.connect_at(r, network_lab.router(95, false, true), false, addr)
+    let (clock, _hand) = provide.clock(pair.now, 0)
+    let boot = std.clock.boot_ns(clock)
+    let scope = path_driver.Scope(
+        context: 1,
+        path_id: 0,
+        leg_id: 2,
+        grant_epoch: 7,
+        purpose: 3,
+        transfer_id: 4,
+        session_id: 5,
+        path_gen: 1,
+        conn_gen: 1,
+        reservation_id: 8,
+    )
+    let mut guard = path_driver.guard(scope, addr, boot, boot + 10 * network_lab.SECOND, 65536)
+    let nbytes = result
+        .unwrap(path_driver.write(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        std.clock.boot_ns(clock),
+        pair.stream,
+        b"one effect",
+    ))
+    assert(nbytes == 10)
+    let until = At(host_clock, host.mono_ns(host_clock) + 2 * network_lab.SECOND)
+    let acquire: scoped[view] fn(
+        path_driver.Scope,
+        u64,
+    ) -> Option[()] waits = scoped fn(s: path_driver.Scope, size: u64) -> Option[()] waits {
+        if s == scope && size <= 65536 {
+            Some(())
+        } else {
+            None
+        }
+    }
+    let mut stale = scope
+    stale.path_gen = 2
+    let Unsent(
+        refusal,
+    ) = result
+        .unwrap(path_driver.flush(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        mut guard,
+        mut socket,
+        clock,
+        stale,
+        1,
+        until,
+        acquire,
+    )) else {
+        fail("stale path reached socket")
+    }
+    assert(refusal.admission == None && path_driver.pending(guard) == None)
+    let Issued(
+        sent,
+    ) = result
+        .unwrap(path_driver.flush(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        mut guard,
+        mut socket,
+        clock,
+        scope,
+        2,
+        until,
+        acquire,
+    )) else {
+        fail("current path refused")
+    }
+    let mut buf: Bytes = list.with_capacity(65536)
+    let mut packets: List[UdpPacket] = list.with_capacity(8)
+    let _ = result.unwrap(host.udp_recv(mut receiver, mut buf, mut packets, until))
+    assert(
+        sent.written == list.len(buf) && sent.datagrams == list.len(packets) && sent.written > 10,
+    )
+    for packet in packets {
+        let UdpPacket(at, len, ecn, ..) = packet
+        quic.receive_datagram(
+            mut pair.server.ep,
+            mut pair.server.events,
+            host.mono_ns(clock),
+            network_lab.CLIENT,
+            ecn,
+            mut buf,
+            at,
+            len,
+        )
+    }
+    let mut got: Bytes = list.with_capacity(32)
+    let _ = result.unwrap(quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut got))
+    assert(got == b"one effect")
+}
+
+@test
+fn silent_drop_then_connection_loss(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(123, false, true), false)
+    network_lab.inject(mut pair.net, network_lab.CutDirect(true))
+    network_lab.enqueue(mut pair, b"uncertain")
+    network_lab.step(mut pair)
+    assert(pair.net.drops > 0 && !network_lab.lost(pair))
+    network_lab.inject(mut pair.net, network_lab.CutDirect(false))
+    quic.close(mut pair.server.ep, pair.server.handle, 7, b"")
+    let mut bytes_out: Bytes = list.with_capacity(65536)
+    let mut tx: List[quic.Output] = list.with_capacity(64)
+    let _ = quic.poll(mut pair.server.ep, mut bytes_out, mut tx, pair.now)
+    for packet in tx {
+        if let Transmit(to: to, at: at, len: len, ecn: ecn, ..) = packet {
+            assert(to == network_lab.CLIENT)
+            let input = path_driver.Packet(from: network_lab.SERVER, ecn, at, len)
+            result
+                .unwrap(path_driver.receive(
+                mut pair.client.driver,
+                mut pair.client.ep,
+                pair.now,
+                pair.now,
+                input,
+                mut bytes_out,
+                mut pair.client.events,
+            ))
+            if network_lab.lost(pair) {
+                break
+            }
+        }
+    }
+    let Lost(
+        conn_gen: 1,
+        reason: ConnectionLost,
+        ..,
+    ) = path_driver.active(pair.client.driver) else {
+        fail("missing connection loss")
+    }
+    let Error(
+        ConnectionLost,
+    ) = path_driver.write(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.stream,
+        b"uncertain",
+    ) else {
+        fail("repeated possible effect on lost connection")
+    }
+}

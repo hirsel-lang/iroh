@@ -1,0 +1,102 @@
+/// The transport owner supplies both authenticated offers. No assumed NAT support.
+pub opaque type Round {
+    context: u64,
+    generation: u64,
+    ipv6: bool,
+    state: nat_traversal.State,
+}
+
+pub fn begin_round(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    boot: u64,
+    local: Addr,
+    remote: Addr,
+    negotiated: multipath.NegotiatedExtensions,
+) -> Result[(Round, nat_traversal.RoundInitiated), Reason] {
+    current(mut d, mut ep, boot)?
+    let Some(c) = approved(d.approval, remote) else {
+        return Error(Unauthorized)
+    }
+    if c.carrier != Direct
+        || !quic.multipath_negotiated(ep, d.handle)
+        || negotiated.multipath == None
+        || negotiated.nat_traversal == None {
+        return Error(Unsupported)
+    }
+    let mut state = nat_traversal.from_negotiated(negotiated, nat_traversal.default_config())
+        ?=> |_| Unsupported
+    nat_traversal.decide_admission(mut state, nat_traversal.Allow) ?=> |_| Unauthorized
+    let _ = nat_traversal.add_local_address(mut state, local) ?=> |_| Unauthorized
+    let _ = nat_traversal.handle_add_address(mut state, boot, 0, remote) ?=> |_| Unauthorized
+    let ipv6 = match local.ip {
+        V6(..) => true,
+        _ => false
+    }
+    let round = nat_traversal.initiate_round(mut state, boot, ipv6) ?=> |_| Unsupported
+    for frame in round.reach_out_frames {
+        multipath.validate_send_frame(negotiated, multipath.OneRtt, frame) ?=> |_| Unsupported
+    }
+    Ok((
+        Round(context: d.approval.context, generation: d.generation, ipv6, state: take state),
+        take round,
+    ))
+}
+
+fn check_round(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    round: Round,
+    boot: u64,
+) -> Result[(), Reason] {
+    current(mut d, mut ep, boot)?
+    if round.context != d.approval.context || round.generation != d.generation {
+        return Error(Stale)
+    }
+    Ok(())
+}
+
+pub fn probe(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    mut round: Round,
+    boot: u64,
+    challenge: u64,
+) -> Result[Option[Addr], Reason] {
+    check_round(mut d, mut ep, round, boot)?
+    let _ = nat_traversal.on_timeout(mut round.state, boot, round.ipv6) ?=> |_| Stale
+    let Some(addr) = nat_traversal.next_probe_addr(round.state) else {
+        return Ok(None)
+    }
+    if approved(d.approval, addr) == None {
+        return Error(Unauthorized)
+    }
+    nat_traversal.mark_probe_sent(mut round.state, boot, addr, challenge) ?=> |_| Exhausted
+    Ok(Some(addr))
+}
+
+pub fn response(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    mut round: Round,
+    boot: u64,
+    mono: u64,
+    source: Addr,
+    challenge: u64,
+) -> Result[u32, Reason] {
+    check_round(mut d, mut ep, round, boot)?
+    let response = nat_traversal.handle_path_response(
+        mut round.state,
+        boot,
+        nat_traversal.four_tuple_remote(source),
+        challenge,
+    )
+        ?=> |_| Stale
+    if !response.should_open_path || response.unadvertised_remote {
+        return Error(Unvalidated)
+    }
+    let Some(path) = nat_traversal.pop_pending_path_open(mut round.state, boot) ?=> |_| Stale else {
+        return Error(Stale)
+    }
+    open(mut d, mut ep, path.remote, boot, mono)
+}

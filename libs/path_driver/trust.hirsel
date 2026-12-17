@@ -1,0 +1,97 @@
+/// Reachability only. An observation can rank a candidate but cannot extend a grant.
+pub type Observation: key {
+    addr: Addr,
+    relay: bool,
+    rtt: u64,
+    until: u64,
+}
+
+type Ping: key {
+    id: u64,
+    to: Addr,
+    relay: bool,
+    sent: u64,
+}
+
+pub opaque type Discovery {
+    best: Option[Observation],
+    outstanding: Option[Ping],
+}
+
+pub fn discovery(best: Option[Observation]) -> Discovery {
+    Discovery(best: best, outstanding: None)
+}
+
+pub fn best(d: Discovery) -> Option[Observation] {
+    d.best
+}
+
+pub fn ping(mut d: Discovery, id: u64, to: Addr, relay: bool, now: u64) -> bool {
+    if d.outstanding != None {
+        return false
+    }
+    d.outstanding = Some(Ping(id: id, to: to, relay: relay, sent: now))
+    true
+}
+
+pub fn timed_out(mut d: Discovery, id: u64, now: u64) -> bool {
+    let Some(p) = d.outstanding else {
+        return false
+    }
+    if p.id != id || now < p.sent {
+        return false
+    }
+    d.outstanding = None
+    if let Some(b) = d.best {
+        if b.addr == p.to && b.relay == p.relay && now >= b.until {
+            d.best = None
+        }
+    }
+    true
+}
+
+pub fn pong(mut d: Discovery, id: u64, source: Addr, now: u64, ttl: u64) -> bool {
+    let Some(p) = d.outstanding else {
+        return false
+    }
+    if p.id != id || p.to != source || now < p.sent {
+        return false
+    }
+    d.outstanding = None
+    if p.relay {
+        return true
+    }
+    let rtt = now - p.sent
+    if let Some(old) = d.best {
+        if !old.relay && old.addr != source && now < old.until && old.rtt <= rtt {
+            return true
+        }
+    }
+    d
+        .best = Some(Observation(
+        addr: source,
+        relay: false,
+        rtt: rtt,
+        until: int.saturating_add(now, ttl),
+    ))
+    true
+}
+
+/// Rank probes by reachability. Opening still checks the live approved contact
+/// set, boot deadline and peer's transport negotiation.
+pub fn open_best(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    observations: Discovery,
+    boot: u64,
+    mono: u64,
+) -> Result[u32, Reason] {
+    current(mut d, mut ep, boot)?
+    let Some(b) = observations.best else {
+        return Error(Unvalidated)
+    }
+    if b.relay || b.until <= boot {
+        return Error(Stale)
+    }
+    open(mut d, mut ep, b.addr, boot, mono)
+}

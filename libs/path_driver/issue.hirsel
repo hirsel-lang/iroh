@@ -1,0 +1,327 @@
+pub type Scope: key {
+    context: u64,
+    path_id: u32,
+    leg_id: u64,
+    grant_epoch: u64,
+    purpose: u64,
+    transfer_id: u64,
+    session_id: u64,
+    path_gen: u64,
+    conn_gen: u64,
+    reservation_id: u64,
+}
+
+pub type WriteAdmitted: key {
+    id: u64,
+    intent: u64,
+    scope: Scope,
+    bytes: u64,
+    boot_time: u64,
+}
+
+pub type ShutdownBegun: key {
+    session_id: u64,
+    conn_gen: u64,
+    pending_admitted: u64,
+}
+
+pub type Outcome = Complete | Partial | Failed(NetError)
+
+pub type LegWrite {
+    scope: Scope,
+    admission: u64,
+    leg: Addr,
+    attempted: u64,
+    written: u64,
+    datagrams: u64,
+    outcome: Outcome,
+}
+
+pub type SendResult: key {
+    intent: u64,
+    admission: Option[u64],
+}
+
+pub type Nomination: key {
+    context: u64,
+    nomination_generation: u64,
+    session_id: u64,
+    conn_gen: u64,
+    path_gen: u64,
+}
+
+pub type Drain: key =
+    Queued(Nomination)
+    | NominationRefused(nomination: Nomination, reason: u64)
+    | Switched(Nomination)
+
+pub opaque type Guard {
+    scope: Scope,
+    leg: Addr,
+    last: u64,
+    expires: u64,
+    closed: bool,
+    serial: u64,
+    remaining: u64,
+    pending: Option[WriteAdmitted],
+}
+
+/// One serialized issuer per transport context. The owner supplies a verified absolute
+/// boot deadline, never a lifetime measured from receipt or retransmission.
+pub fn guard(scope: Scope, leg: Addr, first_send: u64, expires: u64, reserved: u64) -> Guard {
+    Guard(
+        scope: scope,
+        leg: leg,
+        last: first_send,
+        expires: expires,
+        closed: false,
+        remaining: reserved,
+        serial: 0,
+        pending: None,
+    )
+}
+
+/// The owner installs only newly reserved work. Preserve the admission sequence
+/// and shutdown fence across changes of transfer, reservation, path and session.
+pub fn install(
+    mut g: Guard,
+    scope: Scope,
+    leg: Addr,
+    first_send: u64,
+    expires: u64,
+    reserved: u64,
+) -> bool {
+    if g.closed
+        || g.pending != None
+        || scope.context != g.scope.context
+        || scope.conn_gen != g.scope.conn_gen
+        || scope.reservation_id == g.scope.reservation_id
+        || scope.path_gen < g.scope.path_gen
+        || scope.grant_epoch < g.scope.grant_epoch
+        || first_send >= expires {
+        return false
+    }
+    if scope.grant_epoch == g.scope.grant_epoch && expires > g.expires {
+        return false
+    }
+    g.last = order.max(g.last, first_send)
+    g.scope = scope
+    g.leg = leg
+    g.expires = expires
+    g.remaining = reserved
+    true
+}
+
+pub fn pending(g: Guard) -> Option[WriteAdmitted] {
+    g.pending
+}
+
+pub fn shutdown(mut g: Guard, session_id: u64, conn_gen: u64) -> Option[ShutdownBegun] {
+    if g.closed || conn_gen != g.scope.conn_gen {
+        return None
+    }
+    g.closed = true
+    Some(ShutdownBegun(
+        session_id,
+        conn_gen,
+        pending_admitted: if g.pending == None {
+            0
+        } else {
+            1
+        },
+    ))
+}
+
+pub fn finish(mut g: Guard, intent: u64, admission: u64) -> Option[SendResult] {
+    let Some(a) = g.pending else {
+        return None
+    }
+    if intent != a.intent || admission != a.id {
+        return None
+    }
+    g.pending = None
+    Some(SendResult(intent, admission: Some(admission)))
+}
+
+pub const BATCH: u64 = 64
+
+/// UDP accepts an ordered prefix of whole datagrams. Failed I/O is distinct from
+/// refusal before admission. A batch cannot span two destinations.
+pub fn wire_write(
+    a: WriteAdmitted,
+    leg: Addr,
+    packets: List[UdpTx],
+    count: Result[u64, NetError],
+) -> LegWrite {
+    let n = match count {
+        Ok(k) => k,
+        Error(_) => 0
+    }
+    let mut written = 0u64
+    for i in 0u64 .. order.min(n, list.len(packets)) {
+        let UdpTx(len: size, ..) = packets[i]
+        written += size
+    }
+    let outcome: Outcome = match count {
+        Error(err) => Failed(err),
+        Ok(k) => if k == list.len(packets) {
+            Complete
+        } else {
+            Partial
+        },
+    }
+    LegWrite(
+        scope: a.scope,
+        admission: a.id,
+        leg,
+        attempted: a.bytes,
+        written,
+        datagrams: n,
+        outcome: take outcome,
+    )
+}
+
+/// Acquire checks current authority and excludes withdrawal until its lease drops.
+/// The boot clock is sampled after acquisition. A refusal references only
+/// the intent. Finish each admitted operation separately, even on a failed write.
+pub fn send[G](
+    mut g: Guard,
+    mut socket: UdpSocket,
+    clock: Clock,
+    current: Scope,
+    intent: u64,
+    data: Bytes,
+    packets: List[UdpTx],
+    until: Until,
+    acquire: scoped[view] fn(Scope, u64) -> Option[G] waits,
+) -> Result[LegWrite, SendResult] waits {
+    let refusal = SendResult(intent, admission: None)
+    if list.len(packets) == 0 || list.len(packets) > BATCH {
+        return Error(refusal)
+    }
+    let mut size = 0u64
+    for p in packets {
+        let UdpTx(to: to, at: at, len: len, ..) = p
+        if to != g.leg
+            || len == 0
+            || len > 65535
+            || at > list.len(data)
+            || len > list.len(data) - at {
+            return Error(refusal)
+        }
+        size += len
+    }
+    if g.closed
+        || size > g.remaining
+        || g.pending != None
+        || current != g.scope
+        || g.serial == 0xffffffffffffffff {
+        return Error(refusal)
+    }
+    let Some(take lease) = acquire(current, size) else {
+        return Error(refusal)
+    }
+    if let At(c, deadline) = until {
+        if host.mono_ns(c) >= deadline {
+            return Error(refusal)
+        }
+    }
+    let now = std.clock.boot_ns(clock)
+    if now < g.last || now >= g.expires {
+        g.closed = true
+    }
+    g.last = now
+    if g.closed {
+        return Error(refusal)
+    }
+    g.remaining -= size
+    g.serial += 1
+    let a = WriteAdmitted(id: g.serial, intent, scope: current, bytes: size, boot_time: now)
+    g.pending = Some(a)
+    let result = host.udp_send(mut socket, data, packets, until)
+    let _ = take lease
+    Ok(wire_write(a, g.leg, packets, result))
+}
+
+pub type Flush =
+    Idle(next_mono: Option[u64], next_boot: u64)
+    | WaitUntil(u64)
+    | Unsent(SendResult)
+    | Issued(LegWrite)
+
+/// Poll and issue a single paced UDP prefix. The caller owns the endpoint,
+/// current reservation, socket and clock. Re-enter with fresh scope after WaitUntil.
+pub fn flush[G](
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    mut g: Guard,
+    mut socket: UdpSocket,
+    clock: Clock,
+    current_scope: Scope,
+    intent: u64,
+    until: Until,
+    acquire: scoped[view] fn(Scope, u64) -> Option[G] waits,
+) -> Result[Flush, Reason] waits {
+    let now = host.mono_ns(clock)
+    let batch = poll(mut d, mut ep, std.clock.boot_ns(clock), now)?
+    let mut packets: List[UdpTx] = list.with_capacity(BATCH)
+    for packet in batch.packets {
+        if let Transmit(to: to, at: at, len: len, ecn: ecn, send_at: send_at) = packet {
+            if send_at > now {
+                if list.len(packets) == 0 {
+                    committed(mut d, mut ep, now, 0)?
+                    return Ok(WaitUntil(send_at))
+                }
+                break
+            }
+            if to != g.leg {
+                break
+            }
+            list.push(mut packets, UdpTx(to, at, len, ecn, dscp: 0))
+        }
+    }
+    if d.staged == 0 {
+        committed(mut d, mut ep, now, 0)?
+        return Ok(Idle(next_mono: batch.next_mono, next_boot: batch.next_boot))
+    }
+    let mut matching = false
+    for p in quic.paths(ep, d.handle) {
+        if p.peer == g.leg && p.id == current_scope.path_id && !p.closing {
+            matching = true
+        }
+    }
+    let direct = match approved(d.approval, g.leg) {
+        Some(c) => c.carrier == Direct,
+        None => false,
+    }
+    if !direct
+        || !matching
+        || current_scope.context != d.approval.context
+        || current_scope.conn_gen != d.generation
+        || current_scope.path_gen != d.path_gen
+        || g.expires > d.approval.expires {
+        committed(mut d, mut ep, now, 0)?
+        return Ok(Unsent(SendResult(intent, admission: None)))
+    }
+    g.last = order.max(g.last, d.last)
+    match send(
+        mut g,
+        mut socket,
+        clock,
+        current_scope,
+        intent,
+        batch.data,
+        packets,
+        until,
+        acquire,
+    ) {
+        Error(refused) => {
+            committed(mut d, mut ep, now, 0)?
+            Ok(Unsent(refused))
+        },
+        Ok(take written) => {
+            committed(mut d, mut ep, host.mono_ns(clock), written.datagrams)?
+            Ok(Issued(take written))
+        },
+    }
+}

@@ -1,0 +1,18 @@
+# Path driver
+
+Give each ordered peer pair, policy and carrier profile its own QUIC endpoint, dial counter and serialized writer. QUIC 1.4 reports packets for a whole endpoint without a connection handle. A shared endpoint cannot safely attribute those packets. The caller owns sockets, grants, authentication, confirmation and quota. The driver has no discovery or service defaults.
+
+## Driving a connection
+
+1. Call `start` before dialing. A new attempt supersedes the pending generation. Cancel a retired attempt. After QUIC connects, `bind` consumes that generation and compares the proven raw peer key and handshake address with the approved contact set. Use absolute boot nanoseconds for first send and exclusive expiry. The authority owner computes the earlier of the original confirmation deadline and any use deadline, refusing overflow. Never recompute that deadline on retry.
+2. Feed `receive` ticks and inbound packets. Pass separate boot and monotonic readings. Only the latter drives QUIC timers. Pass newly acknowledged, profile-sized delivery to `progress`. Healthy promotion needs three distinct observations, a second, two RTTs and a gain after switching cost. A stalled extra path is abandoned after switching so QUIC can move unacknowledged bytes. A socket write or a successful small probe cannot stand in for delivery.
+3. For direct UDP use `flush`. Honor a pacing deadline before reentering with current scope. For other carriers pair each `poll` with `committed` for exactly the accepted prefix. Recheck permissions for every leg at issue. A virtual transit address is never a direct UDP destination. Use separate endpoints for restricted and unrestricted streams, since QUIC chooses routes per connection. Never submit the same application effect again on loss.
+4. Call `retire` for withdrawal. Observe `active` for the terminal generation. A fresh session requires fresh approval. Transport liveness and probe trust never renew a grant.
+
+The NAT API takes authenticated negotiated parameters. QUIC 1.4 has no wire offer for that extension. A caller without both offers must leave traversal disabled. The dialer passes approved local and remote addresses to `begin_round`, uses fresh challenge values with `probe` and passes matching responses to `response`. QUIC independently validates the new path.
+
+## Observations
+
+Use one guard per connection generation. `install` rotates to an independently funded reservation without resetting the admission serial. The reservation owner excludes reuse. `acquire` rechecks the full current binding and budget and holds a lease against withdrawal through the syscall. Returning None refuses before admission. The guard samples boot time after acquisition. Read `pending` before `finish` to retain the admission record. Correlate serials within their context and connection generation. A failed or partial write has an independent `LegWrite`. Missing completion is ambiguous and remains charged. `shutdown` fences every session on that generation before draining. The nomination records define correlation only.
+
+For `evidence`, the caller binds request and context aliases immutably to the full command, ordered peers and incarnations, profile, revisions and local boot. Supply ordered directed leg keys and measured dependencies, including shared failure domains. Keep bootstrap and established use separate. Use only a comparable boot clock. Missing or partial coverage is unknown. A missing measurement is unknown price. The consumer joins capacity, service and demand data and checks the original command and sampling window.

@@ -1,0 +1,202 @@
+fn scope() -> path_driver.Scope {
+    path_driver.Scope(
+        context: 1,
+        path_id: 0,
+        leg_id: 2,
+        grant_epoch: 7,
+        purpose: 3,
+        transfer_id: 4,
+        session_id: 5,
+        path_gen: 1,
+        conn_gen: 6,
+        reservation_id: 8,
+    )
+}
+
+@test
+fn final_guard_and_shutdown(n: Net, clock: Clock) waits {
+    let opts = UdpOptions(
+        slots: 4,
+        slot_bytes: 1536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    let (take bound, addr) = result.unwrap(host.udp_bind(n, std.net.localhost(0), opts))
+    let mut receiver = take bound
+    let mut socket = result.unwrap(host.udp_open(n, false, opts))
+    let now = std.clock.boot_ns(clock)
+    let mut guard = path_driver.guard(scope(), addr, now, now + 10000000000, 8)
+    let packets: List[UdpTx] = [UdpTx(to: addr, at: 0, len: 4, ecn: 0, dscp: 0)]
+    let mut stale = scope()
+    stale.reservation_id += 1
+    let until = At(clock, host.mono_ns(clock) + 2000000000)
+    let acquire: scoped[view] fn(
+        path_driver.Scope,
+        u64,
+    ) -> Option[()] waits = scoped fn(s: path_driver.Scope, size: u64) -> Option[()] waits {
+        if s == scope() && size == 4 {
+            Some(())
+        } else {
+            None
+        }
+    }
+    let withdrawn: scoped[view] fn(
+        path_driver.Scope,
+        u64,
+    ) -> Option[()] waits = scoped fn(_s: path_driver.Scope, _bytes: u64) -> Option[()] waits {
+        None
+    }
+    let Error(
+        _,
+    ) = path_driver.send(
+        mut guard,
+        mut socket,
+        clock,
+        scope(),
+        9,
+        b"gone",
+        packets,
+        until,
+        withdrawn,
+    ) else {
+        fail("withdrawal missed at issue")
+    }
+    let Error(
+        _,
+    ) = path_driver.send(
+        mut guard,
+        mut socket,
+        clock,
+        stale,
+        1,
+        b"nope",
+        packets,
+        until,
+        acquire,
+    ) else {
+        fail("stale reservation reached the socket")
+    }
+    assert(path_driver.pending(guard) == None)
+    let mut expired = path_driver.guard(scope(), addr, now, now, 4)
+    let Error(
+        refused,
+    ) = path_driver.send(
+        mut expired,
+        mut socket,
+        clock,
+        scope(),
+        2,
+        b"late",
+        packets,
+        until,
+        acquire,
+    ) else {
+        fail("expired guard")
+    }
+    assert(refused.admission == None && refused.intent == 2)
+    let mut short = path_driver.guard(scope(), addr, now, now + 10000000000, 3)
+    let Error(
+        _,
+    ) = path_driver.send(
+        mut short,
+        mut socket,
+        clock,
+        scope(),
+        3,
+        b"over",
+        packets,
+        until,
+        acquire,
+    ) else {
+        fail("exceeded reservation")
+    }
+    let denied: List[UdpTx] = [UdpTx(to: addr, at: 0, len: 4, ecn: 0, dscp: 46)]
+    let failed = result
+        .unwrap(path_driver.send(
+        mut guard,
+        mut socket,
+        clock,
+        scope(),
+        1,
+        b"fail",
+        denied,
+        until,
+        acquire,
+    ))
+    let Failed(Denied) = failed.outcome else {
+        fail("missing OS boundary failure")
+    }
+    assert(failed.written == 0 && failed.attempted == 4)
+    let _ = option.unwrap(path_driver.finish(mut guard, 1, failed.admission))
+    let sent = result
+        .unwrap(path_driver.send(
+        mut guard,
+        mut socket,
+        clock,
+        scope(),
+        2,
+        b"once",
+        packets,
+        until,
+        acquire,
+    ))
+    let mut buf: Bytes = list.with_capacity(1280)
+    let mut rx: List[UdpPacket] = list.with_capacity(4)
+    let _ = result.unwrap(host.udp_recv(mut receiver, mut buf, mut rx, until))
+    assert(buf == b"once")
+    assert(sent.written == 4)
+    let Complete = sent.outcome else {
+        fail("short write")
+    }
+    let admitted = option.unwrap(path_driver.pending(guard))
+    assert(admitted.bytes == 4 && admitted.scope == scope() && admitted.boot_time >= now)
+    assert(sent.admission == admitted.id && admitted.id != failed.admission)
+    assert(path_driver.shutdown(mut guard, 5, 7) == None)
+    assert(option.unwrap(path_driver.shutdown(mut guard, 99, 6)).pending_admitted == 1)
+    assert(path_driver.finish(mut guard, 1, admitted.id) == None)
+    assert(
+        option.unwrap(path_driver.finish(mut guard, 2, admitted.id)).admission == Some(admitted.id),
+    )
+    assert(path_driver.finish(mut guard, 2, admitted.id) == None)
+    let mut replacement = scope()
+    replacement.session_id += 1
+    replacement.reservation_id += 1
+    assert(!path_driver.install(mut guard, replacement, addr, now, now + 10000000000, 4))
+    let Error(
+        _,
+    ) = path_driver.send(
+        mut guard,
+        mut socket,
+        clock,
+        scope(),
+        3,
+        b"late",
+        packets,
+        until,
+        acquire,
+    ) else {
+        fail("same-generation write after shutdown")
+    }
+    assert(path_driver.pending(guard) == None)
+}
+
+@test
+fn ordered_partial_and_failed_writes() {
+    let to = std.net.localhost(1234)
+    let packets: List[
+        UdpTx,
+    ] = [UdpTx(to, at: 0, len: 7, ecn: 0, dscp: 0), UdpTx(to, at: 7, len: 3, ecn: 0, dscp: 0)]
+    let a = path_driver.WriteAdmitted(id: 1, intent: 2, scope: scope(), bytes: 10, boot_time: 11)
+    let partial = path_driver.wire_write(a, to, packets, Ok(1))
+    assert(partial.written == 7 && partial.attempted == 10)
+    let Partial = partial.outcome else {
+        fail("missed short write")
+    }
+    let failed = path_driver.wire_write(a, to, packets, Error(Denied))
+    assert(failed.written == 0)
+    let Failed(Denied) = failed.outcome else {
+        fail("lost failure class")
+    }
+}

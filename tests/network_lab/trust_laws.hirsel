@@ -1,0 +1,61 @@
+const A: Addr = std.net.localhost(4101)
+
+const B: Addr = std.net.localhost(4102)
+
+const NOW: u64 = 7200000000000
+
+const HOUR: u64 = 3600000000000
+
+const GOOD: u64 = 50000000
+
+const BAD: u64 = 100000000
+
+@test
+fn disco_ping_timeout() {
+    for relay in [true, false] {
+        let cases: List[
+            (Addr, u64, bool),
+        ] = [(A, NOW - HOUR, true), (A, NOW + HOUR, false), (B, NOW - HOUR, false)]
+        for (to, until, clear) in cases {
+            let best = path_driver.Observation(addr: A, relay: relay, rtt: GOOD, until: until)
+            let mut probe = path_driver.discovery(Some(best))
+            assert(path_driver.ping(mut probe, 4, to, relay, NOW - BAD))
+            assert(path_driver.timed_out(mut probe, 4, NOW))
+            assert(!path_driver.pong(mut probe, 4, to, NOW, HOUR))
+            if clear {
+                assert(path_driver.best(probe) == None)
+            } else {
+                assert(path_driver.best(probe) == Some(best))
+            }
+        }
+    }
+}
+
+@test
+fn handle_pong_conn_locked() {
+    let cases: List[
+        (u64, u64, Addr, u64, bool, Addr),
+    ] = [
+        (BAD, NOW + HOUR, B, GOOD, false, B),
+        (GOOD, NOW + HOUR, B, BAD, false, A),
+        (GOOD, NOW - HOUR, B, BAD, false, B),
+        (BAD, NOW - HOUR, A, GOOD, false, A),
+        (BAD, NOW - HOUR, B, GOOD, true, A),
+        (BAD, NOW - HOUR, B, GOOD, false, B),
+    ]
+    for (old, until, from, latency, derp, expected) in cases {
+        let prior = path_driver.Observation(addr: A, relay: false, rtt: old, until: until)
+        let mut probe = path_driver.discovery(Some(prior))
+        assert(path_driver.ping(mut probe, 9, from, derp, NOW - latency))
+        assert(!path_driver.pong(mut probe, 8, from, NOW, HOUR))
+        assert(path_driver.pong(mut probe, 9, from, NOW, HOUR))
+        assert(!path_driver.pong(mut probe, 9, from, NOW, HOUR))
+        let chosen = option.unwrap(path_driver.best(probe))
+        assert(chosen.addr == expected)
+        if derp || expected != from {
+            assert(chosen == prior)
+        } else {
+            assert(chosen.rtt == latency && chosen.until == NOW + HOUR)
+        }
+    }
+}
