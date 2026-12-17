@@ -1,0 +1,435 @@
+/// One authenticated Wire session per client-initiated bidirectional stream.
+/// The opening is two little-endian u16 lengths, pairing and Authorization bytes.
+/// The receiver sends one status byte before any Wire frames.
+pub const ALPN: String = "hirsel-wire/1"
+
+pub type Dial = (Bytes, Bytes, u64, std.wsock.Dial)
+
+pub type Selection = (Bytes, Bytes)
+
+pub type Wake = (Bytes, Option[Selection])
+
+pub type Current[A] = fn(A, Bytes, Bytes, Bytes) -> Option[Selection] waits
+
+pub type RouteClass: key + send = Direct | Relayed
+
+/// Locally approved paths. Relay addresses are the endpoint's peer-specific virtual routes.
+pub type Routes {
+    direct: List[Addr],
+    relay: Option[Addr]
+}
+
+pub type Refusal = WrongEndpoint | UnapprovedPath | Malformed | Denied | Expired | Lost | Busy
+
+pub type Opening: send {
+    verified_key: Bytes,
+    pairing: Bytes,
+    selection: Selection,
+    path: RouteClass,
+    dial: std.wsock.Dial
+}
+
+type Lane {
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    local: Bytes,
+    peer: Bytes,
+    outgoing: Bytes,
+    sent: u64,
+    incoming: Bytes,
+    fin_in: bool,
+    fin_out: bool
+}
+
+type Pipe {
+    to: Option[Client[Bytes]],
+    from: Inbox[Bytes]
+}
+
+pub opaque type Outgoing {
+    lane: Lane,
+    opening: Option[std.wsock.Dial],
+    due: u64,
+    pipe: Option[Pipe]
+}
+
+pub opaque type Incoming {
+    lane: Lane,
+    due: u64,
+    pairing: Bytes,
+    field: Bytes,
+    selection: Option[Selection],
+    pending: Option[(Inbox[std.wsock.Accepted], Inbox[Bytes])],
+    pipe: Option[Pipe]
+}
+
+pub fn dials(cap: u64) -> Result[(Client[Dial], Inbox[Dial]), Capacity] {
+    conn.new(cap, bytes int.saturating_mul(cap, iroh.ID_BYTES + 2 * std.wsock.DIAL_CREDENTIAL_MAX))
+}
+
+fn path(
+    e: iroh.Endpoint,
+    c: quic.ConnectionHandle,
+    approved: Routes,
+) -> Result[RouteClass, Refusal] {
+    let Some(addr) = iroh.route(e, c) else {
+        return Error(WrongEndpoint)
+    }
+    match (list.contains(approved.direct, addr), approved.relay == Some(addr)) {
+        (true, false) => Ok(Direct),
+        (false, true) => Ok(Relayed),
+        _ => Error(UnapprovedPath),
+    }
+}
+
+fn lane(e: iroh.Endpoint, c: quic.ConnectionHandle, s: quic.StreamId, take peer: Bytes) -> Lane {
+    Lane(
+        c,
+        s,
+        local: iroh.id(e),
+        peer: take peer,
+        outgoing: list.new(),
+        sent: 0,
+        incoming: list.new(),
+        fin_in: false,
+        fin_out: false,
+    )
+}
+
+fn live(e: iroh.Endpoint, l: Lane, approved: Routes) -> Result[RouteClass, Refusal] {
+    if iroh.alpn(e) != ALPN || iroh.id(e) != l.local || iroh.peer(e, l.c) != Some(clone(l.peer)) {
+        return Error(WrongEndpoint)
+    }
+    path(e, l.c, approved)
+}
+
+fn abort(mut e: iroh.Endpoint, l: Lane) {
+    if iroh.id(e) == l.local && iroh.peer(e, l.c) == Some(clone(l.peer)) {
+        let _ = iroh.stop(mut e, l.c, l.s, iroh.REFUSED)
+        let _ = iroh.reset(mut e, l.c, l.s, iroh.REFUSED)
+    }
+}
+
+fn valid(pairing: Bytes, field: Bytes) -> bool {
+    list.len(pairing) > 0
+        && list.len(pairing) <= std.wsock.DIAL_CREDENTIAL_MAX
+        && list.len(field) <= std.wsock.DIAL_CREDENTIAL_MAX
+        && (list.len(field) == 0 || std.http1.valid_field(b"authorization", field))
+}
+
+pub fn begin(
+    mut e: iroh.Endpoint,
+    c: quic.ConnectionHandle,
+    approved: Routes,
+    now: u64,
+    take request: Dial,
+) -> Result[Outgoing, Refusal] {
+    let (take pinned, pairing, due, take dial) = take request
+    if iroh.alpn(e) != ALPN
+        || iroh.inbound(e, c) != Some(false)
+        || iroh.peer(e, c) != Some(clone(pinned)) {
+        let _ = std.wsock.try_refuse(take dial, 403)
+        return Error(WrongEndpoint)
+    }
+    if now >= due || !valid(pairing, dial.credential) {
+        let _ = std.wsock.try_refuse(take dial, 403)
+        return Error(
+            if now >= due {
+                Expired
+            } else {
+                Malformed
+            },
+        )
+    }
+    if let Error(why) = path(e, c, approved) {
+        let _ = std.wsock.try_refuse(take dial, 403)
+        return Error(why)
+    }
+    let Ok(s) = iroh.open(mut e, c, true) else {
+        let _ = std.wsock.try_refuse(take dial, 503)
+        return Error(Busy)
+    }
+    let mut l = lane(e, c, s, take pinned)
+    let n: u16 = int.narrow(list.len(pairing))
+    let m: u16 = int.narrow(list.len(dial.credential))
+    list.put_word_le(mut l.outgoing, n)
+    list.put_word_le(mut l.outgoing, m)
+    list.append(mut l.outgoing, pairing)
+    list.append(mut l.outgoing, dial.credential)
+    Ok(Outgoing(lane: take l, opening: Some(take dial), due, pipe: None))
+}
+
+pub fn incoming(
+    e: iroh.Endpoint,
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    due: u64,
+) -> Result[Incoming, Refusal] {
+    let StreamId(id) = s
+    if iroh.alpn(e) != ALPN || iroh.inbound(e, c) != Some(true) || id & 3 != 0 {
+        return Error(WrongEndpoint)
+    }
+    let key = iroh.peer(e, c) ?=> |_| WrongEndpoint
+    Ok(Incoming(
+        lane: lane(e, c, s, take key),
+        due,
+        pairing: list.new(),
+        field: list.new(),
+        selection: None,
+        pending: None,
+        pipe: None,
+    ))
+}
+
+fn flush(mut e: iroh.Endpoint, mut l: Lane) -> Result[bool, Refusal] {
+    let n = list.len(l.outgoing)
+    if l.sent < n {
+        l.sent += iroh.write(mut e, l.c, l.s, list.slice(l.outgoing, l.sent, n), false) ?=> |_| Lost
+        if l.sent < n {
+            return Ok(false)
+        }
+        list.clear(mut l.outgoing)
+        l.sent = 0
+    }
+    Ok(true)
+}
+
+fn fill(mut e: iroh.Endpoint, mut l: Lane, want: u64) -> Result[bool, Refusal] {
+    if list.len(l.incoming) < want {
+        let mut next: Bytes = list.with_capacity(want - list.len(l.incoming))
+        l.fin_in = match iroh.read(mut e, l.c, l.s, mut next) {
+            Ok(fin) => fin,
+            Error(Quic(StreamReset(code))) if code == iroh.REFUSED => return Error(Denied),
+            Error(_) => return Error(Lost),
+        }
+        list.append(mut l.incoming, next)
+    }
+    if l.fin_in || list.len(l.incoming) > want {
+        return Error(Malformed)
+    }
+    Ok(list.len(l.incoming) == want)
+}
+
+fn exchange(mut e: iroh.Endpoint, mut l: Lane, mut pipe: Pipe) -> Result[bool, Refusal] {
+    if list.len(l.incoming) == 0 && !l.fin_in {
+        l.incoming = list.with_capacity(std.wsock.LOCAL_CHUNK)
+        l.fin_in = iroh.read(mut e, l.c, l.s, mut l.incoming) ?=> |_| Lost
+    }
+    if list.len(l.incoming) > 0 {
+        let Some(to) = pipe.to else {
+            return Error(Lost)
+        }
+        match conn.try_send(to, replace(mut l.incoming, list.new())) {
+            Ok(()) => (),
+            Error(Full(take held)) => {
+                l.incoming = take held
+            },
+            Error(Closed(_)) => return Error(Lost),
+        }
+    }
+    if l.fin_in && list.len(l.incoming) == 0 {
+        pipe.to = None
+    }
+    if !l.fin_out && flush(mut e, mut l)? {
+        match conn.try_receive(pipe.from) {
+            Ok(take next) => {
+                l.outgoing = take next
+                let _ = flush(mut e, mut l)?
+            },
+            Error(Closed) => {
+                let _ = iroh.write(mut e, l.c, l.s, b"", true) ?=> |_| Lost
+                l.fin_out = true
+            },
+            Error(Empty) => (),
+            Error(Capacity(_)) => return Error(Busy),
+        }
+    }
+    Ok(l.fin_in && list.len(l.incoming) == 0 && l.fin_out)
+}
+
+fn poll_out(
+    mut e: iroh.Endpoint,
+    mut x: Outgoing,
+    approved: Routes,
+    now: u64,
+) -> Result[bool, Refusal] {
+    let _ = live(e, x.lane, approved)?
+    if let Some(mut pipe) = x.pipe {
+        return exchange(mut e, mut x.lane, mut pipe)
+    }
+    if now >= x.due {
+        return Error(Expired)
+    }
+    if !flush(mut e, mut x.lane)? || !fill(mut e, mut x.lane, 1)? {
+        return Ok(false)
+    }
+    if x.lane.incoming[0] != 1 {
+        return Error(Denied)
+    }
+    list.clear(mut x.lane.incoming)
+    let (
+        to,
+        inbox,
+    ) = std.wsock.local_conn(std.wsock.defaults(std.http_origin.native_origin())) ?=> |_| Busy
+    let Some(take dial) = replace(mut x.opening, None) else {
+        return Error(Lost)
+    }
+    let std.wsock.Dial(back: take back, accept: take accept, ..) = take dial
+    if let Error(_) = conn.try_send(accept, std.wsock.Accepted(code: 101, to: take to)) {
+        return Error(Lost)
+    }
+    x.pipe = Some(Pipe(to: Some(take back), from: take inbox))
+    Ok(false)
+}
+
+/// Drive once after endpoint events. True or an error retires this stream.
+pub fn outgoing_step(
+    mut e: iroh.Endpoint,
+    mut x: Outgoing,
+    approved: Routes,
+    now: u64,
+) -> Result[bool, Refusal] {
+    match poll_out(mut e, mut x, approved, now) {
+        Error(why) => {
+            if let Some(take dial) = replace(mut x.opening, None) {
+                let code: u16 = match why {
+                    Expired => 408,
+                    Busy => 503,
+                    _ => 403,
+                }
+                let _ = std.wsock.try_refuse(take dial, code)
+            }
+            x.pipe = None
+            abort(mut e, x.lane)
+            Error(why)
+        },
+        Ok(done) => {
+            if done {
+                x.pipe = None
+            }
+            Ok(done)
+        },
+    }
+}
+
+fn receive_open(mut e: iroh.Endpoint, mut x: Incoming) -> Result[bool, Refusal] {
+    if list.len(x.lane.incoming) < 4 && !fill(mut e, mut x.lane, 4)? {
+        return Ok(false)
+    }
+    let pn: u16 = list.word_le(x.lane.incoming, 0)
+    let cn: u16 = list.word_le(x.lane.incoming, 2)
+    let p: u64 = int.widen(pn)
+    let n: u64 = int.widen(cn)
+    if p == 0 || p > std.wsock.DIAL_CREDENTIAL_MAX || n > std.wsock.DIAL_CREDENTIAL_MAX {
+        return Error(Malformed)
+    }
+    if !fill(mut e, mut x.lane, 4 + p + n)? {
+        return Ok(false)
+    }
+    x.pairing = clone(list.slice(x.lane.incoming, 4, 4 + p))
+    x.field = clone(list.slice(x.lane.incoming, 4 + p, 4 + p + n))
+    list.clear(mut x.lane.incoming)
+    if !valid(x.pairing, x.field) {
+        return Error(Malformed)
+    }
+    Ok(true)
+}
+
+pub fn matches_wake(x: Incoming, hint: Wake) -> bool {
+    x.pairing == hint.0 && (hint.1 == None || hint.1 == x.selection)
+}
+
+pub type Step = Pending | Offer(Opening) | Finished
+
+fn poll_in[A](
+    mut e: iroh.Endpoint,
+    mut x: Incoming,
+    approved: Routes,
+    now: u64,
+    owner: A,
+    current: Current[A],
+) -> Result[Step, Refusal] waits {
+    let kind = live(e, x.lane, approved)?
+    if option.is_none(x.pipe) && now >= x.due {
+        return Error(Expired)
+    }
+    if option.is_none(x.selection) && !receive_open(mut e, mut x)? {
+        return Ok(Pending)
+    }
+    let selection = (current)(owner, x.lane.peer, x.pairing, x.field) ?=> |_| Denied
+    if list.len(selection.0) == 0 || list.len(selection.1) != 32 {
+        return Error(Denied)
+    }
+    if let Some(bound) = x.selection {
+        if selection != bound {
+            return Error(Denied)
+        }
+    } else {
+        let (
+            back,
+            input,
+        ) = std.wsock.local_conn(std.wsock.defaults(std.http_origin.native_origin())) ?=> |_| Busy
+        let made: Result[
+            (Client[std.wsock.Accepted], Inbox[std.wsock.Accepted]),
+            Capacity,
+        ] = conn.new(1u64, bytes 0u64)
+        let (accept, answers) = made ?=> |_| Busy
+        x.pending = Some((take answers, take input))
+        x.selection = Some(clone(selection))
+        let dial = std.wsock.Dial(back: take back, accept: take accept, credential: clone(x.field))
+        return Ok(Offer(Opening(
+            verified_key: clone(x.lane.peer),
+            pairing: clone(x.pairing),
+            selection: take selection,
+            path: kind,
+            dial: take dial,
+        )))
+    }
+    if let Some((take answers, take input)) = replace(mut x.pending, None) {
+        match conn.try_receive(answers) {
+            Ok(std.wsock.Accepted(code: 101, to: take to)) => {
+                x.pipe = Some(Pipe(to: Some(take to), from: take input))
+                list.push(mut x.lane.outgoing, 1u8)
+            },
+            Error(Empty) => {
+                x.pending = Some((take answers, take input))
+                return Ok(Pending)
+            },
+            _ => return Error(Denied),
+        }
+    }
+    if let Some(mut pipe) = x.pipe {
+        if exchange(mut e, mut x.lane, mut pipe)? {
+            return Ok(Finished)
+        }
+        return Ok(Pending)
+    }
+    Error(Lost)
+}
+
+/// Drive on transport events, local readiness and matching wakes. The owner must
+/// independently authorize each operation at dispatch, including queued operations.
+pub fn incoming_step[A](
+    mut e: iroh.Endpoint,
+    mut x: Incoming,
+    approved: Routes,
+    now: u64,
+    owner: A,
+    current: Current[A],
+) -> Result[Step, Refusal] waits {
+    match poll_in(mut e, mut x, approved, now, owner, current) {
+        Error(why) => {
+            x.pending = None
+            x.pipe = None
+            x.due = 0
+            abort(mut e, x.lane)
+            Error(why)
+        },
+        Ok(Finished) => {
+            x.pipe = None
+            x.due = 0
+            Ok(Finished)
+        },
+        Ok(take step) => Ok(take step),
+    }
+}

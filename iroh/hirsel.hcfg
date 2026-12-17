@@ -9,6 +9,7 @@ pkg_v1.Package(
         ("endpoint.hirsel", "iroh"),
         ("gate.hirsel", "iroh"),
         ("wire.hirsel", "iroh"),
+        ("edge.hirsel", "edge"),
         ("echo.hirsel", "iroh"),
         ("block.hirsel", "iroh"),
         ("socket.hirsel", "iroh"),
@@ -31,6 +32,7 @@ pkg_v1.Package(
         sources: [
             ("harness.hirsel", "laws"),
             ("admission_laws.hirsel", "laws"),
+            ("edge_laws.hirsel", "laws"),
             ("echo_laws.hirsel", "laws"),
             ("block_laws.hirsel", "laws"),
             ("socket_laws.hirsel", "laws"),

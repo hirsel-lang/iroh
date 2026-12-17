@@ -1,0 +1,431 @@
+fn edge_routes(addr: Addr) -> edge.Routes {
+    edge.Routes(direct: [addr], relay: None)
+}
+
+fn edge_hub(r: Random, sk: Secret, pk: Bytes, other: Secret, id: Bytes) -> Hub {
+    let mut h = hub(result.unwrap(iroh.from_key(r, edge.ALPN, secret.share(sk), pk)), 4500)
+    let service = result.unwrap(iroh.from_key(r, edge.ALPN, secret.share(other), id))
+    let _ = join(mut h, take service, 4501)
+    let _ = join(mut h, result.unwrap(iroh.create(r, edge.ALPN)), 4502)
+    for i in 0u64 .. 2 {
+        let remote = iroh.id(h.peers[i].e)
+        result.unwrap(iroh.allow(mut h.e, remote))
+        let _ = result.unwrap(iroh.dial(mut h.peers[i].e, h.now, h.addr, pk))
+    }
+    for _ in 0u64 .. 1000 {
+        round(mut h)
+        if option.is_some(connected_handle(h.peers[0].events))
+            && option.is_some(connected_handle(h.peers[1].events)) {
+            return take h
+        }
+    }
+    fail("peer authentication did not finish")
+}
+
+fn edge_dial(
+    pin: Bytes,
+    pairing: Bytes,
+    field: Bytes,
+) -> (edge.Dial, Inbox[std.wsock.Accepted], Inbox[Bytes]) {
+    let (
+        back,
+        input,
+    ) = result.unwrap(std.wsock.local_conn(std.wsock.defaults(std.http_origin.native_origin())))
+    let (
+        accept,
+        answers,
+    ): (Client[std.wsock.Accepted], Inbox[std.wsock.Accepted]) = result.unwrap(conn.new(1, bytes 0))
+    let dial = std.wsock.Dial(back: take back, accept: take accept, credential: clone(field))
+    ((clone(pin), clone(pairing), int.U64_MAX, take dial), take answers, take input)
+}
+
+@test
+fn edge_requires_pin_pairing_and_approved_path(r: Random) {
+    let (sk, pk) = key(r, "sign(ed25519) tls_serve")
+    let (other, id) = key(r, "sign(ed25519) tls_serve")
+    let mut h = edge_hub(r, sk, pk, other, id)
+    let c = option.unwrap(connected_handle(h.peers[0].events))
+    let (take bad, replies, _) = edge_dial(id, b"p", b"x")
+    let Error(
+        WrongEndpoint,
+    ) = edge.begin(mut h.peers[0].e, c, edge_routes(h.addr), h.now, take bad) else {
+        fail("wrong endpoint accepted")
+    }
+    assert(result.unwrap(conn.try_receive(replies)).code == 403)
+    let (take missing, _, _) = edge_dial(pk, b"", b"x")
+    let Error(
+        Malformed,
+    ) = edge.begin(mut h.peers[0].e, c, edge_routes(h.addr), h.now, take missing) else {
+        fail("missing pairing accepted")
+    }
+    let (take wrong, _, _) = edge_dial(pk, b"p", b"x")
+    let unapproved = edge_routes(h.peers[1].addr)
+    let Error(
+        UnapprovedPath,
+    ) = edge.begin(mut h.peers[0].e, c, unapproved, h.now, take wrong) else {
+        fail("unapproved route accepted")
+    }
+    round(mut h)
+    for ev in h.events {
+        if let Opened(..) = ev {
+            fail("refused opening delivered a stream")
+        }
+    }
+}
+
+type Authorizations {
+    service: Bytes,
+    device: Bytes,
+    paired: bool,
+    write: bool,
+    read: bool
+}
+
+fn authorized(
+    a: Authorizations,
+    peer: Bytes,
+    pairing: Bytes,
+    field: Bytes,
+) -> Option[edge.Selection] waits {
+    if pairing == b"device" && peer == a.device && field == b"Bearer reader" {
+        return Some((clone(b"device-read"), iroh.digest(b"read")))
+    }
+    if pairing == b"service" && peer == a.service && a.paired {
+        if a.write && field == b"Bearer writer" {
+            return Some((clone(b"write"), iroh.digest(b"write")))
+        }
+        if a.read && field == b"Bearer reader" {
+            return Some((clone(b"read"), iroh.digest(b"read")))
+        }
+    }
+    None
+}
+
+type Attempt {
+    peer: u64,
+    out: edge.Outgoing,
+    server: edge.Incoming,
+    answers: Inbox[std.wsock.Accepted],
+    replies: Inbox[Bytes]
+}
+
+fn attempt(mut h: Hub, i: u64, pairing: Bytes, field: Bytes) -> Attempt {
+    let c = option.unwrap(connected_handle(h.peers[i].events))
+    let (take dial, take answers, take replies) = edge_dial(iroh.id(h.e), pairing, field)
+    let routes = edge_routes(h.addr)
+    let mut out = result.unwrap(edge.begin(mut h.peers[i].e, c, routes, h.now, take dial))
+    list.clear(mut h.events)
+    for _ in 0u64 .. 1000 {
+        assert(!result.unwrap(edge.outgoing_step(mut h.peers[i].e, mut out, routes, h.now)))
+        round(mut h)
+        for ev in h.events {
+            if let Opened(c: remote, s: stream, ..) = ev {
+                let server = result.unwrap(edge.incoming(h.e, remote, stream, int.U64_MAX))
+                return Attempt(
+                    peer: i,
+                    out: take out,
+                    server: take server,
+                    answers: take answers,
+                    replies: take replies,
+                )
+            }
+        }
+    }
+    fail("no Wire opening arrived")
+}
+
+fn poll_server(
+    mut h: Hub,
+    mut x: Attempt,
+    a: Authorizations,
+) -> Result[edge.Step, edge.Refusal] waits {
+    let routes = edge_routes(h.peers[x.peer].addr)
+    edge.incoming_step(mut h.e, mut x.server, routes, h.now, a, authorized)
+}
+
+fn poll_client(mut h: Hub, mut x: Attempt) -> Result[bool, edge.Refusal] {
+    let routes = edge_routes(h.addr)
+    edge.outgoing_step(mut h.peers[x.peer].e, mut x.out, routes, h.now)
+}
+
+fn denied_open(mut h: Hub, a: Authorizations, peer: u64, field: Bytes) waits {
+    let mut x = attempt(mut h, peer, b"service", field)
+    for _ in 0u64 .. 1000 {
+        match poll_server(mut h, mut x, a) {
+            Error(Denied) => {
+                for _ in 0u64 .. 1000 {
+                    round(mut h)
+                    if let Error(_) = poll_client(mut h, mut x) {
+                        assert(result.unwrap(conn.try_receive(x.answers)).code == 403)
+                        return
+                    }
+                }
+                fail("denial did not reach the dialer")
+            },
+            Ok(Pending) => round(mut h),
+            _ => fail("ungranted service reached the owner"),
+        }
+    }
+    fail("missing denial")
+}
+
+type Session {
+    x: Attempt,
+    to: Client[Bytes],
+    delivered: Inbox[Bytes],
+    reply: Client[Bytes]
+}
+
+fn grant(mut h: Hub, a: Authorizations, i: u64, pairing: Bytes, field: Bytes) -> Session waits {
+    let mut x = attempt(mut h, i, pairing, field)
+    for _ in 0u64 .. 1000 {
+        if let Offer(take o) = result.unwrap(poll_server(mut h, mut x, a)) {
+            assert(o.verified_key == iroh.id(h.peers[i].e) && o.pairing == pairing)
+            assert(o.path == Direct && o.dial.credential == field)
+            let edge.Opening(dial: take dial, ..) = take o
+            let std.wsock.Dial(back: take reply, accept: take accept, ..) = take dial
+            let (
+                to,
+                delivered,
+            ) = result
+                .unwrap(std.wsock.local_conn(std.wsock.defaults(std.http_origin.native_origin())))
+            result.unwrap(conn.try_send(accept, std.wsock.Accepted(code: 101, to: take to)))
+            for _ in 0u64 .. 1000 {
+                let _ = result.unwrap(poll_server(mut h, mut x, a))
+                round(mut h)
+                assert(!result.unwrap(poll_client(mut h, mut x)))
+                if let Ok(
+                    std.wsock.Accepted(code: 101, to: take send),
+                ) = conn.try_receive(x.answers) {
+                    return Session(
+                        x: take x,
+                        to: take send,
+                        delivered: take delivered,
+                        reply: take reply,
+                    )
+                }
+            }
+            fail("acceptance did not reach client")
+        }
+        round(mut h)
+    }
+    fail("valid opening was not offered")
+}
+
+fn transfer(mut h: Hub, mut s: Session, a: Authorizations, msg: Bytes) waits {
+    let mut seen = false
+    result.unwrap(conn.try_send(s.to, clone(msg)))
+    for _ in 0u64 .. 1000 {
+        assert(!result.unwrap(poll_client(mut h, mut s.x)))
+        round(mut h)
+        let _ = result.unwrap(poll_server(mut h, mut s.x, a))
+        if let Ok(got) = conn.try_receive(s.delivered) {
+            assert(!seen && got == msg)
+            seen = true
+            result.unwrap(conn.try_send(s.reply, clone(b"recorded")))
+        }
+        if let Ok(receipt) = conn.try_receive(s.x.replies) {
+            assert(seen && receipt == b"recorded")
+            return
+        }
+    }
+    fail("missing authorized exchange")
+}
+
+fn withdrawn(mut h: Hub, mut s: Session) {
+    let Error(Closed) = conn.try_receive(s.delivered) else {
+        fail("withdrawal delivered queued work or retained its stream")
+    }
+    for _ in 0u64 .. 1000 {
+        round(mut h)
+        if let Error(Lost) = poll_client(mut h, mut s.x) {
+            let Error(Closed) = conn.try_receive(s.x.replies) else {
+                fail("withdrawal retained the reply channel")
+            }
+            let Error(Closed(_)) = conn.try_send(s.to, clone(b"late")) else {
+                fail("withdrawal retained the request channel")
+            }
+            return
+        }
+    }
+    fail("withdrawal did not reach the live client")
+}
+
+@test
+fn revoked_pairing_fences_queued_data_and_reopen_after_restart(r: Random) waits {
+    let (sk, pk) = key(r, "sign(ed25519) tls_serve")
+    let (other, id) = key(r, "sign(ed25519) tls_serve")
+    let mut h = edge_hub(r, sk, pk, other, id)
+    let mut a = Authorizations(
+        service: clone(id),
+        device: iroh.id(h.peers[1].e),
+        paired: true,
+        read: false,
+        write: false,
+    )
+    denied_open(mut h, a, 0, b"Bearer writer")
+    a.write = true
+    a.read = true
+    denied_open(mut h, a, 1, b"Bearer reader")
+    let mut writer = grant(mut h, a, 0, b"service", b"Bearer writer")
+    let mut reader = grant(mut h, a, 0, b"service", b"Bearer reader")
+    let mut device = grant(mut h, a, 1, b"device", b"Bearer reader")
+    transfer(mut h, mut writer, a, b"commit")
+    transfer(mut h, mut reader, a, b"before")
+    let hint: edge.Wake = (b"service", Some((b"read", iroh.digest(b"read"))))
+    assert(edge.matches_wake(reader.x.server, hint))
+    assert(!edge.matches_wake(writer.x.server, hint))
+    a.read = false
+    let Error(Denied) = poll_server(mut h, mut reader.x, a) else {
+        fail("revoked selection stayed live")
+    }
+    withdrawn(mut h, mut reader)
+    transfer(mut h, mut writer, a, b"surviving grant")
+    result.unwrap(conn.try_send(writer.to, clone(b"queued")))
+    assert(!result.unwrap(poll_client(mut h, mut writer.x)))
+    round(mut h)
+    a.paired = false
+    let Error(Denied) = poll_server(mut h, mut writer.x, a) else {
+        fail("late wake allowed pending data")
+    }
+    withdrawn(mut h, mut writer)
+    let all: edge.Wake = (b"service", None)
+    assert(edge.matches_wake(writer.x.server, all) && !edge.matches_wake(device.x.server, all))
+    transfer(mut h, mut device, a, b"device")
+    denied_open(mut h, a, 0, b"Bearer writer")
+    let mut fresh = edge_hub(r, sk, pk, other, id)
+    denied_open(mut fresh, a, 0, b"Bearer writer")
+}
+
+@test
+fn delayed_accept_after_withdrawal_never_opens(r: Random) waits {
+    let (sk, pk) = key(r, "sign(ed25519) tls_serve")
+    let (other, id) = key(r, "sign(ed25519) tls_serve")
+    let mut h = edge_hub(r, sk, pk, other, id)
+    let a = Authorizations(
+        service: clone(id),
+        device: iroh.id(h.peers[1].e),
+        paired: true,
+        read: false,
+        write: true,
+    )
+    delayed_accept(mut h, a, None)
+    delayed_accept(mut h, a, Some((b"reissued", iroh.digest(b"write"))))
+    delayed_accept(mut h, a, Some((b"write", iroh.digest(b"different operation"))))
+}
+
+fn changed_selection(
+    replacement: Option[edge.Selection],
+    peer: Bytes,
+    pairing: Bytes,
+    field: Bytes,
+) -> Option[edge.Selection] waits {
+    clone(replacement)
+}
+
+fn delayed_accept(mut h: Hub, a: Authorizations, replacement: Option[edge.Selection]) waits {
+    let mut x = attempt(mut h, 0, b"service", b"Bearer writer")
+    for _ in 0u64 .. 1000 {
+        if let Offer(take o) = result.unwrap(poll_server(mut h, mut x, a)) {
+            let edge.Opening(dial: take dial, ..) = take o
+            let std.wsock.Dial(back: take reply, accept: take accept, ..) = take dial
+            let (
+                to,
+                delivered,
+            ) = result
+                .unwrap(std.wsock.local_conn(std.wsock.defaults(std.http_origin.native_origin())))
+            result.unwrap(conn.try_send(reply, clone(b"late")))
+            result.unwrap(conn.try_send(accept, std.wsock.Accepted(code: 101, to: take to)))
+            let routes = edge_routes(h.peers[0].addr)
+            let Error(
+                Denied,
+            ) = edge.incoming_step(
+                mut h.e,
+                mut x.server,
+                routes,
+                h.now,
+                replacement,
+                changed_selection,
+            ) else {
+                fail("accepted a stale pending stream")
+            }
+            let Error(Closed) = conn.try_receive(delivered) else {
+                fail("owner's late answer retained the stream")
+            }
+            for _ in 0u64 .. 1000 {
+                round(mut h)
+                if let Error(_) = poll_client(mut h, mut x) {
+                    assert(result.unwrap(conn.try_receive(x.answers)).code == 403)
+                    assert(result.is_err(conn.try_receive(x.replies)))
+                    return
+                }
+            }
+            fail("pending stream did not close")
+        }
+        round(mut h)
+    }
+    fail("pending offer missing")
+}
+
+@test
+fn wire_fin_delivers_tail_then_releases_both_ends(r: Random) waits {
+    let (sk, pk) = key(r, "sign(ed25519) tls_serve")
+    let (other, id) = key(r, "sign(ed25519) tls_serve")
+    let mut h = edge_hub(r, sk, pk, other, id)
+    let a = Authorizations(
+        service: clone(id),
+        device: iroh.id(h.peers[1].e),
+        paired: true,
+        read: true,
+        write: false,
+    )
+    let Session(
+        x: take attempt,
+        to: take to,
+        delivered: take delivered,
+        reply: take reply,
+    ) = grant(mut h, a, 0, b"service", b"Bearer reader")
+    let mut x = take attempt
+    result.unwrap(conn.try_send(to, clone(b"last request")))
+    drop(take to)
+    let mut got = false
+    for _ in 0u64 .. 1000 {
+        assert(!result.unwrap(poll_client(mut h, mut x)))
+        round(mut h)
+        let Pending = result.unwrap(poll_server(mut h, mut x, a)) else {
+            fail("client FIN dropped the reply path")
+        }
+        match conn.try_receive(delivered) {
+            Ok(data) => {
+                assert(!got && data == b"last request")
+                got = true
+            },
+            Error(Closed) => break,
+            Error(Empty) => (),
+            _ => fail("unexpected receive failure"),
+        }
+    }
+    assert(got)
+    let Error(Closed) = conn.try_receive(delivered) else {
+        fail("the owner never saw EOF")
+    }
+    result.unwrap(conn.try_send(reply, clone(b"last reply")))
+    drop(take reply)
+    let mut finished = false
+    for _ in 0u64 .. 1000 {
+        if !finished {
+            if let Finished = result.unwrap(poll_server(mut h, mut x, a)) {
+                finished = true
+            }
+        }
+        round(mut h)
+        if result.unwrap(poll_client(mut h, mut x)) {
+            assert(finished && result.unwrap(conn.try_receive(x.replies)) == b"last reply")
+            let Error(Closed) = conn.try_receive(x.replies) else {
+                fail("the client never saw EOF")
+            }
+            return
+        }
+    }
+    fail("stream did not drain")
+}

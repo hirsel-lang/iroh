@@ -149,8 +149,12 @@ type Duet {
 }
 
 fn duet(n: Net, c: Clock, r: Random, hub: Fixture) -> Duet waits {
-    let mut a = node(n, c, r, hub, relay_transport.defaults())
-    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    protocol_duet(n, c, r, hub, iroh.ECHO_ALPN)
+}
+
+fn protocol_duet(n: Net, c: Clock, r: Random, hub: Fixture, alpn: String) -> Duet waits {
+    let mut a = protocol_node(n, c, r, hub, relay_transport.defaults(), alpn)
+    let mut b = protocol_node(n, c, r, hub, relay_transport.defaults(), alpn)
     result.unwrap(iroh.set_multipath(mut a.e, PATHS))
     result.unwrap(iroh.set_multipath(mut b.e, PATHS))
     result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
@@ -271,8 +275,7 @@ fn read_leg(mut d: Duet) {
     }
 }
 
-/// One combined drive of each end with the tap forwarding after each, then the stream.
-fn beat(mut d: Duet, c: Clock) waits {
+fn drive_paths(mut d: Duet, c: Clock) waits {
     let until_a = host.mono_ns(c) + SLACK
     if let Error(_) = relay_transport.drive_udp(mut d.a.t, mut d.a.e, c, mut d.a_udp, mut d.a.events, until_a) {
         fail("the dialer's combined drive failed")
@@ -284,6 +287,10 @@ fn beat(mut d: Duet, c: Clock) waits {
     }
     hop(mut d.tap, c, false)
     notice(mut d)
+}
+
+fn beat(mut d: Duet, c: Clock) waits {
+    drive_paths(mut d, c)
     write_leg(mut d)
     read_leg(mut d)
 }
@@ -513,8 +520,12 @@ fn connect_duet(mut d: Duet, c: Clock) waits {
 fn open_direct(mut d: Duet, c: Clock) waits {
     let path = result.unwrap(iroh.open_path(mut d.a.e, d.conn, d.tap.near_addr, host.mono_ns(c)))
     d.path = path
-    if !until_done(mut d, c, 10000, path_ready) {
-        fail("the direct path did not validate at both ends through the tap")
+    let deadline = host.mono_ns(c) + 10000 * MS
+    while !path_ready(d) {
+        if host.mono_ns(c) >= deadline {
+            fail("the direct path did not validate at both ends through the tap")
+        }
+        drive_paths(mut d, c)
     }
 }
 
@@ -620,5 +631,152 @@ fn relayed_or_reopened_legs_fail_continuity(n: Net, c: Clock, r: Random, tasks: 
     assert(leg_breach(d, OverDirect, m2) == Some(ThinDirect))
     check(leg_breach(d, OverRelay, m2))
     assert(continuity_breach(d) == Some(Reopened))
+    let _ = stop_relay(take hub)
+}
+
+fn current_wire(
+    peer: Bytes,
+    key: Bytes,
+    pairing: Bytes,
+    credential: Bytes,
+) -> Option[iroh.edge.Selection] waits {
+    if peer == key && pairing == b"paired" && credential == b"Bearer selected" {
+        return Some((clone(b"grant"), iroh.digest(b"write")))
+    }
+    None
+}
+
+@test
+fn wire_survives_loss_on_approved_paths(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 2, 120000)
+    let mut d = protocol_duet(n, c, r, hub, iroh.edge.ALPN)
+    assert(until_done(mut d, c, 10000, admitted_both))
+    let listener = option.unwrap(d.accepted)
+    let a = iroh.id(d.a.e)
+    let b = iroh.id(d.b.e)
+    let ra = iroh.edge.Routes(direct: [d.tap.near_addr], relay: iroh.route(d.a.e, d.conn))
+    let rb = iroh.edge.Routes(direct: [d.tap.far_addr], relay: iroh.route(d.b.e, listener))
+    assert(relayed_to(d.a.t, ra.relay, b) && relayed_to(d.b.t, rb.relay, a))
+    let (port, inbox) = result.unwrap(iroh.edge.dials(1))
+    let socket = std.wsock.defaults(std.http_origin.native_origin())
+    let (back, replies) = result.unwrap(std.wsock.local_conn(socket))
+    let (
+        accept,
+        answers,
+    ): (
+        core.Client[std.wsock.Accepted],
+        Inbox[std.wsock.Accepted],
+    ) = result.unwrap(conn.new(1, bytes 0))
+    let dial = std.wsock.Dial(back: take back, accept: take accept, credential: b"Bearer selected")
+    let deadline = host.mono_ns(c) + 10 * SECOND
+    result.unwrap(conn.try_send(port, (clone(b), clone(b"paired"), deadline, take dial)))
+    let mut out = result
+        .unwrap(iroh.edge.begin(
+        mut d.a.e,
+        d.conn,
+        ra,
+        host.mono_ns(c),
+        result.unwrap(conn.try_receive(inbox)),
+    ))
+    while list.len(d.opened_b) == 0 {
+        assert(host.mono_ns(c) < deadline)
+        assert(!result.unwrap(iroh.edge.outgoing_step(mut d.a.e, mut out, ra, host.mono_ns(c))))
+        drive_paths(mut d, c)
+    }
+    let (h, s) = d.opened_b[0]
+    assert(h == listener)
+    let mut incoming = result.unwrap(iroh.edge.incoming(d.b.e, h, s, deadline))
+    let (to, delivered) = result.unwrap(std.wsock.local_conn(socket))
+    let mut offered = Some(take to)
+    let mut response: Option[core.Client[Bytes]] = None
+    let mut client: Option[core.Client[Bytes]] = None
+    while option.is_none(client) {
+        assert(host.mono_ns(c) < deadline)
+        if let Offer(
+            take o,
+        ) = result
+            .unwrap(iroh.edge.incoming_step(
+            mut d.b.e,
+            mut incoming,
+            rb,
+            host.mono_ns(c),
+            a,
+            current_wire,
+        )) {
+            assert(o.path == Relayed && o.verified_key == a && o.selection.0 == b"grant")
+            let iroh.edge.Opening(dial: take request, ..) = take o
+            let std.wsock.Dial(back: take reply, accept: take accepted, ..) = take request
+            response = Some(take reply)
+            let local = option.unwrap(replace(mut offered, None))
+            result.unwrap(conn.try_send(accepted, std.wsock.Accepted(code: 101, to: take local)))
+        }
+        drive_paths(mut d, c)
+        assert(!result.unwrap(iroh.edge.outgoing_step(mut d.a.e, mut out, ra, host.mono_ns(c))))
+        if let Ok(std.wsock.Accepted(code: 101, to: take send)) = conn.try_receive(answers) {
+            client = Some(take send)
+        }
+    }
+    let send = option.unwrap(take client)
+    let reply = option.unwrap(take response)
+    for i in 0u64 .. 4 {
+        if i == 1 || i == 3 {
+            open_direct(mut d, c)
+            select_direct(mut d)
+        }
+        let before = d.tap.forward
+        let (_, sent, _) = relay_transport.carried(d.a.t)
+        let mut data: Bytes = list.new()
+        list.put_word_le(mut data, i)
+        result.unwrap(conn.try_send(send, clone(data)))
+        if i == 2 {
+            d.tap.cut = true
+            let dropped = d.tap.dropped
+            assert(!result.unwrap(iroh.edge.outgoing_step(mut d.a.e, mut out, ra, host.mono_ns(c))))
+            while d.tap.dropped == dropped {
+                assert(host.mono_ns(c) < deadline)
+                drive_paths(mut d, c)
+            }
+            assert(result.is_err(conn.try_receive(delivered)))
+            result.unwrap(iroh.close_path(mut d.a.e, d.conn, d.path, 0, host.mono_ns(c)))
+        }
+        let mut counted = 0u64
+        loop {
+            assert(host.mono_ns(c) < deadline)
+            assert(!result.unwrap(iroh.edge.outgoing_step(mut d.a.e, mut out, ra, host.mono_ns(c))))
+            drive_paths(mut d, c)
+            let Pending = result
+                .unwrap(iroh.edge.incoming_step(
+                mut d.b.e,
+                mut incoming,
+                rb,
+                host.mono_ns(c),
+                a,
+                current_wire,
+            )) else {
+                fail("route change opened another Wire session")
+            }
+            if let Ok(bytes_in) = conn.try_receive(delivered) {
+                counted += 1
+                assert(bytes_in == data && counted == 1)
+                result.unwrap(conn.try_send(reply, clone(data)))
+            }
+            if let Ok(receipt) = conn.try_receive(replies) {
+                assert(counted == 1 && receipt == data)
+                break
+            }
+        }
+        if i == 1 || i == 3 {
+            assert(d.tap.forward > before && iroh.route(d.a.e, d.conn) == Some(d.tap.near_addr))
+            assert(iroh.route(d.b.e, h) == Some(d.tap.far_addr))
+        } else {
+            let (_, after, _) = relay_transport.carried(d.a.t)
+            assert(after > sent && iroh.route(d.a.e, d.conn) == ra.relay)
+            assert(iroh.route(d.b.e, h) == rb.relay)
+        }
+        if i == 2 {
+            d.tap.cut = false
+        }
+    }
+    assert(d.connected_a == 1 && d.connected_b == 1 && list.len(d.opened_b) == 1 && d.ended == 0)
     let _ = stop_relay(take hub)
 }

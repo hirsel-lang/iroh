@@ -11,6 +11,17 @@ type Node {
 
 /// Log a fresh endpoint key in to the fixture and attach the endpoint to the login.
 fn node(n: Net, c: Clock, r: Random, hub: Fixture, take s: relay_transport.Settings) -> Node waits {
+    protocol_node(n, c, r, hub, take s, iroh.ECHO_ALPN)
+}
+
+fn protocol_node(
+    n: Net,
+    c: Clock,
+    r: Random,
+    hub: Fixture,
+    take s: relay_transport.Settings,
+    alpn: String,
+) -> Node waits {
     let mut public: Bytes = list.with_capacity(32)
     let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut public))
     let deadline = host.mono_ns(c) + 5 * SECOND
@@ -18,7 +29,7 @@ fn node(n: Net, c: Clock, r: Random, hub: Fixture, take s: relay_transport.Setti
         Ok(take l) => take l,
         Error(_) => fail("the fixture refused a login"),
     }
-    let e = result.unwrap(iroh.from_key(r, iroh.ECHO_ALPN, take key, public))
+    let e = result.unwrap(iroh.from_key(r, alpn, take key, public))
     let t = match relay_transport.attach(r, take login, host.mono_ns(c), take s) {
         Ok(take t) => take t,
         Error(_) => fail("attach refused a v3 login"),
