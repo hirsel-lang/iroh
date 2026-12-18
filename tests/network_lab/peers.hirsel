@@ -21,7 +21,7 @@ fn material(r: Random, policy: String) -> Secret {
     result.unwrap(secret.seal(take random, policy))
 }
 
-fn endpoint(r: Random, server: bool, multipath_on: bool) -> quic.Endpoint {
+fn endpoint(r: Random, server: bool, multipath_on: bool, capacity: u32) -> quic.Endpoint {
     let config = quic.EndpointConfig(
         member: 0,
         members: 1,
@@ -32,7 +32,7 @@ fn endpoint(r: Random, server: bool, multipath_on: bool) -> quic.Endpoint {
         path: quic.path_defaults(),
         reset_key: material(r, "mac"),
         token_key: material(r, "kdf"),
-        limits: quic.EndpointLimits(connections: 1, unvalidated: 1, datagram_bytes: 65536),
+        limits: quic.EndpointLimits(connections: capacity, unvalidated: 1, datagram_bytes: 65536),
     )
     let mut profiles: List[quic.ListenerProfile] = list.new()
     if server {
@@ -198,9 +198,25 @@ pub fn connect_peer(
     context: u64,
     node: u64,
 ) -> Pair {
+    connect_offers(r, take net, multipath_on, server_addr, context, node, 4, 3, 1)
+}
+
+pub fn connect_offers(
+    r: Random,
+    take net: FirewallRouter,
+    multipath_on: bool,
+    server_addr: Addr,
+    context: u64,
+    node: u64,
+    client_limit: u8,
+    server_limit: u8,
+    client_capacity: u32,
+) -> Pair {
     let mut router = take net
-    let mut c = endpoint(r, false, multipath_on)
-    let mut s = endpoint(r, true, multipath_on)
+    let mut c = endpoint(r, false, multipath_on, client_capacity)
+    let mut s = endpoint(r, true, multipath_on, 1)
+    result.unwrap(quic.set_nat_traversal(mut c, client_limit, 8))
+    result.unwrap(quic.set_nat_traversal(mut s, server_limit, 8))
     let mut server_key: Bytes = list.with_capacity(32)
     let mut client_key: Bytes = list.with_capacity(32)
     let sk = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut server_key))
@@ -233,6 +249,22 @@ pub fn connect_peer(
     assert(client.handle == id)
     let stream = result.unwrap(quic.open(mut client.ep, id, true))
     Pair(client: take client, server: take server, net: take router, now, stream)
+}
+
+pub fn second_dial(mut pair: Pair, r: Random) -> quic.ConnectionHandle {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
+    let peer = option.unwrap(quic.peer_raw_key(pair.client.ep, pair.client.handle))
+    result
+        .unwrap(quic.connect_raw(
+        mut pair.client.ep,
+        pair.now,
+        SERVER,
+        peer,
+        public,
+        key,
+        transport(),
+    ))
 }
 
 fn tick(mut p: Peer, now: u64) {

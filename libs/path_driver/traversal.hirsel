@@ -1,44 +1,88 @@
-/// The transport owner supplies both authenticated offers. No assumed NAT support.
+/// Only a confirmed client with mutual address and path offers can start probing.
 pub opaque type Round {
     context: u64,
     generation: u64,
     ipv6: bool,
-    state: nat_traversal.State,
+    number: u64,
 }
 
+fn apply_hint(
+    approval: Approval,
+    mut state: nat_traversal.State,
+    boot: u64,
+    hint: multipath.ExtensionFrame,
+    ipv6: bool,
+) -> Result[(), Reason] {
+    if let AddAddress(seq_no: seq, addr: addr) = hint {
+        let Some(c) = approved(approval, addr) else {
+            return Error(Unauthorized)
+        }
+        let same = nat_traversal.check_remote_address(state, seq, addr) ?=> |_| Unvalidated
+        if c.carrier != Direct || !same {
+            return Error(Unauthorized)
+        }
+    }
+    let _ = nat_traversal.handle_frame(mut state, boot, multipath.OneRtt, hint, ipv6)
+        ?=> |_| Unvalidated
+    Ok(())
+}
+
+fn drain_hints(mut d: Driver, mut ep: quic.Endpoint, boot: u64, ipv6: bool) -> Result[(), Reason] {
+    let frames = quic.take_nat_frames(mut ep, d.handle) ?=> |_| Unsupported
+    for frame in frames {
+        if let Error(reason) = apply_hint(d.approval, mut d.traversal, boot, frame, ipv6) {
+            nat_traversal.close(mut d.traversal)
+            return Error(reason)
+        }
+    }
+    Ok(())
+}
+
+/// Supply a previously authenticated advertisement if the owner drained it
+/// before admission. More recent queued frames apply in receipt order.
 pub fn begin_round(
     mut d: Driver,
     mut ep: quic.Endpoint,
     boot: u64,
     local: Addr,
-    remote: Addr,
-    negotiated: multipath.NegotiatedExtensions,
+    advertisement: Option[multipath.ExtensionFrame],
 ) -> Result[(Round, nat_traversal.RoundInitiated), Reason] {
     current(mut d, mut ep, boot)?
-    let Some(c) = approved(d.approval, remote) else {
-        return Error(Unauthorized)
+    let Some(negotiated) = quic.negotiated_extensions(ep, d.handle) else {
+        return Error(Unsupported)
     }
-    if c.carrier != Direct
-        || !quic.multipath_negotiated(ep, d.handle)
-        || negotiated.multipath == None
+    let Some(limits) = negotiated.multipath else {
+        return Error(Unsupported)
+    }
+    if negotiated.role != Client
+        || limits.initial_max_path_id == 0
         || negotiated.nat_traversal == None {
         return Error(Unsupported)
     }
-    let mut state = nat_traversal.from_negotiated(negotiated, nat_traversal.default_config())
-        ?=> |_| Unsupported
-    nat_traversal.decide_admission(mut state, nat_traversal.Allow) ?=> |_| Unauthorized
-    let _ = nat_traversal.add_local_address(mut state, local) ?=> |_| Unauthorized
-    let _ = nat_traversal.handle_add_address(mut state, boot, 0, remote) ?=> |_| Unauthorized
+    if nat_traversal.admission(d.traversal) == Pending {
+        nat_traversal.decide_admission(mut d.traversal, nat_traversal.Allow) ?=> |_| Unauthorized
+    }
     let ipv6 = match local.ip {
         V6(..) => true,
         _ => false
     }
-    let round = nat_traversal.initiate_round(mut state, boot, ipv6) ?=> |_| Unsupported
+    if let Some(hint) = view advertisement {
+        let AddAddress(..) = hint else {
+            return Error(Unvalidated)
+        }
+        apply_hint(d.approval, mut d.traversal, boot, hint, ipv6)?
+    }
+    drain_hints(mut d, mut ep, boot, ipv6)?
+    for previous in nat_traversal.local_addresses(d.traversal) ?=> |_| Stale {
+        let _ = nat_traversal.remove_local_address(mut d.traversal, previous) ?=> |_| Stale
+    }
+    let _ = nat_traversal.add_local_address(mut d.traversal, local) ?=> |_| Unauthorized
+    let round = nat_traversal.initiate_round(mut d.traversal, boot, ipv6) ?=> |_| Unsupported
     for frame in round.reach_out_frames {
         multipath.validate_send_frame(negotiated, multipath.OneRtt, frame) ?=> |_| Unsupported
     }
     Ok((
-        Round(context: d.approval.context, generation: d.generation, ipv6, state: take state),
+        Round(context: d.approval.context, generation: d.generation, ipv6, number: round.round),
         take round,
     ))
 }
@@ -53,32 +97,35 @@ fn check_round(
     if round.context != d.approval.context || round.generation != d.generation {
         return Error(Stale)
     }
-    Ok(())
+    if round.number != nat_traversal.current_round(d.traversal) {
+        return Error(Stale)
+    }
+    drain_hints(mut d, mut ep, boot, round.ipv6)
 }
 
 pub fn probe(
     mut d: Driver,
     mut ep: quic.Endpoint,
-    mut round: Round,
+    round: Round,
     boot: u64,
     challenge: u64,
 ) -> Result[Option[Addr], Reason] {
     check_round(mut d, mut ep, round, boot)?
-    let _ = nat_traversal.on_timeout(mut round.state, boot, round.ipv6) ?=> |_| Stale
-    let Some(addr) = nat_traversal.next_probe_addr(round.state) else {
+    let _ = nat_traversal.on_timeout(mut d.traversal, boot, round.ipv6) ?=> |_| Stale
+    let Some(addr) = nat_traversal.next_probe_addr(d.traversal) else {
         return Ok(None)
     }
     if approved(d.approval, addr) == None {
         return Error(Unauthorized)
     }
-    nat_traversal.mark_probe_sent(mut round.state, boot, addr, challenge) ?=> |_| Exhausted
+    nat_traversal.mark_probe_sent(mut d.traversal, boot, addr, challenge) ?=> |_| Exhausted
     Ok(Some(addr))
 }
 
 pub fn response(
     mut d: Driver,
     mut ep: quic.Endpoint,
-    mut round: Round,
+    round: Round,
     boot: u64,
     mono: u64,
     source: Addr,
@@ -86,17 +133,20 @@ pub fn response(
 ) -> Result[u32, Reason] {
     check_round(mut d, mut ep, round, boot)?
     let response = nat_traversal.handle_path_response(
-        mut round.state,
+        mut d.traversal,
         boot,
         nat_traversal.four_tuple_remote(source),
         challenge,
     )
         ?=> |_| Stale
-    if !response.should_open_path || response.unadvertised_remote {
+    if !response.should_open_path {
         return Error(Unvalidated)
     }
-    let Some(path) = nat_traversal.pop_pending_path_open(mut round.state, boot) ?=> |_| Stale else {
+    let Some(path) = nat_traversal.pop_pending_path_open(mut d.traversal, boot) ?=> |_| Stale else {
         return Error(Stale)
+    }
+    if response.unadvertised_remote || path.remote != source {
+        return Error(Unvalidated)
     }
     open(mut d, mut ep, path.remote, boot, mono)
 }

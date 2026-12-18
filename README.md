@@ -4,7 +4,7 @@ A native Hirsel endpoint for applications that know a peer's public key and have
 
 ## Building offline
 
-Pack [QUIC 1.4.0](https://github.com/hirsel-lang/quic) into the same Hirsel package
+Pack [QUIC 1.6.0](https://github.com/hirsel-lang/quic/tree/04920fceed397a760b9300f96c0cff878e0a1287) into the same Hirsel package
 store before building this workspace. The endpoint, relay transport, examples and
 tests share its exact root. Use `hirsel test tests/direct --frozen` to exercise the UDP endpoint.
 

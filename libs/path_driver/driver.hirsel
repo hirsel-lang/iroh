@@ -101,6 +101,7 @@ pub opaque type Driver {
     staged: List[Staged],
     traffic: Map[Addr, Traffic],
     journal: Journal,
+    traversal: nat_traversal.State,
 }
 
 pub fn approved(a: Approval, addr: Addr) -> Option[TransportContact] {
@@ -163,6 +164,14 @@ pub fn bind(
             let Some(contact) = approved(a, p.peer) else {
                 return Error(Unauthorized)
             }
+            let Some(extensions) = quic.negotiated_extensions(ep, handle) else {
+                return Error(Unvalidated)
+            }
+            let traversal = nat_traversal.from_negotiated(
+                extensions,
+                nat_traversal.default_config(),
+            )
+                ?=> |_| Unsupported
             return Ok(Driver(
                 approval: take a,
                 handle,
@@ -179,6 +188,7 @@ pub fn bind(
                 staged: list.new(),
                 traffic: map.new(),
                 journal: journal(),
+                traversal: take traversal,
             ))
         }
     }
@@ -435,10 +445,18 @@ pub fn poll(mut d: Driver, mut ep: quic.Endpoint, boot: u64, mono: u64) -> Resul
     }
     let mut data: Bytes = list.with_capacity(BATCH * int.widen(d.contact.mtu))
     let mut packets: List[quic.Output] = list.with_capacity(BATCH)
-    let next_mono = quic.poll(mut ep, mut data, mut packets, mono)
+    let (next_mono, origins) = quic.poll_with_origins(mut ep, mut data, mut packets, mono)
+    if list.len(origins) != list.len(packets) {
+        quic.committed(mut ep, mono, 0)
+        return Error(Unvalidated)
+    }
     let mut staged: List[Staged] = list.new()
-    for packet in packets {
-        if let Transmit(to: addr, len: size, ..) = packet {
+    for i in 0u64 .. list.len(packets) {
+        if let Transmit(to: addr, len: size, ..) = packets[i] {
+            if origins[i] != ConnectionPacket(d.handle) {
+                quic.committed(mut ep, mono, 0)
+                return Error(Unauthorized)
+            }
             let Some(c) = approved(d.approval, addr) else {
                 quic.committed(mut ep, mono, 0)
                 return Error(Unauthorized)
@@ -448,6 +466,9 @@ pub fn poll(mut d: Driver, mut ep: quic.Endpoint, boot: u64, mono: u64) -> Resul
                 return Error(Unsupported)
             }
             list.push(mut staged, Staged(contact: c, bytes: size))
+        } else if origins[i] != WakeTimer {
+            quic.committed(mut ep, mono, 0)
+            return Error(Unvalidated)
         }
     }
     d.staged = take staged

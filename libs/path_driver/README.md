@@ -1,6 +1,6 @@
 # Path driver
 
-Give each ordered peer pair, policy and carrier profile its own QUIC endpoint, dial counter and serialized writer. QUIC 1.4 reports packets for a whole endpoint without a connection handle. A shared endpoint cannot safely attribute those packets. The caller owns sockets, grants, authentication, confirmation and quota. The driver has no discovery or service defaults.
+Give each ordered peer pair, policy and carrier profile its own QUIC endpoint, dial counter and serialized writer. Each poll checks the QUIC origin of every datagram against the bound connection. Foreign, closing or stateless traffic leaves the entire batch unsent. The caller owns sockets, grants, authentication, confirmation and quota. The driver has no discovery or service defaults.
 
 ## Driving a connection
 
@@ -9,7 +9,9 @@ Give each ordered peer pair, policy and carrier profile its own QUIC endpoint, d
 3. For direct UDP use `flush`. Honor a pacing deadline before reentering with current scope. For other carriers pair each `poll` with `committed` for exactly the accepted prefix. Recheck permissions for every leg at issue. A virtual transit address is never a direct UDP destination. Use separate endpoints for restricted and unrestricted streams, since QUIC chooses routes per connection. Never submit the same application effect again on loss.
 4. Call `retire` for withdrawal. Observe `active` for the terminal generation. A fresh session requires fresh approval. Transport liveness and probe trust never renew a grant.
 
-The NAT API takes authenticated negotiated parameters. QUIC 1.4 has no wire offer for that extension. A caller without both offers must leave traversal disabled. The dialer passes approved local and remote addresses to `begin_round`, uses fresh challenge values with `probe` and passes matching responses to `response`. QUIC independently validates the new path.
+Enable multipath and NAT traversal with `quic.set_multipath` and `quic.set_nat_traversal` before connecting or accepting. Bound the received frame queue. The client calls `begin_round` with its approved local address. Pass `None` to consume queued advertisements or supply the current authenticated AddAddress already drained by the owner. Never replay a withdrawn advertisement. The driver requires both handshake offers and applies queued updates in order before probing or accepting a response. Only approved direct addresses can become candidates.
+
+The caller handles transmission of the returned control frames, uses fresh challenge values with `probe` and passes matching responses to `response`. A later round invalidates earlier challenges. QUIC independently validates the new path. Connections without mutual offers can continue on a permitted fixed path.
 
 ## Observations
 
