@@ -98,7 +98,8 @@ pub opaque type Driver {
     selected_at: u64,
     samples: Option[Samples],
     lost: Option[Reason],
-    staged: List[TransportContact],
+    staged: List[Staged],
+    traffic: Map[Addr, Traffic],
     journal: Journal,
 }
 
@@ -176,6 +177,7 @@ pub fn bind(
                 samples: None,
                 lost: None,
                 staged: list.new(),
+                traffic: map.new(),
                 journal: journal(),
             ))
         }
@@ -379,6 +381,46 @@ pub fn write(
     Ok(quic.write(mut ep, d.handle, stream, data, false) ?=> |_| Transport)
 }
 
+type Staged: key {
+    contact: TransportContact,
+    bytes: u64,
+}
+
+pub type Traffic: key {
+    context: u64,
+    conn_gen: u64,
+    carrier: Carrier,
+    datagrams: u64,
+    bytes: u64,
+}
+
+fn counters(d: Driver, c: TransportContact) -> Traffic {
+    map.get_or(
+        d.traffic,
+        c.addr,
+        Traffic(
+            context: d.approval.context,
+            conn_gen: d.generation,
+            carrier: c.carrier,
+            datagrams: 0,
+            bytes: 0,
+        ),
+    )
+}
+
+/// Accepted QUIC datagrams per approved destination over this binding.
+/// Includes validation and retransmission traffic. Delivery requires independent evidence.
+pub fn traffic(d: Driver, addr: Addr) -> Result[Traffic, Reason] {
+    let Some(c) = approved(d.approval, addr) else {
+        return Error(Unauthorized)
+    }
+    let count = counters(d, c)
+    if count.bytes == int.U64_MAX || count.datagrams == int.U64_MAX {
+        return Error(Exhausted)
+    }
+    Ok(count)
+}
+
 pub type Batch {
     data: Bytes,
     packets: List[quic.Output],
@@ -394,7 +436,7 @@ pub fn poll(mut d: Driver, mut ep: quic.Endpoint, boot: u64, mono: u64) -> Resul
     let mut data: Bytes = list.with_capacity(BATCH * int.widen(d.contact.mtu))
     let mut packets: List[quic.Output] = list.with_capacity(BATCH)
     let next_mono = quic.poll(mut ep, mut data, mut packets, mono)
-    let mut staged: List[TransportContact] = list.new()
+    let mut staged: List[Staged] = list.new()
     for packet in packets {
         if let Transmit(to: addr, len: size, ..) = packet {
             let Some(c) = approved(d.approval, addr) else {
@@ -405,7 +447,7 @@ pub fn poll(mut d: Driver, mut ep: quic.Endpoint, boot: u64, mono: u64) -> Resul
                 quic.committed(mut ep, mono, 0)
                 return Error(Unsupported)
             }
-            list.push(mut staged, c)
+            list.push(mut staged, Staged(contact: c, bytes: size))
         }
     }
     d.staged = take staged
@@ -435,8 +477,13 @@ pub fn committed(
         current(mut d, mut ep, boot)?
     }
     for i in 0u64 .. count {
-        let c = clone(d.staged[i])
-        changed(mut d, c, false)
+        let tx = clone(d.staged[i])
+        let addr = tx.contact.addr
+        let mut count = counters(d, tx.contact)
+        count.datagrams = int.saturating_add(count.datagrams, 1)
+        count.bytes = int.saturating_add(count.bytes, tx.bytes)
+        map.insert(mut d.traffic, addr, count)
+        changed(mut d, tx.contact, false)
     }
     d.journal.sent = int.saturating_add(d.journal.sent, count)
     list.clear(mut d.staged)

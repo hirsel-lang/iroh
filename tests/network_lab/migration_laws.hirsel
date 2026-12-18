@@ -525,6 +525,7 @@ fn guarded_quic_prefix_reaches_socket(r: Random, n: Net, host_clock: Clock) wait
         fail("stale path reached socket")
     }
     assert(refusal.admission == None && path_driver.pending(guard) == None)
+    assert(accepted(pair, addr, Direct) == 0)
     let Issued(
         sent,
     ) = result
@@ -547,6 +548,8 @@ fn guarded_quic_prefix_reaches_socket(r: Random, n: Net, host_clock: Clock) wait
     assert(
         sent.written == list.len(buf) && sent.datagrams == list.len(packets) && sent.written > 10,
     )
+    let actual = result.unwrap(path_driver.traffic(pair.client.driver, addr))
+    assert(actual.bytes == list.len(buf) && actual.datagrams == list.len(packets))
     for packet in packets {
         let UdpPacket(at, len, ecn, ..) = packet
         quic.receive_datagram(
@@ -613,5 +616,141 @@ fn silent_drop_then_connection_loss(r: Random) {
         b"uncertain",
     ) else {
         fail("repeated possible effect on lost connection")
+    }
+}
+
+fn accepted(pair: network_lab.Pair, addr: Addr, carrier: path_driver.Carrier) -> u64 {
+    let count = result.unwrap(path_driver.traffic(pair.client.driver, addr))
+    assert(count.carrier == carrier && count.context == 1 && count.conn_gen == 1)
+    assert((count.bytes == 0) == (count.datagrams == 0))
+    count.bytes
+}
+
+fn block(marker: u8) -> Bytes {
+    let mut data: Bytes = list.with_capacity(4096)
+    list.fill(mut data, 4096, marker)
+    take data
+}
+
+@test
+fn migration_one_way_full_size_on_one_stream(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(781, false, false), true)
+    assert(quic.multipath_negotiated(pair.client.ep, pair.client.handle))
+    assert(quic.multipath_negotiated(pair.server.ep, pair.server.handle))
+    let Error(
+        Transport,
+    ) = path_driver.open(
+        mut pair.server.driver,
+        mut pair.server.ep,
+        network_lab.CLIENT_ALT,
+        pair.now,
+        pair.now,
+    ) else {
+        fail("listener opened a new path")
+    }
+    assert(list.len(quic.paths(pair.server.ep, pair.server.handle)) == 1)
+    let id = result
+        .unwrap(path_driver.open(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        network_lab.SERVER_ALT,
+        pair.now,
+        pair.now,
+    ))
+    promote(mut pair, id, network_lab.SERVER_ALT)
+    let initial = accepted(pair, network_lab.SERVER_ALT, Direct)
+    network_lab.echo(mut pair, block(1))
+    let ready = accepted(pair, network_lab.SERVER_ALT, Direct)
+    assert(ready - initial > 4096)
+    network_lab.inject(mut pair.net, network_lab.ClientMtu(256))
+    assert(network_lab.route(mut pair.net, true, network_lab.SERVER_ALT, 32) != None)
+    assert(network_lab.route(mut pair.net, false, network_lab.CLIENT_ALT, 1200) != None)
+    let body = block(2)
+    network_lab.enqueue(mut pair, body)
+    network_lab.run_for(mut pair, 20 * network_lab.MS)
+    assert(!network_lab.lost(pair) && pair.net.oversized > 0)
+    assert(accepted(pair, network_lab.SERVER_ALT, Direct) - ready >= 1200)
+    let mut early: Bytes = list.with_capacity(4096)
+    let _ = quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut early)
+    assert(list.len(early) == 0)
+    pair.now += 15 * network_lab.SECOND
+    assert(network_lab.route(mut pair.net, false, network_lab.CLIENT, 1200) != None)
+    assert(result.unwrap(sample(mut pair.server, 0, pair.now, 1200)) == None)
+    assert(network_lab.route(mut pair.net, true, network_lab.SERVER, 1200) != None)
+    let Some(
+        Moved(context: 1, conn_gen: 1, path_id: 0, path_gen: 3),
+    ) = result.unwrap(sample(mut pair.client, 0, pair.now, 1200)) else {
+        fail("no fallback")
+    }
+    let before = accepted(pair, network_lab.SERVER, Transit)
+    network_lab.expect_echo(mut pair, body)
+    assert(accepted(pair, network_lab.SERVER, Transit) - before > 4096)
+    network_lab.inject(mut pair.net, network_lab.ClientMtu(1452))
+    network_lab.run_for(mut pair, 100 * network_lab.MS)
+    assert(accepted(pair, network_lab.SERVER_NEW, Direct) == 0)
+    let fresh = result
+        .unwrap(path_driver.open(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        network_lab.SERVER_NEW,
+        pair.now,
+        pair.now,
+    ))
+    assert(fresh != id)
+    promote(mut pair, fresh, network_lab.SERVER_NEW)
+    let restored = accepted(pair, network_lab.SERVER_NEW, Direct)
+    let abandoned = accepted(pair, network_lab.SERVER_ALT, Direct)
+    network_lab.echo(mut pair, block(3))
+    assert(accepted(pair, network_lab.SERVER_NEW, Direct) - restored > 4096)
+    assert(accepted(pair, network_lab.SERVER_ALT, Direct) == abandoned)
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 12288)
+    assert(quic.received(pair.client.ep, pair.client.handle, pair.stream) == 12288)
+    network_lab.check_session(pair)
+}
+
+@test
+fn traffic_counts_only_the_accepted_prefix(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(782, false, false), true)
+    network_lab.enqueue(mut pair, block(4))
+    let tx = result
+        .unwrap(path_driver.poll(mut pair.client.driver, mut pair.client.ep, pair.now, pair.now))
+    let mut count = 0u64
+    let mut first = 0u64
+    for packet in tx.packets {
+        if let Transmit(to: addr, len: size, ..) = packet {
+            assert(addr == network_lab.SERVER)
+            if count == 0 {
+                first = size
+            }
+            count += 1
+        }
+    }
+    assert(count > 1 && first > 0)
+    assert(accepted(pair, network_lab.SERVER, Transit) == 0)
+    let Error(
+        Stale,
+    ) = path_driver.committed(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.now,
+        count + 1,
+    ) else {
+        fail("excess prefix")
+    }
+    assert(accepted(pair, network_lab.SERVER, Transit) == 0)
+    result
+        .unwrap(path_driver.committed(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.now,
+        1,
+    ))
+    let actual = result.unwrap(path_driver.traffic(pair.client.driver, network_lab.SERVER))
+    assert(actual.bytes == first && actual.datagrams == 1)
+    assert(accepted(pair, network_lab.SERVER_ALT, Direct) == 0)
+    let Error(Unauthorized) = path_driver.traffic(pair.client.driver, network_lab.CLIENT) else {
+        fail("unapproved attribution")
     }
 }
