@@ -1,0 +1,297 @@
+// One private allocation directory shared only by the two processes under test.
+// Commands are pipe barriers. All deadlines use synthetic boot nanoseconds.
+fn command(input: Stdin) -> u8 waits {
+    let mut b: Bytes = list.with_capacity(1)
+    assert(result.unwrap(stdin.read(input, mut b, Never)) == 1)
+    b[0]
+}
+
+fn log(out: Stdout, text: String) waits {
+    result.unwrap(stdout.write_line(out, text))
+}
+
+type Route {
+    handle: packet_relay_service.Mapping,
+    session: packet_relay_service.Session,
+    wire: Bytes
+}
+
+fn route(
+    mut s: packet_relay_service.Service,
+    pool: packet_relay_service.Pool,
+    id: u64,
+    class: packet_relay_service.Class,
+    out: Stdout,
+) -> Route waits {
+    let boot = packet_relay_service.boot(s)
+    let g = packet_relay_service.Grant(
+        pool,
+        boot,
+        id,
+        pair: packet_relay_service.Pair(left: id, right: 999),
+        source: id,
+        owner: 9,
+        profile: 5,
+        revision: 3,
+        class,
+        reverse: false,
+        expires: 100,
+        bytes: 148,
+        attempts: 2,
+        mtu: 96,
+        invitation: None,
+    )
+    if class == Control {
+        let mut bare = g
+        bare.invitation = Some(42)
+        let slot = packet_relay_service.Approval(
+            operator: bare,
+            left: Some(bare),
+            right: Some(bare),
+            proof: None,
+        )
+        assert(packet_relay_service.authorize(mut s, slot, 0) == Error(Denied))
+        log(out, "bare-slot Denied")
+    }
+    let a = packet_relay_service.Approval(operator: g, left: Some(g), right: Some(g), proof: None)
+    let handle = result.unwrap(packet_relay_service.authorize(mut s, a, 0))
+    let c = result.unwrap(packet_relay.installed(packet_relay_service.provision(handle), 3, 96))
+    let wire = result.unwrap(packet_relay.frame(c, [7u8, 8, 9], 3))
+    let session = packet_relay_service.Session(
+        version: 3,
+        endpoint: id,
+        peer: 999,
+        profile: g.profile,
+        revision: g.revision,
+        class,
+    )
+    assert(list.len(wire) == 37)
+    log(
+        out, "authorize boot=\(boot) mapping=\(id) owner=\(g.owner) pair=\(id),999 profile=\(g.profile) frame=\(list.len(wire))",
+    )
+    Route(handle, session, wire: take wire)
+}
+
+fn reserve(
+    mut s: packet_relay_service.Service,
+    r: Route,
+    attempts: u64,
+) -> Result[packet_relay_service.PoolDelta, packet_relay_service.Refusal] waits {
+    packet_relay_service.enqueue(mut s, Some(r.session), r.handle, r.wire, 90, attempts - 1, 1)
+}
+
+fn check_delta(
+    d: packet_relay_service.PoolDelta,
+    pool: packet_relay_service.Pool,
+    id: u64,
+    cause: packet_relay_service.Cause,
+    units: u64,
+    out: Stdout,
+) waits {
+    let from_state: packet_relay_service.State = if cause == Hold {
+        Available
+    } else {
+        Reserved
+    }
+    let to_state: packet_relay_service.State = match cause {
+        Hold => Reserved,
+        Cancel => Available,
+        Forward => Spent,
+        Crash => Stranded,
+    }
+    assert(
+        d
+            == packet_relay_service.PoolDelta(
+                pool,
+                reservation_id: id,
+                from_state,
+                to_state,
+                units,
+                cause,
+            ),
+    )
+    let label = match d.cause {
+        Hold => "Hold",
+        Cancel => "Cancel",
+        Forward => "Forward",
+        Crash => "Crash",
+    }
+    log(out, "\(label) id=\(d.reservation_id) units=\(d.units)")
+}
+
+fn balance(
+    r: packet_relay_service.Recovery,
+    pool: packet_relay_service.Pool,
+    funded: u64,
+    free: u64,
+    spent: u64,
+    stranded: u64,
+    out: Stdout,
+) waits {
+    let b = r.balance
+    assert(
+        b
+            == packet_relay_service.PoolReconciled(
+                pool,
+                funded,
+                available: free,
+                reserved: 0,
+                spent,
+                stranded,
+            ),
+    )
+    assert(b.available + b.reserved + b.spent + b.stranded == funded)
+    log(
+        out, "recovered funded=\(b.funded) available=\(b.available) reserved=\(b.reserved) spent=\(b.spent) stranded=\(b.stranded)",
+    )
+}
+
+fn owner(
+    d: Dir,
+    pool: packet_relay_service.Pool,
+    caps: packet_relay_service.Limits,
+    attempts: u64,
+    input: Stdin,
+    out: Stdout,
+) waits {
+    let units = 74 * attempts
+    result.unwrap(packet_relay_service.fund(d, pool, units))
+    let (take service, take r) = result.unwrap(packet_relay_service.recover(d, pool, caps))
+    let mut s = take service
+    assert(list.len(r.deltas) == 0)
+    balance(r, pool, units, units, 0, 0, out)
+    let a = route(mut s, pool, 1, Control, out)
+    let b = route(mut s, pool, 2, Bulk, out)
+    let mut wrong = b.session
+    wrong.profile = 6
+    assert(
+        packet_relay_service.enqueue(mut s, Some(wrong), b.handle, b.wire, 90, 0, 1)
+            == Error(Denied),
+    )
+    log(out, "wrong-profile Denied")
+    // Both requests must be pending before the single writer selects a winner.
+    assert(command(input) == b'2')
+    let hold = result.unwrap(reserve(mut s, a, attempts))
+    check_delta(hold, pool, 1, Hold, units, out)
+    assert(reserve(mut s, b, attempts) == Error(Exhausted))
+    log(out, "competing mapping=2 Exhausted")
+    if attempts == 2 {
+        let refund = result.unwrap(packet_relay_service.cancel(mut s, Control, hold.reservation_id))
+        check_delta(refund, pool, 1, Cancel, units, out)
+        assert(packet_relay_service.cancel(mut s, Control, 1) == Error(Stale))
+        log(out, "duplicate-return Stale")
+    }
+    log(out, "cut")
+    // Keep the exclusive lock and the queue live until process loss.
+    let _ = command(input)
+    result.unwrap(packet_relay_service.close(take s))
+    fail("writer survived the cut")
+}
+
+fn successor(
+    d: Dir,
+    pool: packet_relay_service.Pool,
+    caps: packet_relay_service.Limits,
+    attempts: u64,
+    input: Stdin,
+    out: Stdout,
+) waits {
+    let units = 74 * attempts
+    let Error(Busy) = packet_relay_service.recover(d, pool, caps) else {
+        fail("second writer")
+    }
+    log(out, "exclusive Busy")
+    log(out, "2")
+    assert(command(input) == b'G')
+    assert(packet_relay_service.fund(d, pool, units) == Error(Storage))
+    let other: packet_relay_service.Pool = match pool {
+        Relay(id) => Transit(id),
+        Transit(id) => Relay(id),
+    }
+    let Error(Storage) = packet_relay_service.recover(d, other, caps) else {
+        fail("wrong pool")
+    }
+    log(out, "re-fund and wrong-pool Storage")
+    let (take service, take r) = result.unwrap(packet_relay_service.recover(d, pool, caps))
+    let mut s = take service
+    assert(packet_relay_service.boot(s) == 2)
+    if attempts == 1 {
+        assert(list.len(r.deltas) == 1)
+        check_delta(r.deltas[0], pool, 1, Crash, units, out)
+        balance(r, pool, units, 0, 0, units, out)
+    } else {
+        assert(list.len(r.deltas) == 0)
+        balance(r, pool, units, units, 0, 0, out)
+    }
+    let b = route(mut s, pool, 2, Bulk, out)
+    let contender = reserve(mut s, b, attempts)
+    if attempts == 1 {
+        assert(contender == Error(Exhausted))
+        log(out, "after-loss mapping=2 Exhausted")
+    } else {
+        let next = result.unwrap(contender)
+        check_delta(next, pool, 2, Hold, units, out)
+    }
+    assert(packet_relay_service.cancel(mut s, Control, 1) == Error(Stale))
+    assert(packet_relay_service.cancel(mut s, Bulk, 1) == Error(Stale))
+    assert(packet_relay_service.cancel(mut s, Control, 1) == Error(Stale))
+    log(out, "prior-id Stale both-classes and duplicate")
+    if attempts == 1 {
+        assert(reserve(mut s, b, attempts) == Error(Exhausted))
+    } else {
+        let paid = result.unwrap(packet_relay_service.charge(mut s, Bulk, 2, 2))
+        check_delta(paid, pool, 2, Forward, units, out)
+        let mut charged = 0u64
+        for i in 0u64 .. attempts {
+            let tx = result.unwrap(packet_relay_service.issue(mut s, Bulk, 2, 3 + i))
+            assert(tx.destination == 999 && list.len(tx.wire) == 37)
+            let inbound = list.len(b.wire)
+            let outbound = list.len(tx.wire)
+            charged += inbound + outbound
+            log(out, "charged id=2 attempt=\(i) legs=\(inbound),\(outbound)")
+        }
+        assert(charged == paid.units)
+        let Error(Stale) = packet_relay_service.issue(mut s, Bulk, 2, 5) else {
+            fail("extra attempt")
+        }
+    }
+    result.unwrap(packet_relay_service.close(take s))
+    let (take reopened, take last) = result.unwrap(packet_relay_service.recover(d, pool, caps))
+    assert(list.len(last.deltas) == 0)
+    if attempts == 1 {
+        balance(last, pool, units, 0, 0, units, out)
+    } else {
+        balance(last, pool, units, 0, units, 0, out)
+    }
+    result.unwrap(packet_relay_service.close(take reopened))
+}
+
+pub fn main(d: Dir, input: Stdin, out: Stdout) -> Result[(), Exit] waits {
+    let caps = packet_relay_service.Limits(
+        total: 4,
+        per_source: 4,
+        per_owner: 4,
+        frame: 128,
+        queued: 256,
+        idle: 1000,
+        rate: 512,
+        retries: 1,
+        control_reserve: 0,
+    )
+    let pool: packet_relay_service.Pool = match command(input) {
+        b'R' => Relay(7),
+        b'T' => Transit(7),
+        _ => return Error(Exit(status: 1)),
+    }
+    let attempts: u64 = match command(input) {
+        b'S' => 1,
+        b'C' => 2,
+        _ => return Error(Exit(status: 2)),
+    }
+    match command(input) {
+        b'A' => owner(d, pool, caps, attempts, input, out),
+        b'B' => successor(d, pool, caps, attempts, input, out),
+        _ => return Error(Exit(status: 3)),
+    }
+    Ok(())
+}
