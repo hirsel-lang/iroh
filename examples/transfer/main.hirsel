@@ -317,7 +317,7 @@ pub fn main(
     n: Net,
     clock: Clock,
     r: Random,
-    key: Secret,
+    key: Secret[Bytes],
     out: Stdout,
     err: Stderr,
 ) -> Result[(), Exit] waits {

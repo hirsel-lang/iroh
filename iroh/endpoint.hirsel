@@ -90,7 +90,7 @@ pub opaque type Endpoint {
     alpn: String,
     id: Bytes,
     /// `sign(ed25519)` only: client CertificateVerify. None for a key that only serves.
-    dial_key: Option[Secret],
+    dial_key: Option[Secret[Bytes]],
     serves: bool,
     transport: quic.TransportConfig,
     admission: Admission
@@ -110,21 +110,21 @@ pub fn create_with(r: Random, alpn: String, take s: Settings) -> Result[Endpoint
 /// An endpoint for an existing protected key. `public` is the key's public half. A key that
 /// signs must match it; a key that only serves (`tls_serve`) cannot show it, so its holder
 /// vouches for it. The key's uses fix the roles: `tls_serve` accepts, `sign(ed25519)` dials.
-pub fn from_key(r: Random, alpn: String, take key: Secret, public: Bytes) -> Result[Endpoint, Error] {
+pub fn from_key(r: Random, alpn: String, take key: Secret[Bytes], public: Bytes) -> Result[Endpoint, Error] {
     from_key_with(r, alpn, take key, public, defaults())
 }
 
 pub fn from_key_with(
     r: Random,
     alpn: String,
-    take key: Secret,
+    take key: Secret[Bytes],
     public: Bytes,
     take s: Settings,
 ) -> Result[Endpoint, Error] {
     if list.len(public) != ID_BYTES {
         return Error(InvalidId)
     }
-    let dial_key: Option[Secret] = match secret.narrow(key, "sign(ed25519)") {
+    let dial_key: Option[Secret[Bytes]] = match secret.narrow(key, "sign(ed25519)") {
         Ok(k) => Some(take k),
         Error(_) => None,
     }
@@ -135,7 +135,7 @@ pub fn from_key_with(
             return Error(KeyMismatch)
         }
     }
-    let serve_key: Option[Secret] = match secret.narrow(key, "tls_serve") {
+    let serve_key: Option[Secret[Bytes]] = match secret.narrow(key, "tls_serve") {
         Ok(k) => Some(take k),
         Error(_) => None,
     }
@@ -195,7 +195,7 @@ fn transport(alpn: String, s: Settings) -> quic.TransportConfig {
     )
 }
 
-fn seal(take b: Bytes, uses: String) -> Result[Secret, Error] {
+fn seal(take b: Bytes, uses: String) -> Result[Secret[Bytes], Error] {
     match secret.seal(take b, uses) {
         Ok(take s) => Ok(take s),
         Error((err, _)) => Error(Secret(err)),

@@ -1,5 +1,5 @@
 // RFC 8032 section 7.1, test 1.
-fn client_key() -> Secret {
+fn client_key() -> Secret[Bytes] {
     let seed = match secret.seal(
         clone(
             b"\x9d\x61\xb1\x9d\xef\xfd\x5a\x60\xba\x84\x4a\xf4\x92\xec\x2c\xc4\x44\x49\xc5\x69\x7b\x32\x69\x19\x70\x3b\xac\x03\x1c\xae\x7f\x60",
@@ -55,7 +55,7 @@ fn deny(reason: String) -> Bytes {
 
 // The CA and leaf std's loopback TLS laws draw from provide.random(6455); the Tls grant
 // pins the SHA-256 of this CA's PEM, so the draw order must not change.
-fn server_identity() -> (List[Bytes], Secret, Bytes) {
+fn server_identity() -> (List[Bytes], Secret[Bytes], Bytes) {
     let v = provide.random(6455)
     let mut ca_public: Bytes = list.with_capacity(65)
     let ca_key = result.unwrap(secret.sign_key(P256, v, "sign(p256)", mut ca_public))
@@ -128,7 +128,7 @@ type Peer: send {
     clock: Clock,
     deadline: u64,
     chain: List[Bytes],
-    key: Secret,
+    key: Secret[Bytes],
     port: u16
 }
 

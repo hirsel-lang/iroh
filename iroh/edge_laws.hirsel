@@ -2,7 +2,7 @@ fn edge_routes(addr: Addr) -> edge.Routes {
     edge.Routes(direct: [addr], relay: None)
 }
 
-fn edge_hub(r: Random, sk: Secret, pk: Bytes, other: Secret, id: Bytes) -> Hub {
+fn edge_hub(r: Random, sk: Secret[Bytes], pk: Bytes, other: Secret[Bytes], id: Bytes) -> Hub {
     let mut h = hub(result.unwrap(iroh.from_key(r, edge.ALPN, secret.share(sk), pk)), 4500)
     let service = result.unwrap(iroh.from_key(r, edge.ALPN, secret.share(other), id))
     let _ = join(mut h, take service, 4501)

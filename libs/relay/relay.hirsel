@@ -403,7 +403,7 @@ pub fn connect(
     random: Random,
     take trust: Trust,
     url: String,
-    key: Secret,
+    key: Secret[Bytes],
     deadline: u64,
 ) -> Result[Relay, Error] waits {
     let Target(canonical: take canonical, dial: take dial) = target(url)?

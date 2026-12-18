@@ -30,7 +30,7 @@ const KEY_USES: String = "sign(ed25519) tls_serve"
 
 /// The endpoint key whose RFC 8032 secret is the 32 bytes of `seed`, and its public half:
 /// the identity the upstream endpoint derives when those bytes are its secret key.
-pub fn identity(seed: Secret) -> Result[(Secret, Bytes), KeyError] {
+pub fn identity(seed: Secret[Bytes]) -> Result[(Secret[Bytes], Bytes), KeyError] {
     let mut public: Bytes = list.with_capacity(32)
     let key = secret.sign_key_from_seed(Ed25519, seed, KEY_USES, mut public)?
     Ok((take key, take public))

@@ -59,7 +59,7 @@ type Job: send {
     clock: Clock,
     deadline: u64,
     chain: List[Bytes],
-    key: Secret,
+    key: Secret[Bytes],
     port: u16,
     clients: u64,
     commands: Receiver[Command]
@@ -75,7 +75,7 @@ type Fixture {
 
 // The CA and leaf std's loopback TLS laws draw from provide.random(6455); the Tls grant
 // pins the SHA-256 of this CA's PEM, so the draw order must not change.
-fn identity() -> (List[Bytes], Secret, Bytes) {
+fn identity() -> (List[Bytes], Secret[Bytes], Bytes) {
     let v = provide.random(6455)
     let mut ca_public: Bytes = list.with_capacity(65)
     let ca_key = result.unwrap(secret.sign_key(P256, v, "sign(p256)", mut ca_public))
@@ -228,7 +228,7 @@ fn login(
     clock: Clock,
     deadline: u64,
     chain: List[Bytes],
-    key: Secret,
+    key: Secret[Bytes],
     canonical: String,
 ) -> Result[(Client, Bytes), String] waits {
     let until = At(clock, deadline)

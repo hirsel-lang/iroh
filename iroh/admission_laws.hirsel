@@ -3,7 +3,7 @@
 
 const ALPN: String = "hirsel/admission-law/1"
 
-fn key(r: Random, uses: String) -> (Secret, Bytes) {
+fn key(r: Random, uses: String) -> (Secret[Bytes], Bytes) {
     let mut public: Bytes = list.with_capacity(32)
     let k = result.unwrap(secret.sign_key(Ed25519, r, uses, mut public))
     (take k, take public)

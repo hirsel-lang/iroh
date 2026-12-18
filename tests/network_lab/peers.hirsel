@@ -15,7 +15,7 @@ fn transport(protocol: String) -> quic.TransportConfig {
     )
 }
 
-fn material(r: Random, policy: String) -> Secret {
+fn material(r: Random, policy: String) -> Secret[Bytes] {
     let mut random: Bytes = list.with_capacity(32)
     host.random(r, mut random)
     result.unwrap(secret.seal(take random, policy))
