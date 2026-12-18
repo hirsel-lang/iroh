@@ -62,7 +62,12 @@ fn flush(
     ))
 }
 
-fn burst(mut s: UdpSocket, clock: Clock, leg: path_driver.LegWrite, out: Stdout) -> Bytes waits {
+fn burst(
+    mut s: UdpSocket,
+    clock: Clock,
+    leg: path_driver.LegWrite,
+    out: Stdout,
+) -> (Bytes, List[UdpPacket]) waits {
     let mut buf: Bytes = list.with_capacity(65536)
     let mut packets: List[UdpPacket] = list.with_capacity(64)
     let _ = result
@@ -80,15 +85,75 @@ fn burst(mut s: UdpSocket, clock: Clock, leg: path_driver.LegWrite, out: Stdout)
             && leg.written == list.len(buf)
             && leg.written == leg.attempted,
     )
-    let UdpPacket(at, len, truncated, ..) = packets[0]
-    assert(!truncated && len > 0)
     log(
         out, "LegWrite conn=\(leg.scope.conn_gen) admission=\(leg.admission) attempted=\(leg.attempted) written=\(leg.written) datagrams=\(leg.datagrams) received=\(list.len(buf))",
     )
-    clone(list.slice(buf, at, at + len))
+    (take buf, take packets)
 }
 
-fn paced_bulk(dir: Dir, n: Net, wall: Clock, r: Random, out: Stdout, shared: bool) waits {
+// Use the lab's authenticated peer association for the captured UDP prefix.
+// The reverse ACK path is in memory at the same virtual instant.
+fn consume(
+    mut p: network_lab.Pair,
+    now: u64,
+    mut buf: Bytes,
+    packets: List[UdpPacket],
+    out: Stdout,
+) waits {
+    for packet in packets {
+        let UdpPacket(at, len, ecn, truncated, ..) = packet
+        assert(!truncated && len > 0)
+        result
+            .unwrap(path_driver.receive(
+            mut p.server.driver,
+            mut p.server.ep,
+            now,
+            now,
+            path_driver.Packet(from: network_lab.CLIENT, ecn, at, len),
+            mut buf,
+            mut p.server.events,
+        ))
+    }
+    let mut got: Bytes = list.with_capacity(65536)
+    let _ = result.unwrap(quic.read(mut p.server.ep, p.server.handle, p.stream, mut got))
+    assert(list.len(got) > 0 && got == list.filled(list.len(got), 7u8))
+    log(out, "QUIC stream at=\(now) fresh=\(list.len(got))")
+}
+
+fn acknowledge(mut p: network_lab.Pair, addr: Addr, out: Stdout) waits {
+    let now = p.now
+    let mut ack = result.unwrap(path_driver.poll(mut p.server.driver, mut p.server.ep, now, now))
+    let mut count = 0u64
+    for packet in ack.packets {
+        if let Transmit(to, at, len, ecn, send_at) = packet {
+            assert(send_at == now && to == network_lab.CLIENT)
+            result
+                .unwrap(path_driver.receive(
+                mut p.client.driver,
+                mut p.client.ep,
+                now,
+                now,
+                path_driver.Packet(from: addr, ecn, at, len),
+                mut ack.data,
+                mut p.client.events,
+            ))
+            count += 1
+        }
+    }
+    assert(count > 0)
+    result.unwrap(path_driver.committed(mut p.server.driver, mut p.server.ep, now, now, count))
+    log(out, "QUIC reverse packets=\(count) at=\(now)")
+}
+
+fn paced_bulk(
+    dir: Dir,
+    n: Net,
+    wall: Clock,
+    r: Random,
+    out: Stdout,
+    shared: bool,
+    acked: bool,
+) waits {
     let opts = UdpOptions(
         slots: 64,
         slot_bytes: 2048,
@@ -110,7 +175,15 @@ fn paced_bulk(dir: Dir, n: Net, wall: Clock, r: Random, out: Stdout, shared: boo
         fail("no QUIC burst")
     }
     let _ = option.unwrap(path_driver.finish(mut guard, 1, first.admission))
-    let payload = burst(mut receiver, wall, first, out)
+    let (take captured, take packets) = burst(mut receiver, wall, first, out)
+    let UdpPacket(at, len, truncated, ..) = packets[0]
+    assert(!truncated && len > 0)
+    let payload = clone(list.slice(captured, at, at + len))
+    if acked {
+        let mut buf = take captured
+        consume(mut pair, start, mut buf, packets, out)
+        acknowledge(mut pair, addr, out)
+    }
     pressure(
         dir,
         n,
@@ -118,6 +191,7 @@ fn paced_bulk(dir: Dir, n: Net, wall: Clock, r: Random, out: Stdout, shared: boo
         out,
         payload,
         shared,
+        acked,
         time,
         mut h,
         mut pair,
@@ -130,6 +204,7 @@ fn paced_bulk(dir: Dir, n: Net, wall: Clock, r: Random, out: Stdout, shared: boo
 }
 
 fn while_bulk_pending(
+    acked: bool,
     mut pair: network_lab.Pair,
     r: Random,
     addr: Addr,
@@ -162,10 +237,21 @@ fn while_bulk_pending(
         fail("third connection")
     }
     log(out, "connections cap=1 second=Limit cap=2 second=Ok third=Limit")
+    // An immediate ACK reopens the congestion window. Drain the residual
+    // burst credit at this same instant, then require a future pacer wake.
+    if acked {
+        let Issued(rest) = flush(mut pair, mut guard, mut socket, time, wall, 2) else {
+            fail("ACK did not release residual burst")
+        }
+        let _ = option.unwrap(path_driver.finish(mut guard, 2, rest.admission))
+        let (take captured, take packets) = burst(mut receiver, wall, rest, out)
+        let mut buf = take captured
+        consume(mut pair, start, mut buf, packets, out)
+    }
     let Idle(
         next_mono: Some(wake),
         ..,
-    ) = flush(mut pair, mut guard, mut socket, time, wall, 2) else {
+    ) = flush(mut pair, mut guard, mut socket, time, wall, 3) else {
         fail("no wake deadline")
     }
     assert(wake > start && wake < start + SECOND)
@@ -173,22 +259,35 @@ fn while_bulk_pending(
     let Idle(
         next_mono: Some(again),
         ..,
-    ) = flush(mut pair, mut guard, mut socket, time, wall, 3) else {
+    ) = flush(mut pair, mut guard, mut socket, time, wall, 4) else {
         fail("early write")
     }
     assert(again == wake && path_driver.pending(guard) == None)
     clock.advance_to(mut h, wake)
-    network_lab.tick(mut pair.client, wake)
-    let Issued(next) = flush(mut pair, mut guard, mut socket, time, wall, 4) else {
+    // A pacer wake is ready on poll, without a timeout. The loss-control
+    // case instead needs timeout processing for the unacknowledged burst.
+    if acked {
+        assert(wake - start < network_lab.MS)
+    } else {
+        assert(wake - start >= network_lab.MS)
+        network_lab.tick(mut pair.client, wake)
+    }
+    let Issued(next) = flush(mut pair, mut guard, mut socket, time, wall, 5) else {
         fail("missed QUIC wake")
     }
     let accepted = option.unwrap(path_driver.pending(guard))
     assert(accepted.boot_time == wake && next.admission == accepted.id)
-    let _ = burst(mut receiver, wall, next, out)
-    log(out, "QUIC start=\(start) wake=\(wake) early=Idle admitted=\(accepted.boot_time)")
+    let (take received, take packets) = burst(mut receiver, wall, next, out)
+    if acked {
+        let mut buf = take received
+        consume(mut pair, wake, mut buf, packets, out)
+    }
+    log(
+        out, "QUIC acked=\(acked) start=\(start) wake=\(wake) early=Idle admitted=\(accepted.boot_time)",
+    )
     let stop = option.unwrap(path_driver.shutdown(mut guard, 5, 1))
     assert(stop.pending_admitted == 1)
-    let _ = option.unwrap(path_driver.finish(mut guard, 4, accepted.id))
+    let _ = option.unwrap(path_driver.finish(mut guard, 5, accepted.id))
     assert(path_driver.pending(guard) == None)
     quic.close(mut pair.client.ep, pair.client.handle, 0, b"")
 }
@@ -288,6 +387,7 @@ fn pressure(
     out: Stdout,
     payload: Bytes,
     shared: bool,
+    acked: bool,
     time: Clock,
     mut h: ClockHand,
     mut pair: network_lab.Pair,
@@ -369,6 +469,7 @@ fn pressure(
         out, "shared=\(shared) bulk_pending=\(option.unwrap(path_driver.pending(guards[0])).id) bulk_bytes=\(bulk_cost) control_budget=\(cap.queued)",
     )
     while_bulk_pending(
+        acked,
         mut pair,
         r,
         addr,
@@ -516,9 +617,11 @@ fn pressure(
 
 @test
 fn paced_socket_under_pressure(dir: Dir, n: Net, wall: Clock, r: Random, out: Stdout) waits {
-    for shared in [false, true] {
-        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
-        let d = result.unwrap(host.mkdtemp(dir, mut name))
-        paced_bulk(d, n, wall, r, out, shared)
+    for acked in [false, true] {
+        for shared in [false, true] {
+            let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+            let d = result.unwrap(host.mkdtemp(dir, mut name))
+            paced_bulk(d, n, wall, r, out, shared, acked)
+        }
     }
 }
