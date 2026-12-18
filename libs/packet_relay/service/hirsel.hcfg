@@ -19,9 +19,15 @@ pkg_v1.Package(
         sources: [
             ("constraints_laws.hirsel", "packet_relay_service"),
             ("service_laws.hirsel", "packet_relay_service"),
+            ("writer_laws.hirsel", "packet_relay_service"),
         ],
         root_limit: Some(33554432),
         grants: [Dir("."), Tasks],
-        runs: [],
+        runs: [
+            (
+                "hirsel.ai/packet_relay_service@1/packet_relay_service/control_service_during_bulk_stall",
+                TestRun(grant_change: Some(ReplaceAll([Dir("."), Stdout]))),
+            ),
+        ],
     )),
 )

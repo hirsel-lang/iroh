@@ -1,0 +1,246 @@
+const SECOND: u64 = 1000000000
+
+const STALL: u64 = 5000000000
+
+const RETRY: u64 = 250000000
+
+type Writer {
+    ready_at: u64
+}
+
+fn trace(out: Stdout, text: String) waits {
+    result.unwrap(stdout.write_line(out, text))
+}
+
+fn writer_grant(id: u64, class: Class) -> Grant {
+    let mut g = grant(id, id, id, id, 8 * SECOND)
+    g.class = class
+    g.mtu = 49153
+    g.bytes = 8 * CONTROL_BYTES
+    g.attempts = 16
+    g
+}
+
+fn wire_for(h: Mapping, n: u64) -> Bytes {
+    let c = result.unwrap(packet_relay.installed(provision(h), 3, 49153))
+    result.unwrap(packet_relay.frame(c, list.filled(n - 34, 7u8), 3))
+}
+
+fn receipt(out: Stdout, s: Service, d: PoolDelta, cause: Cause, id: u64, units: u64) waits {
+    let from_state: State = if cause == Hold {
+        Available
+    } else {
+        Reserved
+    }
+    let to_state: State = match cause {
+        Hold => Reserved,
+        Forward => Spent,
+        Cancel => Available,
+        Crash => Stranded,
+    }
+    assert(d == PoolDelta(pool: Transit(1), reservation_id: id, from_state, to_state, units, cause))
+    let label = match d.cause {
+        Hold => "Hold",
+        Forward => "Forward",
+        Cancel => "Cancel",
+        Crash => "Crash",
+    }
+    let b = s.journal.balance
+    assert(b.funded == b.available + b.reserved + b.spent + b.stranded)
+    assert(valid(s.journal))
+    trace(
+        out, "at=\(s.routes.now) \(label) id=\(d.reservation_id) units=\(d.units) available=\(b.available) reserved=\(b.reserved) spent=\(b.spent) stranded=\(b.stranded)",
+    )
+}
+
+// Both writer arrangements use this same edge. An unavailable writer must
+// leave the queued item uncharged, so the real timer can still return it.
+fn try_write(mut s: Service, w: Writer, class: Class, now: u64, out: Stdout) -> Option[u64] waits {
+    let i = option.unwrap(pending(s, class))
+    let id = s.queue[i].id
+    let h = s.queue[i].handle
+    let attempts = s.queue[i].remaining
+    let deadline = option.unwrap(timer(s, class))
+    let frame_bytes = list.len(s.queue[i].wire)
+    let name = if class == Control {
+        "Control"
+    } else {
+        "Bulk"
+    }
+    trace(
+        out, "at=\(now) \(name) id=\(id) cells=\(list.len(s.queue)) frame=\(frame_bytes) remaining=\(attempts) timer=\(deadline) ready_at=\(w.ready_at)",
+    )
+    if now < w.ready_at {
+        assert(!s.queue[i].charged && attempts == 2)
+        return None
+    }
+    if !s.queue[i].charged {
+        let payment = result.unwrap(charge(mut s, class, id, now))
+        receipt(out, s, payment, Forward, id, frame_bytes * 4)
+    }
+    let sent = result.unwrap(issue(mut s, class, id, now))
+    let at = s.routes.now
+    let client = result.unwrap(packet_relay.installed(provision(h), 3, 49153))
+    assert(sent.destination == 999 && list.len(sent.wire) == frame_bytes)
+    assert(
+        result.unwrap(packet_relay.receive(client, sent.wire))
+            == list.filled(frame_bytes - 34, 7u8),
+    )
+    trace(
+        out, "at=\(at) issued=\(name) id=\(id) attempt=\(3 - attempts) frame=\(list.len(sent.wire))",
+    )
+    Some(at)
+}
+
+fn trips(gap: u64) -> bool {
+    gap > 2 * SECOND
+}
+
+fn stalled(dir: Dir, out: Stdout, shared: bool) waits {
+    let bulk = Writer(ready_at: STALL)
+    let control = if shared {
+        bulk
+    } else {
+        Writer(ready_at: 0)
+    }
+    let mut cap = limits(2, 1, 1)
+    cap.frame = 49153
+    cap.queued = 196612
+    cap.rate = cap.queued
+    cap.control_reserve = 5 * CONTROL_BYTES
+    let fund_bytes = cap.queued + cap.control_reserve
+    let mut s = start(dir, Transit(1), fund_bytes, cap)
+    let a = writer_grant(1, Bulk)
+    let b = writer_grant(2, Control)
+    let h = result.unwrap(authorize(mut s, approved(a), 0))
+    let k = result.unwrap(authorize(mut s, approved(b), 0))
+    assert(authorize(mut s, approved(writer_grant(3, Bulk)), 0) == Error(Full))
+    let left = wire_for(h, cap.frame)
+    let right = wire_for(k, 49152)
+    let end = STALL + SECOND
+    assert(CONTROL_BYTES == 196608 && cap.retries == 1)
+    assert(enqueue(mut s, Some(session(b)), k, wire_for(k, 37), end, 2, 0) == Error(Exhausted))
+    assert(
+        enqueue(mut s, Some(session(b)), k, wire_for(k, cap.frame), end, 1, 0) == Error(Exhausted),
+    )
+    trace(
+        out, "shared=\(shared) funded=\(s.journal.balance.funded) mappings=\(list.len(s.routes.entries)) limit=\(cap.total) queue=\(cap.queued) control=\(CONTROL_BYTES) rate=\(cap.rate) retries=\(cap.retries) extra_mapping=Full extra_retry=Exhausted oversize=Exhausted",
+    )
+    let blocked = result.unwrap(enqueue(mut s, Some(session(a)), h, left, end, 1, 0))
+    receipt(out, s, blocked, Hold, 1, cap.queued)
+    assert(s.bulk == cap.rate && s.journal.balance.available == cap.control_reserve)
+    assert(try_write(mut s, bulk, Bulk, 0, out) == None)
+    let mut last = 0u64
+    let mut gap = 0u64
+    let mut beats: List[u64] = list.new()
+    let mut returned = 0u64
+    for tick in 1u64 .. 6 {
+        let now = tick * SECOND
+        assert(timer(s, Bulk) == Some(end))
+        assert(result.unwrap(expire(mut s, Bulk, now)) == None)
+        assert(enqueue(mut s, Some(session(a)), h, left, end, 1, now) == Error(Backpressure))
+        if timer(s, Control) == Some(now) {
+            let refund = option.unwrap(result.unwrap(expire(mut s, Control, now)))
+            receipt(out, s, refund, Cancel, tick, CONTROL_BYTES)
+            returned += refund.units
+            assert(cancel(mut s, Control, refund.reservation_id) == Error(Stale))
+        }
+        let d = result.unwrap(enqueue(mut s, Some(session(b)), k, right, now + SECOND, 1, now))
+        receipt(out, s, d, Hold, tick + 1, CONTROL_BYTES)
+        let id = d.reservation_id
+        assert(list.len(s.queue) == 2 && s.control == CONTROL_BYTES)
+        assert(timer(s, Control) == Some(now + SECOND))
+        assert(enqueue(mut s, Some(session(b)), k, right, end, 0, now) == Error(Backpressure))
+        trace(out, "at=\(s.routes.now) both=Backpressure window=\(s.window) used=\(s.control)")
+        let issued = try_write(mut s, control, Control, now, out)
+        if let Some(at) = issued {
+            gap = order.max(gap, at - last)
+            last = at
+            list.push(mut beats, at)
+            assert(cancel(mut s, Control, id) == Error(Stale))
+        }
+        if now < STALL {
+            assert(try_write(mut s, bulk, Bulk, now, out) == None)
+            if let Some(at) = issued {
+                let retry = option.unwrap(try_write(mut s, control, Control, at + RETRY, out))
+                assert(retry - at == 250000000 && timer(s, Control) == None)
+                let Error(Stale) = issue(mut s, Control, id, retry) else {
+                    fail("third issue")
+                }
+                assert(
+                    enqueue(mut s, Some(session(b)), k, right, end, 0, now + SECOND - 1)
+                        == Error(RateLimited),
+                )
+                trace(
+                    out, "at=\(s.routes.now) id=\(id) retry_gap=\(retry - at) third=Stale admission=RateLimited",
+                )
+            } else {
+                assert(result.unwrap(expire(mut s, Control, now + SECOND - 1)) == None)
+                assert(timer(s, Control) == Some(now + SECOND))
+            }
+            assert(try_write(mut s, bulk, Bulk, now + SECOND - 1, out) == None)
+        }
+    }
+    assert(last == STALL && trips(gap) == shared)
+    if shared {
+        assert(beats == [STALL] && gap == STALL)
+    } else {
+        assert(beats == [SECOND, 2 * SECOND, 3 * SECOND, 4 * SECOND, STALL] && gap == SECOND)
+    }
+    trace(
+        out, "beats=\(list.len(beats)) max_gap=\(gap) breaker=\(2 * SECOND) tripped=\(trips(gap))",
+    )
+
+    // At release, stop before the bulk write and before the last control retry.
+    let i = option.unwrap(pending(s, Control))
+    assert(s.queue[i].charged && s.queue[i].remaining == 1)
+    assert(list.len(s.queue) == 2 && timer(s, Bulk) == Some(end))
+    trace(
+        out, "at=\(s.routes.now) shutdown cells=\(list.len(s.queue)) charged_id=\(s.queue[i].id) retry_left=\(s.queue[i].remaining) held_id=\(blocked.reservation_id)",
+    )
+    let refund = result.unwrap(cancel(mut s, Bulk, blocked.reservation_id))
+    receipt(out, s, refund, Cancel, 1, cap.queued)
+    returned += refund.units
+    assert(timer(s, Bulk) == None && timer(s, Control) == Some(end))
+    assert(cancel(mut s, Bulk, 1) == Error(Stale))
+    let Error(Stale) = issue(mut s, Bulk, 1, STALL) else {
+        fail("cancelled bulk issued")
+    }
+    let spent = list.len(beats) * CONTROL_BYTES
+    assert(spent + returned == fund_bytes)
+    result.unwrap(close(take s))
+    let (take fresh, take r) = result.unwrap(recover(dir, Transit(1), cap))
+    let mut next = take fresh
+    let bal = r.balance
+    assert(
+        bal
+            == PoolReconciled(
+                pool: Transit(1),
+                funded: fund_bytes,
+                available: returned,
+                reserved: 0,
+                spent,
+                stranded: 0,
+            ),
+    )
+    assert(list.len(r.deltas) == 0 && boot(next) == 2 && list.len(next.queue) == 0)
+    assert(timer(next, Bulk) == None && timer(next, Control) == None)
+    let Error(Stale) = issue(mut next, Control, 6, STALL) else {
+        fail("closed retry issued")
+    }
+    trace(
+        out, "close=Ok reopen=\(boot(next)) cells=\(list.len(next.queue)) deltas=\(list.len(r.deltas)) cancelled_bulk=Stale closed_retry=Stale returned=\(returned) available=\(bal.available) reserved=\(bal.reserved) spent=\(bal.spent) stranded=\(bal.stranded)",
+    )
+    result.unwrap(close(take next))
+}
+
+@test
+fn control_service_during_bulk_stall(dir: Dir, out: Stdout) -> Result[(), ()] waits {
+    assert(!trips(2000000000) && trips(2000000001))
+    for shared in [false, true] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(host.mkdtemp(dir, mut name))
+        stalled(d, out, shared)
+    }
+    Ok(())
+}
