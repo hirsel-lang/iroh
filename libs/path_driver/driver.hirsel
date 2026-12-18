@@ -79,9 +79,9 @@ pub fn cancel(mut d: Dials, generation: u64) -> bool {
 }
 
 type Samples {
-    candidate: u32,
+    contact: TransportContact,
+    latest: Progress,
     start: u64,
-    last: u64,
     count: u64,
 }
 
@@ -92,7 +92,7 @@ pub opaque type Driver {
     path: u32,
     path_gen: u64,
     contact: TransportContact,
-    rtt: u64,
+    metrics: paths.SelectionCandidate,
     last: u64,
     progress: u64,
     selected_at: u64,
@@ -179,7 +179,7 @@ pub fn bind(
                 path: 0,
                 path_gen: 1,
                 contact,
-                rtt: paths.DEFAULT_INITIAL_RTT_NS,
+                metrics: ranked(contact, paths.DEFAULT_INITIAL_RTT_NS, 0, 0),
                 last: now,
                 progress: now,
                 selected_at: now,
@@ -246,7 +246,12 @@ pub fn open(
     Ok(quic.open_path(mut ep, d.handle, to, mono) ?=> |_| Transport)
 }
 
-fn ranked(c: TransportContact, rtt: u64) -> paths.SelectionCandidate {
+fn ranked(
+    c: TransportContact,
+    rtt: u64,
+    loss_rate_ppm: u32,
+    consecutive_losses: u32,
+) -> paths.SelectionCandidate {
     let path = if c.carrier == Direct {
         paths.ip_path(c.addr)
     } else {
@@ -255,8 +260,8 @@ fn ranked(c: TransportContact, rtt: u64) -> paths.SelectionCandidate {
     paths.SelectionCandidate(
         path: take path,
         rtt_ns: rtt,
-        loss_rate_ppm: 0,
-        consecutive_losses: 0,
+        loss_rate_ppm,
+        consecutive_losses,
         remote_status: Available,
         relay_degraded: false,
         validated: true,
@@ -269,6 +274,66 @@ pub type Progress: key {
     measured_at: u64,
     rtt: u64,
     delivered: u64,
+    loss_rate_ppm: u32,
+    consecutive_losses: u32,
+}
+
+fn improves(
+    old: paths.SelectionCandidate,
+    switch_cost: u64,
+    c: TransportContact,
+    sample: Progress,
+) -> bool {
+    let policy = paths.default_policy()
+    let cost = int.saturating_add(sample.rtt, switch_cost)
+    let next = ranked(c, cost, sample.loss_rate_ppm, sample.consecutive_losses)
+    paths.lower_cost(policy, next, old)
+        && paths.select_best(policy, Some(clone(old.path)), [clone(old), clone(next)])
+            == Some(clone(next.path))
+}
+
+fn record_progress(mut d: Driver, sample: Progress) {
+    d.metrics = ranked(d.contact, sample.rtt, sample.loss_rate_ppm, sample.consecutive_losses)
+    d.progress = sample.measured_at
+}
+
+/// Keep a single nomination. A losing interval retains its timestamp to
+/// reject replays but contributes neither time nor samples to the next run.
+fn sustained(
+    mut d: Driver,
+    c: TransportContact,
+    sample: Progress,
+    now: u64,
+) -> Result[bool, Reason] {
+    let at = sample.measured_at
+    let mut history = Samples(contact: c, latest: sample, start: at, count: 0)
+    if let Some(h) = d.samples {
+        if h.latest.path_id == sample.path_id && h.contact == c {
+            if at <= h.latest.measured_at {
+                return Error(Stale)
+            }
+            if h.count > 0 && now - h.start < d.approval.progress_window {
+                history.start = h.start
+                history.count = h.count
+            } else if h.count > 0 && now - h.latest.measured_at < d.approval.progress_window {
+                history.start = h.latest.measured_at
+                history.count = 1
+            }
+        }
+    }
+    let delivered = sample.delivered >= int.widen(d.approval.min_mtu)
+    if delivered && improves(d.metrics, d.approval.switch_cost, c, sample) {
+        history.count = int.saturating_add(history.count, 1)
+    } else {
+        history.count = 0
+    }
+    let elapsed = at - history.start
+    let ready = history.count >= 3 && elapsed >= paths.SEC_NS && sample.rtt <= elapsed / 2
+    d.samples = Some(take history)
+    if !delivered {
+        return Error(NoProgress)
+    }
+    Ok(ready)
 }
 
 /// Only newly acknowledged profile-sized payload is progress. A small successful
@@ -286,12 +351,11 @@ pub fn progress(
         || at > now
         || at < d.selected_at
         || now - at >= d.approval.progress_window
-        || sample.rtt == 0 {
+        || sample.rtt == 0
+        || sample.loss_rate_ppm > paths.LOSS_PPM_SCALE {
         return Error(Stale)
     }
-    if sample.delivered < int.widen(d.approval.min_mtu) {
-        return Error(NoProgress)
-    }
+    let expired = now - d.progress >= d.approval.progress_window
     for p in quic.paths(ep, d.handle) {
         if p.id != sample.path_id || p.closing || !p.validated {
             continue
@@ -303,41 +367,20 @@ pub fn progress(
             if at < d.progress {
                 return Error(Stale)
             }
-            d.rtt = sample.rtt
-            d.progress = at
+            if sample.delivered < int.widen(d.approval.min_mtu) {
+                return Error(NoProgress)
+            }
+            record_progress(mut d, sample)
+            if let Some(mut h) = d.samples {
+                if expired || !improves(d.metrics, d.approval.switch_cost, h.contact, h.latest) {
+                    h.count = 0
+                }
+            }
             return Ok(None)
         }
-        let mut history = Samples(candidate: p.id, start: at, last: at, count: 1)
-        if let Some(h) = d.samples {
-            if h.candidate == p.id {
-                if at <= h.last {
-                    return Error(Stale)
-                }
-                if at - h.last < d.approval.progress_window {
-                    history.start = h.start
-                    history.count = int.saturating_add(h.count, 1)
-                }
-            }
-        }
-        let elapsed = at - history.start
-        let promote = history.count >= 3 && elapsed >= paths.SEC_NS && sample.rtt <= elapsed / 2
-        d.samples = Some(take history)
-        if now - d.progress < d.approval.progress_window {
-            if !promote {
-                return Ok(None)
-            }
-            let cost = int.saturating_add(sample.rtt, d.approval.switch_cost)
-            let old = ranked(d.contact, d.rtt)
-            let next = ranked(c, cost)
-            if cost > d.rtt
-                || paths.select_best(
-                    paths.default_policy(),
-                    Some(clone(old.path)),
-                    [clone(old), clone(next)],
-                )
-                    != Some(clone(next.path)) {
-                return Ok(None)
-            }
+        // Expiry is mandatory failover, independent of price or dwell.
+        if !sustained(mut d, c, sample, now)? && !expired {
+            return Ok(None)
         }
         if list.len(d.staged) > 0 {
             return Error(Busy)
@@ -346,7 +389,7 @@ pub fn progress(
             return Error(Exhausted)
         }
         quic.select_route(mut ep, d.handle, p.id) ?=> |_| Transport
-        if d.path != 0 && now - d.progress >= d.approval.progress_window {
+        if d.path != 0 && expired {
             if let Error(_) = quic.close_path(mut ep, d.handle, d.path, 0, mono) {
                 let _ = retire(mut d, mut ep, d.generation, Transport)
                 return Error(Transport)
@@ -357,8 +400,7 @@ pub fn progress(
         d.contact = c
         d.path_gen += 1
         changed(mut d, c, true)
-        d.rtt = sample.rtt
-        d.progress = at
+        record_progress(mut d, sample)
         d.samples = None
         return Ok(Some(Moved(
             context: d.approval.context,

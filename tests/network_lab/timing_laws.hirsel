@@ -100,6 +100,8 @@ fn live_pair(r: Random) -> network_lab.Pair {
     let mut pair = network_lab.connect(r, network_lab.router(79, false, false), true)
     let at = END - 8000000
     let delivered = path_driver.Progress(
+        loss_rate_ppm: 0,
+        consecutive_losses: 0,
         conn_gen: 1,
         path_id: 0,
         measured_at: at,
@@ -322,6 +324,8 @@ fn critical_path_counts_delivered_stream_bytes(r: Random) {
     assert(pair.net.relay_bytes - before > count)
     let elapsed = pair.now - begin
     let sample = path_driver.Progress(
+        loss_rate_ppm: 0,
+        consecutive_losses: 0,
         conn_gen: 1,
         path_id: 0,
         measured_at: pair.now,

@@ -137,6 +137,16 @@ fn key_better(a: SortKey, b: SortKey) -> bool noalloc {
     a.score_ns < b.score_ns
 }
 
+/// Compare projected costs independently of tier preference. A preferred
+/// carrier still needs a strict gain when moving a working connection.
+pub fn lower_cost(
+    policy: SelectionPolicy,
+    candidate: SelectionCandidate,
+    current: SelectionCandidate,
+) -> bool noalloc {
+    candidate_key(policy, candidate).score_ns < candidate_key(policy, current).score_ns
+}
+
 /// Returns `Some(path)` when selection should change or initialize, or `None` when
 /// the current selection should remain unchanged (or no usable path exists).
 pub fn select_best(

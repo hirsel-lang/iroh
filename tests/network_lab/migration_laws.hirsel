@@ -8,6 +8,8 @@ fn sample(
         mut p.driver,
         mut p.ep,
         path_driver.Progress(
+            loss_rate_ppm: 0,
+            consecutive_losses: 0,
             conn_gen: 1,
             path_id: path,
             measured_at: at,

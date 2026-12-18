@@ -1,0 +1,385 @@
+// Validation and stream traffic use the negotiated QUIC connection. The owner
+// supplies scripted delivery intervals on the virtual clock, in nanoseconds.
+fn validated(mut pair: network_lab.Pair, addr: Addr) -> u32 {
+    let id = result
+        .unwrap(path_driver.open(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        addr,
+        pair.now,
+        pair.now,
+    ))
+    network_lab.run_for(mut pair, 20 * network_lab.MS)
+    for p in quic.paths(pair.client.ep, pair.client.handle) {
+        if p.id == id && p.peer == addr && p.validated && !p.closing {
+            return id
+        }
+    }
+    fail("no validated alternative")
+}
+
+fn interval(
+    mut pair: network_lab.Pair,
+    id: u32,
+    addr: Addr,
+    at: u64,
+    rtt: u64,
+    ppm: u32,
+    losses: u32,
+) -> Option[path_driver.Event] {
+    assert(at >= pair.now)
+    pair.now = at
+    assert(network_lab.route(mut pair.net, true, addr, 1200) != None)
+    let observation = path_driver.Progress(
+        loss_rate_ppm: ppm,
+        consecutive_losses: losses,
+        conn_gen: 1,
+        path_id: id,
+        measured_at: at,
+        rtt,
+        delivered: 1200,
+    )
+    result
+        .unwrap(path_driver.progress(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        observation,
+        at,
+        at,
+    ))
+}
+
+fn observe_route(
+    mut pair: network_lab.Pair,
+    id: u32,
+    addr: Addr,
+    at: u64,
+    rtt: u64,
+) -> Option[path_driver.Event] {
+    interval(mut pair, id, addr, at, rtt, 0, 0)
+}
+
+fn loss_interval(
+    mut pair: network_lab.Pair,
+    id: u32,
+    at: u64,
+    ppm: u32,
+    losses: u32,
+) -> Option[path_driver.Event] {
+    interval(mut pair, id, network_lab.SERVER_ALT, at, 10 * network_lab.MS, ppm, losses)
+}
+
+fn selected(pair: network_lab.Pair, id: u32, addr: Addr) {
+    assert(option.unwrap(path_driver.route(pair.client.driver)).addr == addr)
+    for p in quic.paths(pair.client.ep, pair.client.handle) {
+        if p.route {
+            assert(p.id == id && p.peer == addr && p.validated && !p.closing)
+            return
+        }
+    }
+    fail("missing QUIC route")
+}
+
+fn hold_route(mut pair: network_lab.Pair, id: u32, at: u64, rtt: u64) {
+    assert(observe_route(mut pair, id, network_lab.SERVER_ALT, at, rtt) == None)
+    selected(pair, 0, network_lab.SERVER)
+}
+
+fn switched(event: Option[path_driver.Event], id: u32, generation: u64) {
+    assert(
+        event
+            == Some(path_driver.Moved(context: 1, conn_gen: 1, path_id: id, path_gen: generation)),
+    )
+}
+
+@test
+fn selection_spike_and_same_tier_margin(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1401, false, true), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    let t = pair.now
+    let ms = network_lab.MS
+    assert(observe_route(mut pair, 0, network_lab.SERVER, t, 20 * ms) == None)
+    // 14 + 1 + 5 = 20 ms. One nanosecond more breaks the run.
+    for (
+        offset,
+        rtt,
+    ) in [
+        (0u64, 40 * ms),
+        (500u64, 40 * ms),
+        (1000u64, 14 * ms),
+        (1500u64, 14 * ms + 1),
+        (2000u64, 14 * ms),
+        (2500u64, 14 * ms + 1),
+        (3000u64, 14 * ms),
+        (3500u64, 14 * ms),
+    ] {
+        hold_route(mut pair, id, t + offset * ms, rtt)
+    }
+    switched(observe_route(mut pair, id, network_lab.SERVER_ALT, t + 4000 * ms, 14 * ms), id, 2)
+    selected(pair, id, network_lab.SERVER_ALT)
+    network_lab.echo(mut pair, block(1))
+    network_lab.check_session(pair)
+    assert(network_lab.direct_only(pair.net))
+}
+
+@test
+fn selection_cost_tie_and_mandatory_demotion(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1402, false, false), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    let t = pair.now
+    let ms = network_lab.MS
+    assert(observe_route(mut pair, 0, network_lab.SERVER, t, 20 * ms) == None)
+    for i in 0u64 .. 3 {
+        hold_route(mut pair, id, t + i * 500 * ms, 19 * ms)
+    }
+    // A strict one-nanosecond advantage crosses tiers without a 5 ms margin.
+    hold_route(mut pair, id, t + 1500 * ms, 19 * ms - 1)
+    hold_route(mut pair, id, t + 2000 * ms, 19 * ms - 1)
+    hold_route(mut pair, id, t + 2500 * ms - 1, 19 * ms - 1)
+    let start = t + 2500 * ms
+    switched(observe_route(mut pair, id, network_lab.SERVER_ALT, start, 19 * ms - 1), id, 2)
+    selected(pair, id, network_lab.SERVER_ALT)
+    network_lab.echo(mut pair, block(1))
+    assert(accepted(pair, network_lab.SERVER_ALT, Direct) > 4096)
+    network_lab.inject(mut pair.net, network_lab.CutDirect(true))
+    let dropped = pair.net.drops
+    let body = block(2)
+    network_lab.enqueue(mut pair, body)
+    network_lab.step(mut pair)
+    assert(pair.net.drops > dropped)
+    let deadline = start + 15 * network_lab.SECOND
+    assert(observe_route(mut pair, 0, network_lab.SERVER, deadline - 1, 50 * ms) == None)
+    selected(pair, id, network_lab.SERVER_ALT)
+    switched(observe_route(mut pair, 0, network_lab.SERVER, deadline, 50 * ms), 0, 3)
+    selected(pair, 0, network_lab.SERVER)
+    assert(result.unwrap(sample(mut pair.server, 0, pair.now, 1200)) == None)
+    let before = accepted(pair, network_lab.SERVER, Transit)
+    network_lab.expect_echo(mut pair, body)
+    assert(accepted(pair, network_lab.SERVER, Transit) - before > 4096)
+    assert(pair.now - deadline == 3145829)
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 8192)
+    assert(quic.received(pair.client.ep, pair.client.handle, pair.stream) == 8192)
+    network_lab.check_session(pair)
+}
+
+@test
+fn selection_interrupted_delivery_and_two_rtts(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1403, false, true), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    let t = pair.now
+    let ms = network_lab.MS
+    assert(observe_route(mut pair, 0, network_lab.SERVER, t, 700 * ms) == None)
+    hold_route(mut pair, id, t, 600 * ms)
+    hold_route(mut pair, id, t + 500 * ms, 600 * ms)
+    pair.now = t + 750 * ms
+    let Error(NoProgress) = sample(mut pair.client, id, pair.now, 1199) else {
+        fail("undersized delivery counted")
+    }
+    let fresh = t + 1200 * ms
+    hold_route(mut pair, id, fresh, 600 * ms)
+    hold_route(mut pair, id, fresh + 500 * ms, 600 * ms)
+    hold_route(mut pair, id, fresh + 1000 * ms, 600 * ms)
+    hold_route(mut pair, id, fresh + 1200 * ms - 1, 600 * ms)
+    switched(
+        observe_route(mut pair, id, network_lab.SERVER_ALT, fresh + 1200 * ms, 600 * ms),
+        id,
+        2,
+    )
+    selected(pair, id, network_lab.SERVER_ALT)
+}
+
+@test
+fn selection_stale_start_and_changed_address(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1404, false, true), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    let next = validated(mut pair, network_lab.SERVER_NEW)
+    let t = pair.now
+    let ms = network_lab.MS
+    assert(observe_route(mut pair, 0, network_lab.SERVER, t, 20 * ms) == None)
+    hold_route(mut pair, id, t, 10 * ms)
+    hold_route(mut pair, id, t + 14500 * ms, 10 * ms)
+    let Error(Stale) = sample(mut pair.client, id, pair.now, 1200) else {
+        fail("duplicate interval counted")
+    }
+    let end = t + 15000 * ms
+    assert(observe_route(mut pair, 0, network_lab.SERVER, end - 1, 20 * ms) == None)
+    hold_route(mut pair, id, end, 10 * ms)
+    for i in 1u64 .. 3 {
+        assert(
+            observe_route(mut pair, next, network_lab.SERVER_NEW, end + i * 500 * ms, 10 * ms)
+                == None,
+        )
+        selected(pair, 0, network_lab.SERVER)
+    }
+    switched(
+        observe_route(mut pair, next, network_lab.SERVER_NEW, end + 1500 * ms, 10 * ms),
+        next,
+        2,
+    )
+    selected(pair, next, network_lab.SERVER_NEW)
+    assert(result.unwrap(sample(mut pair.server, 0, pair.now, 1200)) == None)
+    network_lab.echo(mut pair, block(3))
+    network_lab.check_session(pair)
+}
+
+@test
+fn selection_loss_thresholds_and_idle_gap(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1405, false, true), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    let t = pair.now
+    let ms = network_lab.MS
+    assert(observe_route(mut pair, 0, network_lab.SERVER, t, 150 * ms) == None)
+    // Each pair straddles a degradation threshold. Even the degraded
+    // alternatives would clear the RTT margin if loss were ignored.
+    for i in 0u64 .. 4 {
+        let start = t + i * 2000 * ms
+        for (
+            dt,
+            ppm,
+            losses,
+        ) in [
+            (0u64, 99999u32, 4u32),
+            (500u64, 100000u32, 4u32),
+            (1000u64, 99999u32, 4u32),
+            (1500u64, 99999u32, 5u32),
+        ] {
+            assert(loss_interval(mut pair, id, start + dt * ms, ppm, losses) == None)
+            selected(pair, 0, network_lab.SERVER)
+        }
+    }
+    let base = t + 8000 * ms
+    assert(observe_route(mut pair, 0, network_lab.SERVER, base, 20 * ms) == None)
+    // At 1000 ns per ppm, 4000 ppm exactly clears the inclusive 5 ms margin.
+    for (dt, ppm) in [(0u64, 3999u32), (500u64, 4001u32), (1000u64, 3999u32), (1500u64, 4000u32)] {
+        assert(loss_interval(mut pair, id, base + dt * ms, ppm, 0) == None)
+        selected(pair, 0, network_lab.SERVER)
+    }
+    let resume = base + 16500 * ms
+    network_lab.run_for(mut pair, 100 * ms)
+    let before = pair.net.direct_bytes
+    network_lab.run_for(mut pair, 14800 * ms)
+    assert(pair.net.direct_bytes == before && pair.now < resume)
+    pair.now = resume
+    let stale = path_driver.Progress(
+        conn_gen: 1,
+        path_id: id,
+        measured_at: base + 1500 * ms,
+        rtt: 10 * ms,
+        delivered: 1200,
+        loss_rate_ppm: 4000,
+        consecutive_losses: 0,
+    )
+    let Error(
+        Stale,
+    ) = path_driver.progress(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        stale,
+        resume,
+        resume,
+    ) else {
+        fail("expired sample counted")
+    }
+    assert(result.unwrap(sample(mut pair.server, 0, resume, 1200)) == None)
+    assert(observe_route(mut pair, 0, network_lab.SERVER, resume, 20 * ms) == None)
+    assert(loss_interval(mut pair, id, resume, 4000, 0) == None)
+    assert(loss_interval(mut pair, id, resume + 500 * ms, 4000, 0) == None)
+    switched(loss_interval(mut pair, id, resume + 1000 * ms, 4000, 0), id, 2)
+    selected(pair, id, network_lab.SERVER_ALT)
+    network_lab.echo(mut pair, block(4))
+    network_lab.check_session(pair)
+}
+
+@test
+fn selection_failed_start_and_incumbent_recovery(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1406, false, false), true)
+    let t = pair.now
+    let ms = network_lab.MS
+    network_lab.inject(mut pair.net, network_lab.CutDirect(true))
+    let (
+        take pending,
+        frames,
+    ) = result
+        .unwrap(path_driver.begin_round(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        t,
+        network_lab.CLIENT_ALT,
+        Some(multipath.AddAddress(seq_no: 9, addr: network_lab.SERVER_ALT)),
+    ))
+    let round = take pending
+    assert(frames.probed_addrs == [network_lab.SERVER_ALT])
+    let before = pair.net.direct_bytes
+    let drops = pair.net.drops
+    let mut probes = 0u64
+    for us in [
+        0u64,
+        33300u64,
+        66600u64,
+        133200u64,
+        266400u64,
+        532800u64,
+        1065600u64,
+        2131200u64,
+        4131200u64,
+    ] {
+        let due = t + us * 1000
+        if us > 0 {
+            assert(
+                result
+                    .unwrap(path_driver.probe(
+                    mut pair.client.driver,
+                    mut pair.client.ep,
+                    round,
+                    due - 1,
+                    us,
+                ))
+                    == None,
+            )
+        }
+        pair.now = due
+        let addr = option
+            .unwrap(result
+            .unwrap(path_driver.probe(mut pair.client.driver, mut pair.client.ep, round, due, us)))
+        assert(addr == network_lab.SERVER_ALT)
+        assert(network_lab.route(mut pair.net, true, addr, 1200) == None)
+        probes += 1
+        if us == 0 {
+            network_lab.echo(mut pair, block(5))
+            assert(pair.now - t == 2842097)
+            assert(accepted(pair, network_lab.SERVER, Transit) > 4096)
+        }
+    }
+    assert(probes == 9 && pair.net.direct_bytes - before == 10800 && pair.net.drops - drops == 9)
+    for us in [6131200u64, 10000000u64] {
+        pair.now = t + us * 1000
+        assert(
+            result
+                .unwrap(path_driver.probe(
+                mut pair.client.driver,
+                mut pair.client.ep,
+                round,
+                pair.now,
+                us,
+            ))
+                == None,
+        )
+        selected(pair, 0, network_lab.SERVER)
+    }
+    network_lab.inject(mut pair.net, network_lab.CutDirect(false))
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    let start = pair.now
+    assert(observe_route(mut pair, 0, network_lab.SERVER, start, 20 * ms) == None)
+    hold_route(mut pair, id, start, 10 * ms)
+    hold_route(mut pair, id, start + 500 * ms, 10 * ms)
+    assert(observe_route(mut pair, 0, network_lab.SERVER, start + 600 * ms, 9 * ms) == None)
+    assert(observe_route(mut pair, 0, network_lab.SERVER, start + 700 * ms, 20 * ms) == None)
+    hold_route(mut pair, id, start + 1000 * ms, 10 * ms)
+    assert(observe_route(mut pair, 0, network_lab.SERVER, start + 1500 * ms, 20 * ms) == None)
+    hold_route(mut pair, id, start + 2000 * ms, 10 * ms)
+    switched(observe_route(mut pair, id, network_lab.SERVER_ALT, start + 2500 * ms, 10 * ms), id, 2)
+    selected(pair, id, network_lab.SERVER_ALT)
+    network_lab.echo(mut pair, block(6))
+    assert(quic.received(pair.client.ep, pair.client.handle, pair.stream) == 8192)
+    network_lab.check_session(pair)
+}
