@@ -489,6 +489,17 @@ pub fn transmit(mut e: Endpoint, now: u64, mut out: Bytes, mut tx: List[quic.Out
     quic.poll(mut e.q, mut out, mut tx, now)
 }
 
+/// As transmit, with one owner per output in poll order. A scoped writer must
+/// check every owner before sending and commit zero on a mismatched batch.
+pub fn transmit_with_origins(
+    mut e: Endpoint,
+    now: u64,
+    mut out: Bytes,
+    mut tx: List[quic.Output],
+) -> (Option[u64], List[quic.OutputOrigin]) {
+    quic.poll_with_origins(mut e.q, mut out, mut tx, now)
+}
+
 /// `k` datagrams of the last `transmit`, a prefix in order, left at `now`. The rest are
 /// staged again by the next `transmit`.
 pub fn committed(mut e: Endpoint, now: u64, k: u64) {
