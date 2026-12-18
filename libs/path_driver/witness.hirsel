@@ -1,0 +1,280 @@
+pub type Slot: key {
+    node: u64,
+    incarnation: u64,
+    revision: u64,
+}
+
+pub type Probe: key {
+    epoch: u64,
+    window: u64,
+    target: Slot,
+    witness: Slot,
+    snapshot: u64,
+    policy: u64,
+    controller_context: u64,
+    witness_context: u64,
+    controller_conn_gen: u64,
+    witness_conn_gen: u64,
+}
+
+pub type Hop: key = ControllerToWitness | WitnessToTarget
+
+/// Complete owner-observed dependencies, excluding only the tested target.
+/// None means unknown. A known direct route can have an empty set.
+pub type Underlay: key {
+    measured_at_ns: u64,
+    max_age_ns: u64,
+    dependencies: List[Dependency],
+}
+
+pub type Span: key {
+    start_ns: u64,
+    end_ns: u64,
+    selected_path_id: u32,
+    selected_path_gen: u64,
+    carrier: Carrier,
+    on_route: bool,
+    dependencies: Option[List[Dependency]],
+}
+
+type Change: key {
+    at: u64,
+    path_id: u32,
+    path_gen: u64,
+    carrier: Carrier,
+    on_route: bool,
+    facts: Option[Underlay],
+}
+
+type Report {
+    floor: u64,
+    facts: Option[Underlay],
+}
+
+type Journal {
+    underlays: Map[Addr, Report],
+    changes: List[Change],
+    sequence: u64,
+    sent: u64,
+}
+
+fn journal() -> Journal {
+    Journal(underlays: map.new(), changes: list.new(), sequence: 0, sent: 0)
+}
+
+pub opaque type Watch {
+    probe: Probe,
+    hop: Hop,
+    sequence: u64,
+    sent: u64,
+    initial: Change,
+}
+
+pub opaque type History {
+    probe: Probe,
+    hop: Hop,
+    spans: List[Span],
+}
+
+fn change(d: Driver, c: TransportContact, on_route: bool) -> Change {
+    let facts = match map.get(d.journal.underlays, c.addr) {
+        Some(r) => clone(r.facts),
+        None => None,
+    }
+    Change(
+        at: d.last,
+        path_id: d.path,
+        path_gen: d.path_gen,
+        carrier: c.carrier,
+        on_route,
+        facts: take facts,
+    )
+}
+
+fn changed(mut d: Driver, c: TransportContact, on_route: bool) {
+    if !on_route && c == d.contact {
+        return
+    }
+    let entry = change(d, c, on_route)
+    if list.len(d.journal.changes) == BATCH {
+        let _ = list.remove(mut d.journal.changes, 0)
+    }
+    list.push(mut d.journal.changes, take entry)
+    d.journal.sequence = int.saturating_add(d.journal.sequence, 1)
+}
+
+/// Install at observation time. Never backfill an earlier gap. The owner
+/// reports every change or loss of knowledge, including underlay-only changes.
+pub fn observe_underlay(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    now: u64,
+    addr: Addr,
+    take facts: Option[Underlay],
+) -> Result[(), Reason] {
+    current(mut d, mut ep, now)?
+    let Some(c) = approved(d.approval, addr) else {
+        return Error(Unauthorized)
+    }
+    let mut invalid = false
+    let mut report = Report(floor: now, facts: None)
+    if let Some(take f) = take facts {
+        if let Some(old) = map.get(d.journal.underlays, addr) {
+            if f.measured_at_ns < old.floor {
+                return Error(Stale)
+            }
+        }
+        if f.measured_at_ns > now
+            || now - f.measured_at_ns >= f.max_age_ns
+            || list.len(f.dependencies) > BATCH
+            || (c.carrier == Transit && list.len(f.dependencies) == 0) {
+            invalid = true
+        } else {
+            report = Report(floor: f.measured_at_ns, facts: Some(take f))
+        }
+    }
+    map.insert(mut d.journal.underlays, addr, take report)
+    if c == d.contact {
+        changed(mut d, c, true)
+    }
+    if invalid {
+        return Error(Unvalidated)
+    }
+    Ok(())
+}
+
+fn watching(d: Driver, ep: quic.Endpoint, p: Probe, hop: Hop) -> bool {
+    let (slot, context, generation) = match hop {
+        ControllerToWitness => (p.witness, p.controller_context, p.controller_conn_gen),
+        WitnessToTarget => (p.target, p.witness_context, p.witness_conn_gen),
+    }
+    if d.generation != generation
+        || d.approval.node != slot.node
+        || d.approval.incarnation != slot.incarnation
+        || p.target.node == p.witness.node
+        || d.approval.context != context
+        || d.approval.snapshot != p.snapshot
+        || d.approval.policy != p.policy
+        || list.len(d.staged) != 0
+        || d.journal.sequence == int.U64_MAX
+        || d.journal.sent == int.U64_MAX {
+        return false
+    }
+    for path in quic.paths(ep, d.handle) {
+        if path.route
+            && path.id == d.path
+            && path.peer == d.contact.addr
+            && path.validated
+            && !path.closing {
+            return true
+        }
+    }
+    false
+}
+
+pub fn begin_watch(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    now: u64,
+    probe: Probe,
+    hop: Hop,
+) -> Result[Watch, Reason] {
+    current(mut d, mut ep, now)?
+    if !watching(d, ep, probe, hop) {
+        return Error(Unvalidated)
+    }
+    Ok(Watch(
+        probe,
+        hop,
+        sequence: d.journal.sequence,
+        sent: d.journal.sent,
+        initial: change(d, d.contact, true),
+    ))
+}
+
+fn span(c: Change, end_ns: u64) -> Span {
+    let mut dependencies: Option[List[Dependency]] = None
+    if let Some(f) = view c.facts {
+        if f.measured_at_ns <= c.at && end_ns - f.measured_at_ns < f.max_age_ns {
+            dependencies = Some(clone(f.dependencies))
+        }
+    }
+    Span(
+        start_ns: c.at,
+        end_ns,
+        selected_path_id: c.path_id,
+        selected_path_gen: c.path_gen,
+        carrier: c.carrier,
+        on_route: c.on_route,
+        dependencies: take dependencies,
+    )
+}
+
+/// Close before consuming a reply. All times are local to this hop.
+/// A truncated journal or a probe without a committed transmission is unknown.
+pub fn end_watch(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    now: u64,
+    take watch: Watch,
+) -> Result[History, Reason] {
+    current(mut d, mut ep, now)?
+    if !watching(d, ep, watch.probe, watch.hop)
+        || now <= watch.initial.at
+        || d.journal.sequence < watch.sequence
+        || d.journal.sent <= watch.sent {
+        return Error(Stale)
+    }
+    let n = list.len(d.journal.changes)
+    let count = d.journal.sequence - watch.sequence
+    if count > n {
+        return Error(Exhausted)
+    }
+    let mut spans: List[Span] = list.with_capacity(count * 2 + 1)
+    let mut selected = clone(watch.initial)
+    for i in n - count .. n {
+        let entry = d.journal.changes[i]
+        list.push(mut spans, span(selected, entry.at))
+        if entry.on_route {
+            selected = clone(entry)
+        } else {
+            list.push(mut spans, span(entry, entry.at))
+            selected.at = entry.at
+        }
+    }
+    list.push(mut spans, span(selected, now))
+    Ok(History(probe: watch.probe, hop: watch.hop, spans: take spans))
+}
+
+pub fn intervals(history: History) -> List[Span] {
+    clone(history.spans)
+}
+
+/// Project each history separately for the consumer's matching outstanding probe.
+pub fn transit(history: History, probe: Probe, hop: Hop) -> Option[List[Dependency]] {
+    if history.probe != probe || history.hop != hop {
+        return None
+    }
+    let mut out: List[Dependency] = list.new()
+    for entry in history.spans {
+        let Some(deps) = view entry.dependencies else {
+            return None
+        }
+        for dep in deps {
+            let mut found = false
+            for old in out {
+                if old == dep {
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                if list.len(out) == BATCH {
+                    return None
+                }
+                list.push(mut out, dep)
+            }
+        }
+    }
+    Some(take out)
+}

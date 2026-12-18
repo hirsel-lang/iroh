@@ -187,6 +187,17 @@ pub fn connect_at(
     multipath_on: bool,
     server_addr: Addr,
 ) -> Pair {
+    connect_peer(r, take net, multipath_on, server_addr, 1, 2)
+}
+
+pub fn connect_peer(
+    r: Random,
+    take net: FirewallRouter,
+    multipath_on: bool,
+    server_addr: Addr,
+    context: u64,
+    node: u64,
+) -> Pair {
     let mut router = take net
     let mut c = endpoint(r, false, multipath_on)
     let mut s = endpoint(r, true, multipath_on)
@@ -209,6 +220,8 @@ pub fn connect_at(
     }
     let bound = now
     let mut a = approval(true, router.main_direct, server_key, bound)
+    a.context = context
+    a.node = node
     a.contacts[0].addr = server_addr
     let mut client = peer(take c, take ce, take a, bound)
     let server = peer(
@@ -260,7 +273,7 @@ fn flow(mut sender: Peer, mut receiver: Peer, client: bool, mut net: FirewallRou
             }
         }
     }
-    result.unwrap(path_driver.committed(mut sender.driver, mut sender.ep, now, n))
+    result.unwrap(path_driver.committed(mut sender.driver, mut sender.ep, now, now, n))
 }
 
 pub fn step(mut pair: Pair) {

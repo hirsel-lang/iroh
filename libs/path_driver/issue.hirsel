@@ -263,13 +263,14 @@ pub fn flush[G](
     acquire: scoped[view] fn(Scope, u64) -> Option[G] waits,
 ) -> Result[Flush, Reason] waits {
     let now = host.mono_ns(clock)
-    let batch = poll(mut d, mut ep, std.clock.boot_ns(clock), now)?
+    let boot = std.clock.boot_ns(clock)
+    let batch = poll(mut d, mut ep, boot, now)?
     let mut packets: List[UdpTx] = list.with_capacity(BATCH)
     for packet in batch.packets {
         if let Transmit(to: to, at: at, len: len, ecn: ecn, send_at: send_at) = packet {
             if send_at > now {
                 if list.len(packets) == 0 {
-                    committed(mut d, mut ep, now, 0)?
+                    committed(mut d, mut ep, boot, now, 0)?
                     return Ok(WaitUntil(send_at))
                 }
                 break
@@ -280,8 +281,8 @@ pub fn flush[G](
             list.push(mut packets, UdpTx(to, at, len, ecn, dscp: 0))
         }
     }
-    if d.staged == 0 {
-        committed(mut d, mut ep, now, 0)?
+    if list.len(d.staged) == 0 {
+        committed(mut d, mut ep, boot, now, 0)?
         return Ok(Idle(next_mono: batch.next_mono, next_boot: batch.next_boot))
     }
     let mut matching = false
@@ -300,7 +301,7 @@ pub fn flush[G](
         || current_scope.conn_gen != d.generation
         || current_scope.path_gen != d.path_gen
         || g.expires > d.approval.expires {
-        committed(mut d, mut ep, now, 0)?
+        committed(mut d, mut ep, boot, now, 0)?
         return Ok(Unsent(SendResult(intent, admission: None)))
     }
     g.last = order.max(g.last, d.last)
@@ -316,11 +317,11 @@ pub fn flush[G](
         acquire,
     ) {
         Error(refused) => {
-            committed(mut d, mut ep, now, 0)?
+            committed(mut d, mut ep, boot, now, 0)?
             Ok(Unsent(refused))
         },
         Ok(take written) => {
-            committed(mut d, mut ep, host.mono_ns(clock), written.datagrams)?
+            committed(mut d, mut ep, g.last, host.mono_ns(clock), written.datagrams)?
             Ok(Issued(take written))
         },
     }
