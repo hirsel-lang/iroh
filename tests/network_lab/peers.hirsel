@@ -352,8 +352,11 @@ pub fn enqueue(mut pair: Pair, data: Bytes) {
     assert(n == list.len(data))
 }
 
-fn expect(mut pair: Pair, client: bool, data: Bytes) {
-    let mut got: Bytes = list.with_capacity(list.len(data) + 1)
+/// Return actual stream bytes to the caller for decoding. A successful
+/// read does not say whether the operation was admitted or committed.
+pub fn read_exact(mut pair: Pair, client: bool, size: u64) -> Bytes {
+    assert(size <= 65536)
+    let mut got: Bytes = list.with_capacity(size + 1)
     for _ in 0u64 .. 4000 {
         step(mut pair)
         if client {
@@ -361,17 +364,15 @@ fn expect(mut pair: Pair, client: bool, data: Bytes) {
         } else {
             let _ = quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut got)
         }
-        if list.len(got) >= list.len(data) {
+        if list.len(got) >= size {
             break
         }
     }
-    if got != data {
-        fail("missing, reordered or duplicate stream bytes")
-    }
+    assert(list.len(got) == size)
+    take got
 }
 
-pub fn expect_echo(mut pair: Pair, data: Bytes) {
-    expect(mut pair, false, data)
+pub fn reply(mut pair: Pair, data: Bytes) {
     let n = result
         .unwrap(path_driver.write(
         mut pair.server.driver,
@@ -381,7 +382,12 @@ pub fn expect_echo(mut pair: Pair, data: Bytes) {
         data,
     ))
     assert(n == list.len(data))
-    expect(mut pair, true, data)
+}
+
+pub fn expect_echo(mut pair: Pair, data: Bytes) {
+    assert(read_exact(mut pair, false, list.len(data)) == data)
+    reply(mut pair, data)
+    assert(read_exact(mut pair, true, list.len(data)) == data)
 }
 
 pub fn echo(mut pair: Pair, data: Bytes) {
@@ -402,4 +408,177 @@ pub fn check_session(pair: Pair) {
         }
     }
     assert(opens == 1 && connections == 1 && !lost(pair))
+}
+
+/// Only the peer's authenticated receive queue can supply an advertisement.
+pub fn advertise(mut pair: Pair, seq: u64, remote: Addr) {
+    result
+        .unwrap(quic.send_nat_frame(
+        mut pair.server.ep,
+        pair.server.handle,
+        multipath.AddAddress(seq_no: seq, addr: remote),
+    ))
+    for _ in 0u64 .. 20 {
+        step(mut pair)
+    }
+}
+
+pub fn withdraw(mut pair: Pair, seq: u64) {
+    result
+        .unwrap(quic.send_nat_frame(
+        mut pair.server.ep,
+        pair.server.handle,
+        multipath.RemoveAddress(seq_no: seq),
+    ))
+    run_for(mut pair, 100 * MS)
+}
+
+pub fn request_path(mut pair: Pair, local: Addr, remote: Addr, number: u64) -> path_driver.Round {
+    let (
+        take round,
+        frames,
+    ) = result
+        .unwrap(path_driver.begin_round(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        local,
+    ))
+    assert(frames.probed_addrs == [remote])
+    assert(frames.round == number && list.len(frames.reach_out_frames) == 1)
+    result
+        .unwrap(quic.send_nat_frame(
+        mut pair.client.ep,
+        pair.client.handle,
+        frames.reach_out_frames[0],
+    ))
+    take round
+}
+
+pub fn expect_reach(mut pair: Pair, local: Addr, number: u64) {
+    let got = result
+        .unwrap(path_driver.take_reach_out(
+        mut pair.server.driver,
+        mut pair.server.ep,
+        pair.now,
+        false,
+    ))
+    assert(got == [multipath.ReachOut(round: number, addr: local)])
+}
+
+/// The router supplies the outer NAT challenge outcome. QUIC must still
+/// validate the opened route independently before stream traffic can move.
+pub fn negotiated_path(
+    mut pair: Pair,
+    seq: u64,
+    number: u64,
+    local: Addr,
+    remote: Addr,
+    challenge: u64,
+) -> u32 {
+    advertise(mut pair, seq, remote)
+    let round = request_path(mut pair, local, remote, number)
+    run_for(mut pair, 20 * MS)
+    expect_reach(mut pair, local, number)
+    let to = result
+        .unwrap(path_driver.probe(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        round,
+        pair.now,
+        challenge,
+    ))
+    assert(to == Some(remote))
+    assert(route(mut pair.net, true, remote, 32) == Some(local))
+    assert(route(mut pair.net, false, local, 32) == Some(remote))
+    result
+        .unwrap(path_driver.response(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        round,
+        pair.now,
+        pair.now,
+        remote,
+        challenge,
+    ))
+}
+
+/// Scripted delivery evidence for the two lab peers.
+pub fn sample(
+    mut p: Peer,
+    path: u32,
+    at: u64,
+    size: u64,
+) -> Result[Option[path_driver.Event], path_driver.Reason] {
+    path_driver.progress(
+        mut p.driver,
+        mut p.ep,
+        path_driver.Progress(
+            loss_rate_ppm: 0,
+            consecutive_losses: 0,
+            conn_gen: 1,
+            path_id: path,
+            measured_at: at,
+            rtt: if path == 0 {
+                50 * MS
+            } else {
+                MS
+            },
+            delivered: size,
+        ),
+        at,
+        at,
+    )
+}
+
+pub fn promote_both(mut pair: Pair, id: u32, local: Addr, remote: Addr, generation: u64) {
+    run_for(mut pair, 20 * MS)
+    for i in 0u64 .. 3 {
+        if i > 0 {
+            run_for(mut pair, 500 * MS)
+        }
+        assert(route(mut pair.net, true, remote, 1200) == Some(local))
+        assert(route(mut pair.net, false, local, 1200) == Some(remote))
+        let sent = result.unwrap(sample(mut pair.client, id, pair.now, 1200))
+        let back = result.unwrap(sample(mut pair.server, id, pair.now, 1200))
+        if i < 2 {
+            assert(sent == None && back == None)
+        } else {
+            assert(
+                sent
+                    == Some(path_driver.Moved(
+                        context: 1,
+                        conn_gen: 1,
+                        path_id: id,
+                        path_gen: generation,
+                    )),
+            )
+            assert(
+                back
+                    == Some(path_driver.Moved(
+                        context: 2,
+                        conn_gen: 1,
+                        path_id: id,
+                        path_gen: generation,
+                    )),
+            )
+        }
+    }
+    assert(option.unwrap(path_driver.route(pair.client.driver)).addr == remote)
+    assert(option.unwrap(path_driver.route(pair.server.driver)).addr == local)
+}
+
+/// Advance beyond the lab progress window and validate fallback in both directions.
+pub fn fallback_both(mut pair: Pair) {
+    pair.now += 15 * SECOND
+    assert(route(mut pair.net, true, SERVER, 1200) != None)
+    assert(route(mut pair.net, false, CLIENT, 1200) != None)
+    assert(
+        result.unwrap(sample(mut pair.client, 0, pair.now, 1200))
+            == Some(path_driver.Moved(context: 1, conn_gen: 1, path_id: 0, path_gen: 3)),
+    )
+    assert(
+        result.unwrap(sample(mut pair.server, 0, pair.now, 1200))
+            == Some(path_driver.Moved(context: 2, conn_gen: 1, path_id: 0, path_gen: 3)),
+    )
 }

@@ -102,6 +102,7 @@ pub opaque type Driver {
     traffic: Map[Addr, Traffic],
     journal: Journal,
     traversal: nat_traversal.State,
+    next_advertisement: u64,
 }
 
 pub fn approved(a: Approval, addr: Addr) -> Option[TransportContact] {
@@ -189,6 +190,7 @@ pub fn bind(
                 traffic: map.new(),
                 journal: journal(),
                 traversal: take traversal,
+                next_advertisement: 0,
             ))
         }
     }

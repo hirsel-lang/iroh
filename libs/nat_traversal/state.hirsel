@@ -274,11 +274,29 @@ fn remove_pending_probe(mut pending: List[Addr], remote: Addr) {
     }
 }
 
-fn remove_pending_probes_for_canonical(mut pending: List[Addr], canonical: Addr) {
+// A later advertisement of this address cannot validate a challenge sent
+// under the withdrawn one, or revive an already queued open.
+fn forget_remote(mut s: State, canonical: Addr) {
     let mut i = 0u64
-    while i < list.len(pending) {
-        if canonicalize_addr(pending[i]) == canonical {
-            let _ = list.remove(mut pending, i)
+    while i < list.len(s.pending_probes) {
+        if canonicalize_addr(s.pending_probes[i]) == canonical {
+            let _ = list.remove(mut s.pending_probes, i)
+        } else {
+            i += 1
+        }
+    }
+    i = 0
+    while i < list.len(s.sent_challenges) {
+        if canonicalize_addr(s.sent_challenges[i].remote) == canonical {
+            let _ = list.remove(mut s.sent_challenges, i)
+        } else {
+            i += 1
+        }
+    }
+    i = 0
+    while i < list.len(s.paths_to_be_opened) {
+        if canonicalize_addr(s.paths_to_be_opened[i].path.remote) == canonical {
+            let _ = list.remove(mut s.paths_to_be_opened, i)
         } else {
             i += 1
         }
@@ -542,7 +560,7 @@ pub fn handle_add_address(
             s.client_remotes[i].addr = canonical
             s.client_remotes[i].probe = Active(remaining: s.config.max_probe_attempts)
             if !client_remotes_has_canonical(s.client_remotes, old_addr) {
-                remove_pending_probes_for_canonical(mut s.pending_probes, old_addr)
+                forget_remote(mut s, old_addr)
             }
             if s.round_active && s.next_retry_at_ns == None {
                 if let Some(d) = retry_delay_ns(s) {
@@ -593,7 +611,7 @@ pub fn handle_remove_address(
         if s.client_remotes[i].seq_no == seq_no {
             let removed = list.remove(mut s.client_remotes, i)
             if !client_remotes_has_canonical(s.client_remotes, removed.addr) {
-                remove_pending_probes_for_canonical(mut s.pending_probes, removed.addr)
+                forget_remote(mut s, removed.addr)
             }
             if !has_remaining_probes(s) {
                 s.next_retry_at_ns = None

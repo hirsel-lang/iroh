@@ -83,8 +83,8 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/quic@1", LockRow(
             kind: Published(
-                version: "1.6.0",
-                root: "sha256:4a96189a5ba96097fdd7109d9cfee86c20b796a8ecee585ec795af986bb92ae4",
+                version: "1.7.0",
+                root: "sha256:652945be6863f7330ba1cded0339c8dbfe52215dcd2c4f8096a4a117bb4d4667",
                 source: Store,
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/multipath@1", "hirsel.ai/path_keys@1", "std@1"],

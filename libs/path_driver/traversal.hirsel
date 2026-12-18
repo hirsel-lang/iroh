@@ -7,22 +7,27 @@ pub opaque type Round {
 }
 
 fn apply_hint(
-    approval: Approval,
-    mut state: nat_traversal.State,
+    mut d: Driver,
     boot: u64,
     hint: multipath.ExtensionFrame,
     ipv6: bool,
 ) -> Result[(), Reason] {
     if let AddAddress(seq_no: seq, addr: addr) = hint {
-        let Some(c) = approved(approval, addr) else {
+        let Some(c) = approved(d.approval, addr) else {
             return Error(Unauthorized)
         }
-        let same = nat_traversal.check_remote_address(state, seq, addr) ?=> |_| Unvalidated
+        let same = nat_traversal.check_remote_address(d.traversal, seq, addr) ?=> |_| Unvalidated
         if c.carrier != Direct || !same {
             return Error(Unauthorized)
         }
+        // The sender serializes increasing advertisements. A delayed copy
+        // may follow its own removal. Do not recreate the retired address.
+        if seq < d.next_advertisement {
+            return Ok(())
+        }
+        d.next_advertisement = seq + 1
     }
-    let _ = nat_traversal.handle_frame(mut state, boot, multipath.OneRtt, hint, ipv6)
+    let _ = nat_traversal.handle_frame(mut d.traversal, boot, multipath.OneRtt, hint, ipv6)
         ?=> |_| Unvalidated
     Ok(())
 }
@@ -30,7 +35,7 @@ fn apply_hint(
 fn drain_hints(mut d: Driver, mut ep: quic.Endpoint, boot: u64, ipv6: bool) -> Result[(), Reason] {
     let frames = quic.take_nat_frames(mut ep, d.handle) ?=> |_| Unsupported
     for frame in frames {
-        if let Error(reason) = apply_hint(d.approval, mut d.traversal, boot, frame, ipv6) {
+        if let Error(reason) = apply_hint(mut d, boot, frame, ipv6) {
             nat_traversal.close(mut d.traversal)
             return Error(reason)
         }
@@ -38,14 +43,53 @@ fn drain_hints(mut d: Driver, mut ep: quic.Endpoint, boot: u64, ipv6: bool) -> R
     Ok(())
 }
 
-/// Supply a previously authenticated advertisement if the owner drained it
-/// before admission. More recent queued frames apply in receipt order.
+/// Server side. Report each approved address only once in the latest
+/// received round. Retransmitted controls grant no new work or authority.
+pub fn take_reach_out(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    boot: u64,
+    ipv6: bool,
+) -> Result[List[multipath.ExtensionFrame], Reason] {
+    current(mut d, mut ep, boot)?
+    if nat_traversal.role(d.traversal) != Server || !nat_traversal.is_negotiated(d.traversal) {
+        return Error(Unsupported)
+    }
+    if nat_traversal.admission(d.traversal) == Pending {
+        nat_traversal.decide_admission(mut d.traversal, nat_traversal.Allow) ?=> |_| Unauthorized
+    }
+    let frames = quic.take_nat_frames(mut ep, d.handle) ?=> |_| Unsupported
+    let mut requests: List[multipath.ExtensionFrame] = list.new()
+    for frame in frames {
+        let ReachOut(addr: addr, ..) = frame else {
+            return Error(Unvalidated)
+        }
+        let Some(TransportContact(carrier: Direct, ..)) = approved(d.approval, addr) else {
+            return Error(Unauthorized)
+        }
+        let ReachOutHandled(
+            outcome,
+        ) = nat_traversal.handle_frame(mut d.traversal, boot, multipath.OneRtt, frame, ipv6)
+            ?=> |_| Unvalidated else {
+            return Error(Unvalidated)
+        }
+        if outcome.round_started {
+            list.clear(mut requests)
+        }
+        if outcome.queued {
+            list.push(mut requests, clone(frame))
+        }
+    }
+    Ok(take requests)
+}
+
+/// Consume this connection's authenticated controls in receipt order.
+/// Queue the returned reach-out frames with quic.send_nat_frame.
 pub fn begin_round(
     mut d: Driver,
     mut ep: quic.Endpoint,
     boot: u64,
     local: Addr,
-    advertisement: Option[multipath.ExtensionFrame],
 ) -> Result[(Round, nat_traversal.RoundInitiated), Reason] {
     current(mut d, mut ep, boot)?
     let Some(negotiated) = quic.negotiated_extensions(ep, d.handle) else {
@@ -66,13 +110,17 @@ pub fn begin_round(
         V6(..) => true,
         _ => false
     }
-    if let Some(hint) = view advertisement {
-        let AddAddress(..) = hint else {
-            return Error(Unvalidated)
-        }
-        apply_hint(d.approval, mut d.traversal, boot, hint, ipv6)?
-    }
     drain_hints(mut d, mut ep, boot, ipv6)?
+    let mut usable = false
+    for remote in nat_traversal.remote_addresses(d.traversal) ?=> |_| Stale {
+        if nat_traversal.map_addr_to_local_socket_family(remote, ipv6) != None {
+            usable = true
+            break
+        }
+    }
+    if !usable {
+        return Error(Unvalidated)
+    }
     for previous in nat_traversal.local_addresses(d.traversal) ?=> |_| Stale {
         let _ = nat_traversal.remove_local_address(mut d.traversal, previous) ?=> |_| Stale
     }

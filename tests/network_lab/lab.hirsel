@@ -22,6 +22,7 @@ pub type Fault: key =
     | CutDirect(bool)
     | Mtu(u64)
     | ClientMtu(u64)
+    | ServerMtu(u64)
 
 pub type Mapping: key {
     client: bool,
@@ -43,6 +44,7 @@ pub type FirewallRouter {
     direct_down: bool,
     mtu: u64,
     client_mtu: u64,
+    server_mtu: u64,
     oversized: u64,
     main_direct: bool,
     relay_bytes: u64,
@@ -68,6 +70,7 @@ pub fn router(seed: u64, strict: bool, main_direct: bool) -> FirewallRouter {
         direct_down: false,
         mtu: 65535,
         client_mtu: 65535,
+        server_mtu: 65535,
         oversized: 0,
         main_direct,
         relay_bytes: 0,
@@ -116,6 +119,9 @@ pub fn inject(mut net: FirewallRouter, fault: Fault) {
         ClientMtu(size) => {
             net.client_mtu = size
         },
+        ServerMtu(size) => {
+            net.server_mtu = size
+        },
         Mtu(size) => {
             net.mtu = size
         },
@@ -153,7 +159,7 @@ pub fn mapped(mut net: FirewallRouter, client: bool, destination: Addr) -> Addr 
 }
 
 pub fn udp(mut net: FirewallRouter, client: bool, src: Addr, dst: Addr, len: u64) -> Option[Addr] {
-    if client && len > net.client_mtu {
+    if (client && len > net.client_mtu) || (!client && len > net.server_mtu) {
         net.oversized += 1
         return None
     }

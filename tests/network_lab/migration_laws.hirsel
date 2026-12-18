@@ -1,30 +1,3 @@
-fn sample(
-    mut p: network_lab.Peer,
-    path: u32,
-    at: u64,
-    size: u64,
-) -> Result[Option[path_driver.Event], path_driver.Reason] {
-    path_driver.progress(
-        mut p.driver,
-        mut p.ep,
-        path_driver.Progress(
-            loss_rate_ppm: 0,
-            consecutive_losses: 0,
-            conn_gen: 1,
-            path_id: path,
-            measured_at: at,
-            rtt: if path == 0 {
-                50 * network_lab.MS
-            } else {
-                network_lab.MS
-            },
-            delivered: size,
-        ),
-        at,
-        at,
-    )
-}
-
 fn promote(mut pair: network_lab.Pair, path: u32, target: Addr) {
     network_lab.run_for(mut pair, 20 * network_lab.MS)
     for i in 0u64 .. 3 {
@@ -34,14 +7,14 @@ fn promote(mut pair: network_lab.Pair, path: u32, target: Addr) {
         let Some(_) = network_lab.route(mut pair.net, true, target, 1200) else {
             fail("missing probe payload")
         }
-        let moved = result.unwrap(sample(mut pair.client, path, pair.now, 1200))
+        let moved = result.unwrap(network_lab.sample(mut pair.client, path, pair.now, 1200))
         if i < 2 {
             assert(moved == None)
         } else {
             assert(moved != None)
         }
         if i == 0 {
-            let Error(Stale) = sample(mut pair.client, path, pair.now, 1200) else {
+            let Error(Stale) = network_lab.sample(mut pair.client, path, pair.now, 1200) else {
                 fail("repeated interval")
             }
         }
@@ -60,19 +33,15 @@ fn migration_survives_silent_loss_and_address_change(r: Random) {
             && limits.max_local_addresses == 3
             && limits.max_remote_addresses == 4,
     )
-    let (
-        take pending,
-        frames,
-    ) = result
-        .unwrap(path_driver.begin_round(
-        mut pair.client.driver,
-        mut pair.client.ep,
-        pair.now,
+    network_lab.advertise(mut pair, 0, network_lab.SERVER_ALT)
+    let round = network_lab.request_path(
+        mut pair,
         network_lab.CLIENT_ALT,
-        Some(multipath.AddAddress(seq_no: 9, addr: network_lab.SERVER_ALT)),
-    ))
-    let round = take pending
-    assert(frames.probed_addrs == [network_lab.SERVER_ALT])
+        network_lab.SERVER_ALT,
+        1,
+    )
+    network_lab.run_for(mut pair, 20 * network_lab.MS)
+    network_lab.expect_reach(mut pair, network_lab.CLIENT_ALT, 1)
     let to = result
         .unwrap(path_driver.probe(mut pair.client.driver, mut pair.client.ep, round, pair.now, 87))
     assert(to == Some(network_lab.SERVER_ALT))
@@ -99,7 +68,7 @@ fn migration_survives_silent_loss_and_address_change(r: Random) {
         network_lab.SERVER_ALT,
         87,
     ))
-    let Error(Unvalidated) = sample(mut pair.client, path, pair.now, 1200) else {
+    let Error(Unvalidated) = network_lab.sample(mut pair.client, path, pair.now, 1200) else {
         fail("unvalidated QUIC path")
     }
     promote(mut pair, path, network_lab.SERVER_ALT)
@@ -109,7 +78,7 @@ fn migration_survives_silent_loss_and_address_change(r: Random) {
     network_lab.inject(mut pair.net, network_lab.Mtu(128))
     assert(network_lab.route(mut pair.net, true, network_lab.SERVER_ALT, 32) != None)
     assert(network_lab.route(mut pair.net, true, network_lab.SERVER_ALT, 1200) == None)
-    let Error(NoProgress) = sample(mut pair.client, path, pair.now, 32) else {
+    let Error(NoProgress) = network_lab.sample(mut pair.client, path, pair.now, 32) else {
         fail("small ping counted as progress")
     }
     network_lab.inject(mut pair.net, network_lab.CutDirect(true))
@@ -129,9 +98,9 @@ fn migration_survives_silent_loss_and_address_change(r: Random) {
         fail("silent server path authorized")
     }
     assert(network_lab.route(mut pair.net, false, network_lab.CLIENT, 1200) != None)
-    assert(result.unwrap(sample(mut pair.server, 0, pair.now, 1200)) == None)
+    assert(result.unwrap(network_lab.sample(mut pair.server, 0, pair.now, 1200)) == None)
     assert(network_lab.route(mut pair.net, true, network_lab.SERVER, 1200) != None)
-    let Some(_) = result.unwrap(sample(mut pair.client, 0, pair.now, 1200)) else {
+    let Some(_) = result.unwrap(network_lab.sample(mut pair.client, 0, pair.now, 1200)) else {
         fail("silent loss pinned a dead route")
     }
     for state in quic.paths(pair.client.ep, pair.client.handle) {
@@ -649,14 +618,14 @@ fn migration_one_way_full_size_on_one_stream(r: Random) {
         fail("listener opened a new path")
     }
     assert(list.len(quic.paths(pair.server.ep, pair.server.handle)) == 1)
-    let id = result
-        .unwrap(path_driver.open(
-        mut pair.client.driver,
-        mut pair.client.ep,
+    let id = network_lab.negotiated_path(
+        mut pair,
+        0,
+        1,
+        network_lab.CLIENT_ALT,
         network_lab.SERVER_ALT,
-        pair.now,
-        pair.now,
-    ))
+        101,
+    )
     promote(mut pair, id, network_lab.SERVER_ALT)
     let initial = accepted(pair, network_lab.SERVER_ALT, Direct)
     network_lab.echo(mut pair, block(1))
@@ -675,11 +644,11 @@ fn migration_one_way_full_size_on_one_stream(r: Random) {
     assert(list.len(early) == 0)
     pair.now += 15 * network_lab.SECOND
     assert(network_lab.route(mut pair.net, false, network_lab.CLIENT, 1200) != None)
-    assert(result.unwrap(sample(mut pair.server, 0, pair.now, 1200)) == None)
+    assert(result.unwrap(network_lab.sample(mut pair.server, 0, pair.now, 1200)) == None)
     assert(network_lab.route(mut pair.net, true, network_lab.SERVER, 1200) != None)
     let Some(
         Moved(context: 1, conn_gen: 1, path_id: 0, path_gen: 3),
-    ) = result.unwrap(sample(mut pair.client, 0, pair.now, 1200)) else {
+    ) = result.unwrap(network_lab.sample(mut pair.client, 0, pair.now, 1200)) else {
         fail("no fallback")
     }
     let before = accepted(pair, network_lab.SERVER, Transit)
@@ -688,14 +657,15 @@ fn migration_one_way_full_size_on_one_stream(r: Random) {
     network_lab.inject(mut pair.net, network_lab.ClientMtu(1452))
     network_lab.run_for(mut pair, 100 * network_lab.MS)
     assert(accepted(pair, network_lab.SERVER_NEW, Direct) == 0)
-    let fresh = result
-        .unwrap(path_driver.open(
-        mut pair.client.driver,
-        mut pair.client.ep,
+    network_lab.withdraw(mut pair, 0)
+    let fresh = network_lab.negotiated_path(
+        mut pair,
+        1,
+        2,
+        network_lab.CLIENT_NEW,
         network_lab.SERVER_NEW,
-        pair.now,
-        pair.now,
-    ))
+        102,
+    )
     assert(fresh != id)
     promote(mut pair, fresh, network_lab.SERVER_NEW)
     let restored = accepted(pair, network_lab.SERVER_NEW, Direct)
@@ -790,7 +760,6 @@ fn traversal_needs_both_handshake_offers(r: Random) {
             mut pair.client.ep,
             pair.now,
             network_lab.CLIENT_ALT,
-            Some(multipath.AddAddress(seq_no: 9, addr: network_lab.SERVER_ALT)),
         ) else {
             fail("round despite missing peer offer")
         }
@@ -809,81 +778,60 @@ fn negotiated_client_checks_hints_before_probing(r: Random) {
         mut pair.server.ep,
         pair.now,
         network_lab.SERVER_ALT,
-        Some(multipath.AddAddress(seq_no: 3, addr: network_lab.CLIENT_ALT)),
     ) else {
         fail("listener started client round")
     }
     for bad in [network_lab.SERVER, std.net.localhost(21)] {
+        let mut denied = network_lab.connect(r, network_lab.router(785, false, false), true)
+        network_lab.advertise(mut denied, 0, bad)
         let Error(
             Unauthorized,
         ) = path_driver.begin_round(
-            mut pair.client.driver,
-            mut pair.client.ep,
-            pair.now,
+            mut denied.client.driver,
+            mut denied.client.ep,
+            denied.now,
             network_lab.CLIENT_ALT,
-            Some(multipath.AddAddress(seq_no: 12, addr: bad)),
         ) else {
             fail("disallowed hint became probe")
         }
+        assert(accepted(denied, network_lab.SERVER_ALT, Direct) == 0)
+        assert(list.len(quic.paths(denied.client.ep, denied.client.handle)) == 1)
+        network_lab.echo(mut denied, b"unauthorized hint refused")
     }
-    let (
-        take pending,
-        frames,
-    ) = result
-        .unwrap(path_driver.begin_round(
-        mut pair.client.driver,
+    no_advertisement(mut pair)
+    result
+        .unwrap(quic.send_nat_frame(
         mut pair.client.ep,
-        pair.now,
-        network_lab.CLIENT_ALT,
-        None,
+        pair.client.handle,
+        multipath.ReachOut(round: 1, addr: network_lab.CLIENT),
     ))
-    let round = take pending
-    assert(list.len(frames.probed_addrs) == 0)
-    assert(
-        result
-            .unwrap(path_driver.probe(
-            mut pair.client.driver,
-            mut pair.client.ep,
-            round,
-            pair.now,
-            1,
-        ))
-            == None,
-    )
-    assert(accepted(pair, network_lab.SERVER_ALT, Direct) == 0)
-    assert(list.len(quic.paths(pair.client.ep, pair.client.handle)) == 1)
+    network_lab.run_for(mut pair, 50 * network_lab.MS)
+    let Error(
+        Unauthorized,
+    ) = path_driver.take_reach_out(
+        mut pair.server.driver,
+        mut pair.server.ep,
+        pair.now,
+        false,
+    ) else {
+        fail("relay address accepted for a direct reach-out")
+    }
+    assert(list.len(quic.paths(pair.server.ep, pair.server.handle)) == 1)
 }
 
 @test
 fn negotiated_client_retires_old_challenges(r: Random) {
     let mut pair = network_lab.connect(r, network_lab.router(786, false, false), true)
-    let hint = multipath.AddAddress(seq_no: 23, addr: network_lab.SERVER_ALT)
-    let (
-        take pending,
-        first,
-    ) = result
-        .unwrap(path_driver.begin_round(
-        mut pair.client.driver,
-        mut pair.client.ep,
-        pair.now,
-        network_lab.CLIENT_ALT,
-        Some(clone(hint)),
-    ))
-    let old = take pending
+    network_lab.advertise(mut pair, 0, network_lab.SERVER_ALT)
+    let old = network_lab.request_path(mut pair, network_lab.CLIENT_ALT, network_lab.SERVER_ALT, 1)
+    network_lab.run_for(mut pair, 20 * network_lab.MS)
+    network_lab.expect_reach(mut pair, network_lab.CLIENT_ALT, 1)
     let to = result
         .unwrap(path_driver.probe(mut pair.client.driver, mut pair.client.ep, old, pair.now, 123))
     assert(to == Some(network_lab.SERVER_ALT))
-    let (
-        _,
-        second,
-    ) = result
-        .unwrap(path_driver.begin_round(
-        mut pair.client.driver,
-        mut pair.client.ep,
-        pair.now,
-        network_lab.CLIENT_ALT,
-        Some(take hint),
-    ))
+    let _ = network_lab.request_path(mut pair, network_lab.CLIENT_ALT, network_lab.SERVER_ALT, 2)
+    network_lab.run_for(mut pair, 50 * network_lab.MS)
+    network_lab.expect_reach(mut pair, network_lab.CLIENT_ALT, 2)
     let Error(
         Stale,
     ) = path_driver.response(
@@ -897,10 +845,7 @@ fn negotiated_client_retires_old_challenges(r: Random) {
     ) else {
         fail("old response opened a path after a newer round")
     }
-    assert(
-        second.round == first.round + 1
-            && list.len(quic.paths(pair.client.ep, pair.client.handle)) == 1,
-    )
+    assert(list.len(quic.paths(pair.client.ep, pair.client.handle)) == 1)
 }
 
 @test
@@ -933,4 +878,195 @@ fn same_address_other_handle_is_not_our_traffic(r: Random) {
     }
     assert(addr == network_lab.SERVER)
     quic.committed(mut pair.client.ep, pair.now, 0)
+}
+
+fn no_advertisement(mut pair: network_lab.Pair) {
+    let Error(
+        Unvalidated,
+    ) = path_driver.begin_round(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        network_lab.CLIENT_ALT,
+    ) else {
+        fail("missing advertisement started a round")
+    }
+    assert(list.len(quic.paths(pair.client.ep, pair.client.handle)) == 1)
+    assert(accepted(pair, network_lab.SERVER_ALT, Direct) == 0)
+}
+
+@test
+fn negotiated_control_needs_receipt_and_rejects_reuse(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(790, false, false), true)
+    let add = multipath.AddAddress(seq_no: 0, addr: network_lab.SERVER_ALT)
+    result.unwrap(quic.send_nat_frame(mut pair.server.ep, pair.server.handle, add))
+    no_advertisement(mut pair)
+    network_lab.run_for(mut pair, 50 * network_lab.MS)
+    let round = network_lab.request_path(
+        mut pair,
+        network_lab.CLIENT_ALT,
+        network_lab.SERVER_ALT,
+        1,
+    )
+    let reach = multipath.ReachOut(round: 1, addr: network_lab.CLIENT_ALT)
+    let Error(Config) = quic.send_nat_frame(mut pair.client.ep, pair.client.handle, reach) else {
+        fail("duplicate reach queued")
+    }
+    network_lab.run_for(mut pair, 50 * network_lab.MS)
+    network_lab.expect_reach(mut pair, network_lab.CLIENT_ALT, 1)
+    network_lab.withdraw(mut pair, 0)
+    let Error(Config) = quic.send_nat_frame(mut pair.server.ep, pair.server.handle, add) else {
+        fail("retired advertisement queued")
+    }
+    assert(
+        result
+            .unwrap(path_driver.probe(
+            mut pair.client.driver,
+            mut pair.client.ep,
+            round,
+            pair.now,
+            81,
+        ))
+            == None,
+    )
+    no_advertisement(mut pair)
+    network_lab.echo(mut pair, b"still on relay")
+    network_lab.check_session(pair)
+}
+
+@test
+fn negotiated_control_withdrawal_invalidates_inflight_challenge(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(791, false, false), true)
+    network_lab.advertise(mut pair, 0, network_lab.SERVER_ALT)
+    let round = network_lab.request_path(
+        mut pair,
+        network_lab.CLIENT_ALT,
+        network_lab.SERVER_ALT,
+        1,
+    )
+    network_lab.run_for(mut pair, 20 * network_lab.MS)
+    network_lab.expect_reach(mut pair, network_lab.CLIENT_ALT, 1)
+    assert(
+        result
+            .unwrap(path_driver.probe(
+            mut pair.client.driver,
+            mut pair.client.ep,
+            round,
+            pair.now,
+            82,
+        ))
+            == Some(network_lab.SERVER_ALT),
+    )
+    network_lab.withdraw(mut pair, 0)
+    network_lab.advertise(mut pair, 1, network_lab.SERVER_ALT)
+    let Error(
+        Unvalidated,
+    ) = path_driver.response(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        round,
+        pair.now,
+        pair.now,
+        network_lab.SERVER_ALT,
+        82,
+    ) else {
+        fail("old challenge survived withdrawal and re-advertisement")
+    }
+    assert(list.len(quic.paths(pair.client.ep, pair.client.handle)) == 1)
+    let fresh = network_lab.request_path(
+        mut pair,
+        network_lab.CLIENT_ALT,
+        network_lab.SERVER_ALT,
+        2,
+    )
+    network_lab.run_for(mut pair, 20 * network_lab.MS)
+    network_lab.expect_reach(mut pair, network_lab.CLIENT_ALT, 2)
+    assert(
+        result
+            .unwrap(path_driver.probe(
+            mut pair.client.driver,
+            mut pair.client.ep,
+            fresh,
+            pair.now,
+            83,
+        ))
+            == Some(network_lab.SERVER_ALT),
+    )
+    let id = result
+        .unwrap(path_driver.response(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        fresh,
+        pair.now,
+        pair.now,
+        network_lab.SERVER_ALT,
+        83,
+    ))
+    promote(mut pair, id, network_lab.SERVER_ALT)
+    network_lab.echo(mut pair, block(9))
+    network_lab.check_session(pair)
+}
+
+fn return_bytes(pair: network_lab.Pair, addr: Addr, carrier: path_driver.Carrier) -> u64 {
+    let count = result.unwrap(path_driver.traffic(pair.server.driver, addr))
+    assert(count.context == 2 && count.conn_gen == 1 && count.carrier == carrier)
+    count.bytes
+}
+
+@test
+fn migration_reply_loss_after_request_read(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(792, false, false), true)
+    let id = network_lab.negotiated_path(
+        mut pair,
+        0,
+        1,
+        network_lab.CLIENT_ALT,
+        network_lab.SERVER_ALT,
+        201,
+    )
+    network_lab.promote_both(mut pair, id, network_lab.CLIENT_ALT, network_lab.SERVER_ALT, 2)
+    let request = block(21)
+    let answer = block(22)
+    let outbound = accepted(pair, network_lab.SERVER_ALT, Direct)
+    network_lab.enqueue(mut pair, request)
+    assert(network_lab.read_exact(mut pair, false, 4096) == request)
+    assert(accepted(pair, network_lab.SERVER_ALT, Direct) - outbound > 4096)
+    // An application consumer would decode and commit here, retaining
+    // the original operation identity. This law observes transport only.
+    network_lab.inject(mut pair.net, network_lab.ServerMtu(256))
+    let old = return_bytes(pair, network_lab.CLIENT_ALT, Direct)
+    assert(network_lab.route(mut pair.net, true, network_lab.SERVER_ALT, 1200) != None)
+    assert(network_lab.route(mut pair.net, false, network_lab.CLIENT_ALT, 32) != None)
+    network_lab.reply(mut pair, answer)
+    network_lab.run_for(mut pair, 20 * network_lab.MS)
+    assert(return_bytes(pair, network_lab.CLIENT_ALT, Direct) - old >= 1200)
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 4096)
+    assert(quic.received(pair.client.ep, pair.client.handle, pair.stream) == 0)
+    assert(pair.net.oversized > 0 && !network_lab.lost(pair))
+    network_lab.fallback_both(mut pair)
+    let relay = return_bytes(pair, network_lab.CLIENT, Transit)
+    assert(network_lab.read_exact(mut pair, true, 4096) == answer)
+    assert(return_bytes(pair, network_lab.CLIENT, Transit) - relay > 4096)
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 4096)
+    network_lab.inject(mut pair.net, network_lab.ServerMtu(1452))
+    network_lab.withdraw(mut pair, 0)
+    let next = network_lab.negotiated_path(
+        mut pair,
+        1,
+        2,
+        network_lab.CLIENT_NEW,
+        network_lab.SERVER_NEW,
+        202,
+    )
+    assert(next != id)
+    network_lab.promote_both(mut pair, next, network_lab.CLIENT_NEW, network_lab.SERVER_NEW, 4)
+    let restored = return_bytes(pair, network_lab.CLIENT_NEW, Direct)
+    let retired = return_bytes(pair, network_lab.CLIENT_ALT, Direct)
+    // Distinct stream continuation, never re-enqueue the request.
+    network_lab.echo(mut pair, block(23))
+    assert(return_bytes(pair, network_lab.CLIENT_NEW, Direct) - restored > 4096)
+    assert(return_bytes(pair, network_lab.CLIENT_ALT, Direct) == retired)
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 8192)
+    assert(quic.received(pair.client.ep, pair.client.handle, pair.stream) == 8192)
+    network_lab.check_session(pair)
 }
