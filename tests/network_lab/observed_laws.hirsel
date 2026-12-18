@@ -1,0 +1,640 @@
+// The lab controls propagation time only. Selection must derive its evidence
+// from the sender's authenticated transport, never from either lab counter.
+fn fly(mut pair: network_lab.Pair, client: bool, delay: u64) {
+    if client {
+        network_lab.flight(
+            mut pair.client,
+            mut pair.server,
+            true,
+            mut pair.net,
+            pair.now,
+            pair.now + delay,
+        )
+    } else {
+        network_lab.flight(
+            mut pair.server,
+            mut pair.client,
+            false,
+            mut pair.net,
+            pair.now,
+            pair.now + delay,
+        )
+    }
+    pair.now += delay
+}
+
+fn completions(p: network_lab.Peer, stream: quic.StreamId) -> u64 {
+    let mut count = 0u64
+    for e in p.events {
+        if let Acked(c, s) = e {
+            if c == p.handle && s == stream {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+@test
+fn observed_stream_completion_has_no_route(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1410, false, false), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    assert(id != 0 && accepted(pair, network_lab.SERVER_ALT, Direct) > 0)
+    network_lab.run_for(mut pair, 100 * network_lab.MS)
+    let validation = accepted(pair, network_lab.SERVER_ALT, Direct)
+    let relay = accepted(pair, network_lab.SERVER, Transit)
+    let data = block(31)
+    network_lab.enqueue(mut pair, data)
+    fly(mut pair, true, 3 * network_lab.MS)
+    assert(accepted(pair, network_lab.SERVER, Transit) - relay > 4096)
+    assert(accepted(pair, network_lab.SERVER_ALT, Direct) == validation)
+    let mut read: Bytes = list.with_capacity(4097)
+    assert(!result.unwrap(quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut read)))
+    assert(read == data)
+    fly(mut pair, false, 3 * network_lab.MS)
+    network_lab.run_for(mut pair, 50 * network_lab.MS)
+    assert(completions(pair.client, pair.stream) == 0)
+    assert(
+        result.unwrap(quic.write(mut pair.client.ep, pair.client.handle, pair.stream, b"", true))
+            == 0,
+    )
+    network_lab.run_for(mut pair, 50 * network_lab.MS)
+    assert(completions(pair.client, pair.stream) == 1)
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 4096)
+    selected(pair, 0, network_lab.SERVER)
+    network_lab.check_session(pair)
+}
+
+fn watch_route(mut pair: network_lab.Pair, id: u32) {
+    result
+        .unwrap(path_driver.observe_path(mut pair.client.driver, mut pair.client.ep, id, pair.now))
+}
+
+fn drain_route(mut pair: network_lab.Pair) -> path_driver.Observations {
+    result
+        .unwrap(path_driver.take_observations(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.now,
+    ))
+}
+
+// Allow the receiver's normal delayed ACK timer to fire. No sender timeouts
+// or retries are hidden in the two flights of this observation.
+fn ack_flight(mut pair: network_lab.Pair, delay: u64) {
+    pair.now += 2 * network_lab.MS
+    network_lab.tick(mut pair.server, pair.now)
+    fly(mut pair, false, delay)
+}
+
+fn delivered_interval(
+    mut pair: network_lab.Pair,
+    id: u32,
+    generation: u64,
+    marker: u8,
+    delay: u64,
+) -> path_driver.Observations {
+    let sent = pair.now
+    let body = block(marker)
+    network_lab.enqueue(mut pair, body)
+    fly(mut pair, true, delay)
+    let before = drain_route(mut pair)
+    assert(list.len(before.packets) == 0 && before.moved == None)
+    let mut got: Bytes = list.with_capacity(4097)
+    assert(!result.unwrap(quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut got)))
+    assert(got == body && completions(pair.client, pair.stream) == 0)
+    ack_flight(mut pair, delay)
+    let report = drain_route(mut pair)
+    let row = option.unwrap(report.primary)
+    assert(report.context == 1 && report.conn_gen == 1 && report.path_gen == generation)
+    assert(report.alternative == None && report.moved == None)
+    assert(row.path_id == id && row.profile && !row.probe && row.delivered == 4096)
+    assert(row.lost == 0 && row.acked >= 3 && row.loss_rate_ppm == 0 && row.consecutive_losses == 0)
+    assert(row.rtt_ns == Some(pair.now - sent) && row.measured_at == pair.now)
+    for packet in report.packets {
+        assert(packet.handle == pair.client.handle && packet.generation == generation)
+        assert(packet.path == id && packet.peer == row.peer && packet.return_path == Some(id))
+        assert(
+            packet.return_peer == Some(row.peer) && packet.sent_at == sent && packet.at == pair.now,
+        )
+    }
+    assert(row.sent_at == sent && row.settled_at == pair.now)
+    take report
+}
+
+fn measure_route(mut pair: network_lab.Pair, id: u32, delay: u64) -> path_driver.Observations {
+    let start = pair.now
+    let before = accepted(pair, network_lab.SERVER_ALT, Direct)
+    result
+        .unwrap(path_driver.request_measurement(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        id,
+        pair.now,
+    ))
+    fly(mut pair, true, delay)
+    assert(accepted(pair, network_lab.SERVER_ALT, Direct) - before == 1200)
+    let sent = drain_route(mut pair)
+    assert(list.len(sent.packets) == 0 && sent.moved == None)
+    ack_flight(mut pair, delay)
+    let report = drain_route(mut pair)
+    assert(report.primary == None && report.path_gen == 1 && report.conn_gen == 1)
+    let row = option.unwrap(report.alternative)
+    assert(row.path_id == id && row.peer == network_lab.SERVER_ALT)
+    assert(row.probe && row.profile && row.delivered == 0 && row.acked == 1 && row.lost == 0)
+    assert(row.rtt_ns == Some(pair.now - start) && row.measured_at == pair.now)
+    assert(list.len(report.packets) == 1)
+    let packet = report.packets[0]
+    assert(packet.size == 1200 && packet.sent_at == start && packet.at == pair.now)
+    assert(packet.return_path == Some(id) && packet.return_peer == Some(network_lab.SERVER_ALT))
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 4096)
+    assert(row.sent_at == start && row.settled_at == pair.now)
+    take report
+}
+
+// Trace the outbound leg before selection and the actual QUIC route after it.
+// Event columns are elapsed ns, path generation, path ID, raw RTT ns,
+// probe, unique STREAM bytes, acked packets, lost packets. The action
+// carries the new generation when the selector moves.
+fn record_interval(
+    mut tape: Option[std.sim.trace.Tape[(u64, u64, u32, u64, bool, u64, u64, u64), u64, u32]],
+    pair: network_lab.Pair,
+    report: path_driver.Observations,
+    base: u64,
+) {
+    let row = match report.primary {
+        Some(leg) => leg,
+        None => option.unwrap(report.alternative),
+    }
+    let event = (
+        row.measured_at - base,
+        report.path_gen,
+        row.path_id,
+        option.unwrap(row.rtt_ns),
+        row.probe,
+        row.delivered,
+        row.acked,
+        row.lost,
+    )
+    let mut actions: List[u64] = list.new()
+    if let Some(Moved(path_gen: generation, ..)) = report.moved {
+        list.push(mut actions, generation)
+    }
+    for p in quic.paths(pair.client.ep, pair.client.handle) {
+        if p.route {
+            result.unwrap(std.sim.trace.record(mut tape, event, actions, p.id))
+            return
+        }
+    }
+    fail("no selected path")
+}
+
+fn gain_trace() -> String {
+    let mut text = string.new()
+    string.push(
+        mut text,
+        "{\"seed\":1411,\"index\":0,\"event\":[0,1,0,20000000,false,4096,3,0],\"actions\":[],\"state\":0}\n",
+    )
+    string.push(
+        mut text,
+        "{\"seed\":1411,\"index\":1,\"event\":[500000000,1,1,40000000,true,0,1,0],\"actions\":[],\"state\":0}\n",
+    )
+    string.push(
+        mut text,
+        "{\"seed\":1411,\"index\":2,\"event\":[1000000000,1,1,40000000,true,0,1,0],\"actions\":[],\"state\":0}\n",
+    )
+    string.push(
+        mut text,
+        "{\"seed\":1411,\"index\":3,\"event\":[1500000000,1,1,14000000,true,0,1,0],\"actions\":[],\"state\":0}\n",
+    )
+    string.push(
+        mut text,
+        "{\"seed\":1411,\"index\":4,\"event\":[2000000000,1,1,14000000,true,0,1,0],\"actions\":[],\"state\":0}\n",
+    )
+    string.push(
+        mut text,
+        "{\"seed\":1411,\"index\":5,\"event\":[2500000000,1,1,14000000,true,0,1,0],\"actions\":[2],\"state\":1}\n",
+    )
+    string.push(
+        mut text,
+        "{\"seed\":1411,\"index\":6,\"event\":[2508000000,2,1,8000000,false,4096,4,0],\"actions\":[],\"state\":1}\n",
+    )
+    take text
+}
+
+@test
+fn observed_gain_after_one_spike(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1411, false, true), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    network_lab.run_for(mut pair, 100 * network_lab.MS)
+    watch_route(mut pair, 0)
+    watch_route(mut pair, id)
+    let ms = network_lab.MS
+    // Actual 9 ms per leg and a 2 ms ACK timer give 20 ms on the incumbent.
+    let first = delivered_interval(mut pair, 0, 1, 41, 9 * ms)
+    let base = pair.now
+    let mut trace: Option[
+        std.sim.trace.Tape[(u64, u64, u32, u64, bool, u64, u64, u64), u64, u32],
+    ] = Some(result.unwrap(std.sim.trace.start(1411)))
+    record_interval(mut trace, pair, first, base)
+    // Candidate ACKs at 500 ms intervals. First two RTTs are 40 ms.
+    // 14 + 1 + 5 = 20 ms only from the third interval onward.
+    for i in 1u64 .. 6 {
+        let delay = if i < 3 {
+            19 * ms
+        } else {
+            6 * ms
+        }
+        let due = base + i * 500 * ms
+        pair.now = due - 2 * delay - 2 * ms
+        let report = measure_route(mut pair, id, delay)
+        record_interval(mut trace, pair, report, base)
+        let moved = clone(report.moved)
+        assert(pair.now == due)
+        if i < 5 {
+            assert(moved == None)
+            selected(pair, 0, network_lab.SERVER)
+        } else {
+            switched(moved, id, 2)
+            selected(pair, id, network_lab.SERVER_ALT)
+        }
+    }
+    watch_route(mut pair, id)
+    let final = delivered_interval(mut pair, id, 2, 42, 3 * ms)
+    record_interval(mut trace, pair, final, base)
+    let mut text = string.new()
+    result.unwrap(std.sim.trace.ndjson(option.unwrap(take trace), mut text))
+    assert(text == gain_trace())
+    assert(
+        result.unwrap(quic.write(mut pair.client.ep, pair.client.handle, pair.stream, b"", true))
+            == 0,
+    )
+    fly(mut pair, true, ms)
+    ack_flight(mut pair, ms)
+    assert(completions(pair.client, pair.stream) == 1)
+    let fin = drain_route(mut pair)
+    assert(list.len(fin.packets) == 0 && fin.moved == None)
+    selected(pair, id, network_lab.SERVER_ALT)
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 8192)
+    network_lab.check_session(pair)
+}
+
+@test
+fn observed_validation_reverse_and_dropped_data_do_not_deliver(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1412, false, true), true)
+    watch_route(mut pair, 0)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    watch_route(mut pair, id)
+    assert(accepted(pair, network_lab.SERVER_ALT, Direct) > 0)
+    assert(list.len(drain_route(mut pair).packets) == 0)
+    let tiny = b"start"
+    network_lab.enqueue(mut pair, tiny)
+    fly(mut pair, true, network_lab.MS)
+    let mut small: Bytes = list.with_capacity(6)
+    assert(
+        !result.unwrap(quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut small)),
+    )
+    assert(small == tiny)
+    network_lab.reply(mut pair, block(51))
+    ack_flight(mut pair, network_lab.MS)
+    let mut got_reply: Bytes = list.with_capacity(4097)
+    assert(
+        !result
+            .unwrap(quic.read(mut pair.client.ep, pair.client.handle, pair.stream, mut got_reply)),
+    )
+    assert(got_reply == block(51))
+    let small_ack = drain_route(mut pair)
+    let row = option.unwrap(small_ack.primary)
+    assert(!row.profile && row.delivered == 5 && small_ack.moved == None)
+    let Error(
+        NoProgress,
+    ) = path_driver.request_measurement(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        id,
+        pair.now,
+    ) else {
+        fail("validation or reverse traffic granted forward credit")
+    }
+    let first = delivered_interval(mut pair, 0, 1, 52, 4 * network_lab.MS)
+    let base = pair.now
+    let mut trace: Option[
+        std.sim.trace.Tape[(u64, u64, u32, u64, bool, u64, u64, u64), u64, u32],
+    ] = Some(result.unwrap(std.sim.trace.start(1412)))
+    record_interval(mut trace, pair, first, base)
+    let before = accepted(pair, network_lab.SERVER, Direct)
+    network_lab.inject(mut pair.net, network_lab.ClientMtu(256))
+    network_lab.enqueue(mut pair, block(53))
+    fly(mut pair, true, 4 * network_lab.MS)
+    assert(pair.net.oversized > 0 && accepted(pair, network_lab.SERVER, Direct) - before > 4096)
+    let mut got: Bytes = list.with_capacity(4097)
+    let _ = quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut got)
+    assert(list.len(got) == 0)
+    ack_flight(mut pair, 4 * network_lab.MS)
+    let empty = drain_route(mut pair)
+    assert(empty.primary == None && empty.moved == None)
+    // A later small write gets through the same filter. Its ACK declares
+    // earlier packets lost. The receiver's high-water offset spans the hole.
+    pair.now += network_lab.SECOND
+    network_lab.enqueue(mut pair, b"tail")
+    fly(mut pair, true, 4 * network_lab.MS)
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 8201)
+    let _ = quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut got)
+    assert(list.len(got) == 0)
+    ack_flight(mut pair, 4 * network_lab.MS)
+    let loss = drain_route(mut pair)
+    let settled = option.unwrap(loss.primary)
+    assert(settled.lost == pair.net.oversized && settled.acked == 1)
+    assert(settled.lost == 3 && settled.loss_rate_ppm == 750000 && settled.consecutive_losses == 0)
+    assert(settled.sent_at == base && settled.settled_at == base + 1020 * network_lab.MS)
+    assert(settled.rtt_ns == Some(10 * network_lab.MS) && settled.measured_at == pair.now)
+    assert(settled.path_id == 0 && settled.peer == network_lab.SERVER && loss.path_gen == 1)
+    assert(settled.delivered == 4 && !settled.profile && loss.moved == None)
+    record_interval(mut trace, pair, loss, base)
+    let mut text = string.new()
+    result.unwrap(std.sim.trace.ndjson(option.unwrap(take trace), mut text))
+    let mut expected = string.new()
+    string.push(
+        mut expected,
+        "{\"seed\":1412,\"index\":0,\"event\":[0,1,0,10000000,false,4096,3,0],\"actions\":[],\"state\":0}\n",
+    )
+    string.push(
+        mut expected,
+        "{\"seed\":1412,\"index\":1,\"event\":[1020000000,1,0,10000000,false,4,1,3],\"actions\":[],\"state\":0}\n",
+    )
+    assert(text == expected)
+    pair.now = base + 15 * network_lab.SECOND
+    let Error(
+        NoProgress,
+    ) = path_driver.write(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.stream,
+        b"late",
+    ) else {
+        fail("output acceptance renewed delivery")
+    }
+    selected(pair, 0, network_lab.SERVER)
+}
+
+@test
+fn observed_probes_never_extend_delivery(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1413, false, true), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    network_lab.run_for(mut pair, 100 * network_lab.MS)
+    watch_route(mut pair, 0)
+    watch_route(mut pair, id)
+    let _ = delivered_interval(mut pair, 0, 1, 61, 9 * network_lab.MS)
+    let base = pair.now
+    for i in 1u64 .. 10 {
+        pair.now = base + i * network_lab.SECOND
+        assert(measure_route(mut pair, id, 9 * network_lab.MS).moved == None)
+        selected(pair, 0, network_lab.SERVER)
+    }
+    let Error(
+        Exhausted,
+    ) = path_driver.request_measurement(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        id,
+        pair.now,
+    ) else {
+        fail("probe budget exceeded")
+    }
+    // A caller-owned endpoint can send a PING without a driver request.
+    // Its settlement cannot buy an extra sample.
+    result.unwrap(quic.request_path_probe(mut pair.client.ep, pair.client.handle, id, 1, 1200))
+    fly(mut pair, true, network_lab.MS)
+    ack_flight(mut pair, network_lab.MS)
+    let Error(
+        Unvalidated,
+    ) = path_driver.take_observations(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.now,
+    ) else {
+        fail("unfunded measurement credited")
+    }
+    pair.now = base + 15 * network_lab.SECOND
+    let Error(
+        NoProgress,
+    ) = path_driver.write(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.stream,
+        b"late",
+    ) else {
+        fail("probe kept a stalled route alive")
+    }
+}
+
+@test
+fn observed_promotion_preserves_original_deadline(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1414, false, true), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    network_lab.run_for(mut pair, 100 * network_lab.MS)
+    watch_route(mut pair, 0)
+    watch_route(mut pair, id)
+    let _ = delivered_interval(mut pair, 0, 1, 71, 9 * network_lab.MS)
+    let base = pair.now
+    for i in 1u64 .. 4 {
+        pair.now = base + i * 500 * network_lab.MS
+        let report = measure_route(mut pair, id, 6 * network_lab.MS)
+        if i < 3 {
+            assert(report.moved == None)
+        } else {
+            switched(report.moved, id, 2)
+        }
+    }
+    selected(pair, id, network_lab.SERVER_ALT)
+    watch_route(mut pair, id)
+    let mut command = target()
+    command.path_id = int.widen(id)
+    command.path_gen = 2
+    let mut leg = clone(rows()[0].observation)
+    leg.command = command
+    leg.leg.measured_at_ns = pair.now
+    let Error(
+        Stale,
+    ) = path_driver.evidence(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        command,
+        [leg.directed],
+        [take leg],
+    ) else {
+        fail("probe authorized evidence for the new route")
+    }
+    network_lab.inject(mut pair.net, network_lab.ClientMtu(256))
+    network_lab.enqueue(mut pair, block(72))
+    fly(mut pair, true, network_lab.MS)
+    assert(pair.net.oversized > 0)
+    ack_flight(mut pair, network_lab.MS)
+    assert(drain_route(mut pair).primary == None)
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 4096)
+    pair.now = base + 15 * network_lab.SECOND
+    let Error(
+        NoProgress,
+    ) = path_driver.write(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.stream,
+        b"late",
+    ) else {
+        fail("the probe move extended the deadline")
+    }
+    network_lab.check_session(pair)
+}
+
+@test
+fn observed_late_drain_and_queue_gap_discard_samples(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1415, false, true), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    network_lab.run_for(mut pair, 100 * network_lab.MS)
+    watch_route(mut pair, 0)
+    watch_route(mut pair, id)
+    let _ = delivered_interval(mut pair, 0, 1, 81, 9 * network_lab.MS)
+    network_lab.enqueue(mut pair, block(82))
+    fly(mut pair, true, network_lab.MS)
+    ack_flight(mut pair, network_lab.MS)
+    let Error(
+        Stale,
+    ) = path_driver.take_observations(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now + 1,
+        pair.now,
+    ) else {
+        fail("old settlement was redated to a new boot instant")
+    }
+    pair.now += 1
+    assert(list.len(drain_route(mut pair).packets) == 0)
+    // Deliberately skip drains while more packets settle than the queue holds.
+    for _ in 0u64 .. 65 {
+        network_lab.enqueue(mut pair, b"x")
+        fly(mut pair, true, network_lab.MS)
+        ack_flight(mut pair, network_lab.MS)
+    }
+    let Error(
+        Exhausted,
+    ) = path_driver.take_observations(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.now,
+    ) else {
+        fail("partial observation queue accepted")
+    }
+    let Error(
+        NoProgress,
+    ) = path_driver.request_measurement(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        id,
+        pair.now,
+    ) else {
+        fail("a missing interval funded a probe")
+    }
+    selected(pair, 0, network_lab.SERVER)
+    network_lab.check_session(pair)
+}
+
+@test
+fn observed_wrong_return_peer_cannot_advance(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1416, false, true), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    network_lab.run_for(mut pair, 100 * network_lab.MS)
+    watch_route(mut pair, 0)
+    watch_route(mut pair, id)
+    network_lab.enqueue(mut pair, block(91))
+    fly(mut pair, true, network_lab.MS)
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 4096)
+    pair.now += 2 * network_lab.MS
+    network_lab.tick(mut pair.server, pair.now)
+    let mut batch = result
+        .unwrap(path_driver.poll(mut pair.server.driver, mut pair.server.ep, pair.now, pair.now))
+    let mut count = 0u64
+    let at = pair.now + network_lab.MS
+    for packet in batch.packets {
+        if let Transmit(to: to, at: start, len: size, ecn: ecn, send_at: send_at) = packet {
+            assert(to == network_lab.CLIENT && send_at <= pair.now)
+            // Preserve the authenticated bytes, change only the source mapping.
+            let input = path_driver.Packet(from: network_lab.SERVER_ALT, ecn, at: start, len: size)
+            result
+                .unwrap(path_driver.receive(
+                mut pair.client.driver,
+                mut pair.client.ep,
+                at,
+                at,
+                input,
+                mut batch.data,
+                mut pair.client.events,
+            ))
+            count += 1
+        }
+    }
+    assert(count > 0)
+    result
+        .unwrap(path_driver.committed(
+        mut pair.server.driver,
+        mut pair.server.ep,
+        pair.now,
+        pair.now,
+        count,
+    ))
+    pair.now = at
+    // Path zero on the client discards a changed source before settlement.
+    let dropped = drain_route(mut pair)
+    assert(list.len(dropped.packets) == 0 && dropped.moved == None)
+    let Error(
+        NoProgress,
+    ) = path_driver.request_measurement(mut pair.client.driver, mut pair.client.ep, id, at) else {
+        fail("wrong return leg funded a probe")
+    }
+    selected(pair, 0, network_lab.SERVER)
+}
+
+@test
+fn observed_ambiguous_ack_breaks_dwell(r: Random) {
+    let mut pair = network_lab.connect(r, network_lab.router(1417, false, true), true)
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    network_lab.run_for(mut pair, 100 * network_lab.MS)
+    watch_route(mut pair, 0)
+    watch_route(mut pair, id)
+    let _ = delivered_interval(mut pair, 0, 1, 101, 9 * network_lab.MS)
+    assert(measure_route(mut pair, id, 6 * network_lab.MS).moved == None)
+    pair.now += network_lab.SECOND
+    // A real co-timed flight has ambiguous settlement. It cannot provide
+    // a fabricated positive RTT, refresh the incumbent or sustain a run.
+    network_lab.enqueue(mut pair, block(102))
+    fly(mut pair, true, 0)
+    fly(mut pair, false, 0)
+    let Error(
+        Unvalidated,
+    ) = path_driver.take_observations(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.now,
+    ) else {
+        fail("co-timed flight credited")
+    }
+    let Error(
+        NoProgress,
+    ) = path_driver.request_measurement(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        id,
+        pair.now,
+    ) else {
+        fail("ambiguous ACK kept the nomination active")
+    }
+    selected(pair, 0, network_lab.SERVER)
+    network_lab.check_session(pair)
+}

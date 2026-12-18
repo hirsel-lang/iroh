@@ -79,6 +79,7 @@ pub fn cancel(mut d: Dials, generation: u64) -> bool {
 }
 
 type Samples {
+    probe: bool,
     contact: TransportContact,
     latest: Progress,
     start: u64,
@@ -95,8 +96,11 @@ pub opaque type Driver {
     metrics: paths.SelectionCandidate,
     last: u64,
     progress: u64,
+    progress_gen: u64,
     selected_at: u64,
     samples: Option[Samples],
+    monitoring: Monitoring,
+    last_input: Option[(u64, u64)],
     lost: Option[Reason],
     staged: List[Staged],
     traffic: Map[Addr, Traffic],
@@ -183,8 +187,11 @@ pub fn bind(
                 metrics: ranked(contact, paths.DEFAULT_INITIAL_RTT_NS, 0, 0),
                 last: now,
                 progress: now,
+                progress_gen: 1,
                 selected_at: now,
                 samples: None,
+                monitoring: monitoring(),
+                last_input: None,
                 lost: None,
                 staged: list.new(),
                 traffic: map.new(),
@@ -297,6 +304,7 @@ fn improves(
 fn record_progress(mut d: Driver, sample: Progress) {
     d.metrics = ranked(d.contact, sample.rtt, sample.loss_rate_ppm, sample.consecutive_losses)
     d.progress = sample.measured_at
+    d.progress_gen = d.path_gen
 }
 
 /// Keep a single nomination. A losing interval retains its timestamp to
@@ -306,11 +314,12 @@ fn sustained(
     c: TransportContact,
     sample: Progress,
     now: u64,
+    profile_probe: bool,
 ) -> Result[bool, Reason] {
     let at = sample.measured_at
-    let mut history = Samples(contact: c, latest: sample, start: at, count: 0)
+    let mut history = Samples(probe: profile_probe, contact: c, latest: sample, start: at, count: 0)
     if let Some(h) = d.samples {
-        if h.latest.path_id == sample.path_id && h.contact == c {
+        if h.latest.path_id == sample.path_id && h.contact == c && h.probe == profile_probe {
             if at <= h.latest.measured_at {
                 return Error(Stale)
             }
@@ -323,8 +332,8 @@ fn sustained(
             }
         }
     }
-    let delivered = sample.delivered >= int.widen(d.approval.min_mtu)
-    if delivered && improves(d.metrics, d.approval.switch_cost, c, sample) {
+    let qualified = profile_probe || sample.delivered >= int.widen(d.approval.min_mtu)
+    if qualified && improves(d.metrics, d.approval.switch_cost, c, sample) {
         history.count = int.saturating_add(history.count, 1)
     } else {
         history.count = 0
@@ -332,7 +341,7 @@ fn sustained(
     let elapsed = at - history.start
     let ready = history.count >= 3 && elapsed >= paths.SEC_NS && sample.rtt <= elapsed / 2
     d.samples = Some(take history)
-    if !delivered {
+    if !qualified {
         return Error(NoProgress)
     }
     Ok(ready)
@@ -346,6 +355,17 @@ pub fn progress(
     sample: Progress,
     now: u64,
     mono: u64,
+) -> Result[Option[Event], Reason] {
+    consider(mut d, mut ep, sample, now, mono, false)
+}
+
+fn consider(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    sample: Progress,
+    now: u64,
+    mono: u64,
+    profile_probe: bool,
 ) -> Result[Option[Event], Reason] {
     current(mut d, mut ep, now)?
     let at = sample.measured_at
@@ -380,8 +400,12 @@ pub fn progress(
             }
             return Ok(None)
         }
-        // Expiry is mandatory failover, independent of price or dwell.
-        if !sustained(mut d, c, sample, now)? && !expired {
+        // A probe can establish a gain but cannot rescue stalled data.
+        if expired && profile_probe {
+            d.samples = None
+            return Error(NoProgress)
+        }
+        if !sustained(mut d, c, sample, now, profile_probe)? && !expired {
             return Ok(None)
         }
         if list.len(d.staged) > 0 {
@@ -402,7 +426,12 @@ pub fn progress(
         d.contact = c
         d.path_gen += 1
         changed(mut d, c, true)
-        record_progress(mut d, sample)
+        if profile_probe {
+            d.metrics = ranked(c, sample.rtt, sample.loss_rate_ppm, sample.consecutive_losses)
+        } else {
+            record_progress(mut d, sample)
+        }
+        d.monitoring = monitoring()
         d.samples = None
         return Ok(Some(Moved(
             context: d.approval.context,
@@ -581,6 +610,7 @@ pub fn receive(
             quic.receive_datagram(mut ep, mut events, mono, from, ecn, mut data, at, len)
         },
     }
+    d.last_input = Some((boot, mono))
     for i in start .. list.len(events) {
         if let Closed(c, _) = events[i] {
             if c == d.handle {
@@ -666,6 +696,7 @@ pub fn evidence(
         || command.policy != d.approval.policy
         || command.path_gen != d.path_gen
         || command.path_id != int.widen(d.path)
+        || d.progress_gen != d.path_gen
         || now - d.progress >= d.approval.progress_window {
         return Error(Stale)
     }

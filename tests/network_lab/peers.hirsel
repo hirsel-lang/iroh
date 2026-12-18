@@ -267,7 +267,7 @@ pub fn second_dial(mut pair: Pair, r: Random) -> quic.ConnectionHandle {
     ))
 }
 
-fn tick(mut p: Peer, now: u64) {
+pub fn tick(mut p: Peer, now: u64) {
     let mut data = b""
     result
         .unwrap(path_driver.receive(
@@ -281,7 +281,14 @@ fn tick(mut p: Peer, now: u64) {
     ))
 }
 
-fn flow(mut sender: Peer, mut receiver: Peer, client: bool, mut net: FirewallRouter, now: u64) {
+pub fn flight(
+    mut sender: Peer,
+    mut receiver: Peer,
+    client: bool,
+    mut net: FirewallRouter,
+    now: u64,
+    arrival: u64,
+) {
     let mut batch = result.unwrap(path_driver.poll(mut sender.driver, mut sender.ep, now, now))
     let mut n = 0u64
     for packet in batch.packets {
@@ -296,8 +303,8 @@ fn flow(mut sender: Peer, mut receiver: Peer, client: bool, mut net: FirewallRou
                     .unwrap(path_driver.receive(
                     mut receiver.driver,
                     mut receiver.ep,
-                    now,
-                    now,
+                    arrival,
+                    arrival,
                     input,
                     mut batch.data,
                     mut receiver.events,
@@ -311,8 +318,8 @@ fn flow(mut sender: Peer, mut receiver: Peer, client: bool, mut net: FirewallRou
 pub fn step(mut pair: Pair) {
     tick(mut pair.client, pair.now)
     tick(mut pair.server, pair.now)
-    flow(mut pair.client, mut pair.server, true, mut pair.net, pair.now)
-    flow(mut pair.server, mut pair.client, false, mut pair.net, pair.now)
+    flight(mut pair.client, mut pair.server, true, mut pair.net, pair.now, pair.now)
+    flight(mut pair.server, mut pair.client, false, mut pair.net, pair.now, pair.now)
     pair.now += advance(mut pair.net)
 }
 
