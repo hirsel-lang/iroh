@@ -42,3 +42,11 @@ Supply complete typed dependencies with `observe_underlay` for each approved con
 Call `transit` with the original probe and hop for each history. It returns the union in first-seen order, or `None` if any span is unknown. Use `None` on missing histories or watch errors too. The history retains up to 64 changes per watch and 64 distinct dependencies per projected hop. Exceeding either limit makes the projection unknown. Supply both projections to the outstanding probe before its answer. The consumer checks authenticated results, actual probe issuance, freshness, independence and the decision policy.
 
 Use `traffic` to read cumulative QUIC datagrams and bytes accepted on each approved destination for the connection generation. Snapshot each contact separately across migration. A prepared batch adds nothing until `committed` accepts its prefix. Keep independent application delivery evidence and outer relay framing charges.
+
+### Joining checked witness legs
+
+Use `observe_path` on each authenticated primary before `begin_probe_leg`. At issue, pass the outstanding probe, hop, reviewed command and directed leg key separately from the measured row. The same context, slot, session, generations, snapshot and policy must remain current. Each owner starts before sending its hop and ends at its own answer or timeout.
+
+Drain `take_observations` after each receive with the original clock pair. Report every dependency change synchronously through `observe_probe_leg`, including a change behind an unchanged destination. Pass `None` on loss of coverage. A later report cannot repair an earlier gap. Never use an ACK to infer a dependency or a timeout to infer packet loss. A new path generation or unreviewed alternate contact invalidates this single-leg binding.
+
+Call `finish_probe_leg` before using the verdict. Pass the resulting optional histories to `probe_transit` in controller-to-witness and witness-to-target order with the original probe. Its two optional lists retain first-seen order and type tags. Give both lists to the outstanding probe's owner before the authenticated answer. Keep an absent list unknown. The consumer owns issuance correlation, independence checks and majority decisions.

@@ -1,0 +1,302 @@
+fn offer(protocol: String, paths: bool, addresses: u8) -> network_lab.Offer {
+    network_lab.Offer(protocol: string.from(protocol), paths, addresses)
+}
+
+fn no_binding(x: network_lab.Unbound) {
+    assert(quic.negotiated_extensions(x.client, x.handle) == None)
+    assert(quic.peer_raw_key(x.client, x.handle) == None)
+    let mut attempts = path_driver.dials(1)
+    let a = network_lab.approval(true, true, x.pin, network_lab.SECOND)
+    let _ = result.unwrap(path_driver.start(mut attempts, network_lab.SECOND, a.expires))
+    let Error(
+        Unauthorized,
+    ) = path_driver.bind(mut attempts, 1, x.client, x.handle, take a, x.now) else {
+        fail("unverified peer acquired a driver")
+    }
+    assert(x.net.relay_bytes == 0)
+}
+
+@test
+fn negotiation_absent_peer_cannot_bind(r: Random) {
+    let both = offer("network-lab/1", true, 4)
+    let mut net = network_lab.router(1500, false, true)
+    network_lab.inject(mut net, BlockUdp(client: false, server: true))
+    let Error(
+        take x,
+    ) = network_lab.negotiate(r, take net, network_lab.SERVER, 1, 2, both, both, 1) else {
+        fail("unreachable listener connected")
+    }
+    assert(x.net.drops > 0 && x.net.direct_bytes >= 1200 && x.net.direct == 0)
+    assert(list.len(x.server_events) == 0 && list.len(x.client_events) == 0)
+    no_binding(x)
+}
+
+@test
+fn negotiation_version_mismatch_is_terminal(r: Random) {
+    for (
+        old,
+        current,
+    ) in [("hirsel-fleet-5", "hirsel-fleet-6"), ("hirsel-fleet-join-1", "hirsel-fleet-join-2")] {
+        for (dial, listen) in [(clone(old), clone(current)), (clone(current), clone(old))] {
+            let Error(
+                take x,
+            ) = network_lab.negotiate(
+                r,
+                network_lab.router(1501, false, true),
+                network_lab.SERVER,
+                1,
+                2,
+                offer(dial, true, 4),
+                offer(listen, true, 3),
+                1,
+            ) else {
+                fail("unserved version connected")
+            }
+            assert(list.len(x.server_events) == 1 && list.len(x.client_events) == 1)
+            let Closed(_, Refused(Alpn)) = x.server_events[0] else {
+                fail("listener did not refuse ALPN")
+            }
+            let Closed(c, Transport(code: 0x178, frame: 0)) = x.client_events[0] else {
+                fail("no protocol alert at dialer")
+            }
+            assert(c == x.handle)
+            no_binding(x)
+        }
+        let current_offer = offer(current, true, 3)
+        let mut p = result
+            .unwrap(network_lab.negotiate(
+            r,
+            network_lab.router(1502, false, true),
+            network_lab.SERVER,
+            1,
+            2,
+            current_offer,
+            current_offer,
+            1,
+        ))
+        network_lab.echo(mut p, b"current")
+        network_lab.check_session(p)
+    }
+}
+
+@test
+fn negotiation_asymmetric_extensions_are_not_authority(r: Random) {
+    for (
+        cp,
+        sp,
+        ca,
+        sa,
+    ) in [
+        (true, false, 4u8, 0u8),
+        (false, true, 0u8, 3u8),
+        (true, true, 4u8, 0u8),
+        (true, true, 0u8, 3u8),
+    ] {
+        let mut p = result
+            .unwrap(network_lab.negotiate(
+            r,
+            network_lab.router(1503, false, true),
+            network_lab.SERVER,
+            1,
+            2,
+            offer("network-lab/1", cp, ca),
+            offer("network-lab/1", sp, sa),
+            1,
+        ))
+        let c = option.unwrap(quic.negotiated_extensions(p.client.ep, p.client.handle))
+        let s = option.unwrap(quic.negotiated_extensions(p.server.ep, p.server.handle))
+        assert(c.role == Client && s.role == Server)
+        assert((c.multipath != None) == (cp && sp) && (s.multipath != None) == (cp && sp))
+        assert(c.nat_traversal == None && s.nat_traversal == None)
+        let Error(
+            Unsupported,
+        ) = path_driver.begin_round(
+            mut p.client.driver,
+            mut p.client.ep,
+            p.now,
+            network_lab.CLIENT_ALT,
+        ) else {
+            fail("unnegotiated round")
+        }
+        let Error(
+            Path(NotNegotiated),
+        ) = quic.send_nat_frame(
+            mut p.server.ep,
+            p.server.handle,
+            multipath.AddAddress(seq_no: 0, addr: network_lab.SERVER_ALT),
+        ) else {
+            fail("unnegotiated hint")
+        }
+        if !cp || !sp {
+            let Error(
+                Unsupported,
+            ) = path_driver.open(
+                mut p.client.driver,
+                mut p.client.ep,
+                network_lab.SERVER_ALT,
+                p.now,
+                p.now,
+            ) else {
+                fail("unnegotiated path")
+            }
+        }
+        network_lab.echo(mut p, b"fixed")
+        network_lab.check_session(p)
+        assert(
+            result.unwrap(path_driver.traffic(p.client.driver, network_lab.SERVER_ALT)).bytes == 0,
+        )
+    }
+}
+
+@test
+fn negotiation_one_address_two_packet_owners(r: Random) {
+    let mut p = network_lab.connect_offers(
+        r,
+        network_lab.router(1504, false, true),
+        true,
+        network_lab.SERVER,
+        1,
+        2,
+        4,
+        3,
+        2,
+    )
+    network_lab.enqueue(mut p, b"bound")
+    let other = network_lab.second_dial(mut p, r)
+    assert(other != p.client.handle)
+    let Error(
+        Unauthorized,
+    ) = path_driver.poll(mut p.client.driver, mut p.client.ep, p.now, p.now) else {
+        fail("mixed endpoint output admitted")
+    }
+    let count = result.unwrap(path_driver.traffic(p.client.driver, network_lab.SERVER))
+    assert(count.bytes == 0 && count.datagrams == 0)
+    // A refused batch leaves both packets pending. The second dial is
+    // sending its long-header Initial while the bound peer sends 1-RTT.
+    // Check the header form independently of the reported owner.
+    let mut data: Bytes = list.with_capacity(64 * 1452)
+    let mut tx: List[quic.Output] = list.with_capacity(64)
+    let (_, origins) = quic.poll_with_origins(mut p.client.ep, mut data, mut tx, p.now)
+    assert(list.len(tx) == list.len(origins))
+    let mut bound = false
+    let mut foreign = false
+    for i in 0u64 .. list.len(tx) {
+        if let Transmit(to: addr, at: start, len: size, ..) = tx[i] {
+            assert(addr == network_lab.SERVER && size > 0)
+            if origins[i] == ConnectionPacket(other) {
+                assert(data[start] & 0x80 != 0 && size >= 1200)
+                foreign = true
+            } else {
+                assert(origins[i] == ConnectionPacket(p.client.handle))
+                assert(data[start] & 0x80 == 0)
+                bound = true
+            }
+        } else {
+            assert(origins[i] == WakeTimer)
+        }
+    }
+    assert(bound && foreign)
+    quic.committed(mut p.client.ep, p.now, 0)
+}
+
+fn no_candidate(mut p: network_lab.Pair) {
+    let Error(
+        Unvalidated,
+    ) = path_driver.begin_round(
+        mut p.client.driver,
+        mut p.client.ep,
+        p.now,
+        network_lab.CLIENT_ALT,
+    ) else {
+        fail("missing or retired address triggered a round")
+    }
+}
+
+@test
+fn negotiation_rebind_does_not_restore_retired_hint(r: Random) {
+    let mut p = network_lab.connect(r, network_lab.router(1505, false, true), true)
+    let c = option.unwrap(
+        option.unwrap(quic.negotiated_extensions(p.client.ep, p.client.handle)).nat_traversal,
+    )
+    let s = option.unwrap(
+        option.unwrap(quic.negotiated_extensions(p.server.ep, p.server.handle)).nat_traversal,
+    )
+    assert(c.max_local_addresses == 3 && c.max_remote_addresses == 4)
+    assert(s.max_local_addresses == 4 && s.max_remote_addresses == 3)
+    network_lab.run_for(mut p, 100 * network_lab.MS)
+    let before = result.unwrap(path_driver.traffic(p.server.driver, network_lab.CLIENT))
+    result
+        .unwrap(quic.send_nat_frame(
+        mut p.server.ep,
+        p.server.handle,
+        multipath.AddAddress(seq_no: 0, addr: network_lab.SERVER_ALT),
+    ))
+    let mut delayed = result
+        .unwrap(path_driver.poll(mut p.server.driver, mut p.server.ep, p.now, p.now))
+    let Transmit(to: addr, at: at, len: len, ecn: ecn, send_at: send_at) = delayed.packets[0] else {
+        fail("missing advertisement datagram")
+    }
+    assert(addr == network_lab.CLIENT && send_at <= p.now)
+    result.unwrap(path_driver.committed(mut p.server.driver, mut p.server.ep, p.now, p.now, 1))
+    let sent = result.unwrap(path_driver.traffic(p.server.driver, network_lab.CLIENT))
+    assert(sent.datagrams == before.datagrams + 1 && sent.bytes == before.bytes + len)
+    // First copy arrives from an unapproved NAT mapping. No ACK or hint.
+    let wrong = network_lab.mapped(mut p.net, false, network_lab.CLIENT)
+    let Error(
+        Unauthorized,
+    ) = path_driver.receive(
+        mut p.client.driver,
+        mut p.client.ep,
+        p.now,
+        p.now,
+        path_driver.Packet(from: wrong, ecn, at, len),
+        mut delayed.data,
+        mut p.client.events,
+    ) else {
+        fail("unapproved source supplied a hint")
+    }
+    no_candidate(mut p)
+    network_lab.inject(mut p.net, BlockUdp(client: false, server: true))
+    network_lab.run_for(mut p, 500 * network_lab.MS)
+    assert(p.net.drops > 0)
+    no_candidate(mut p)
+    network_lab.inject(mut p.net, BlockUdp(client: false, server: false))
+    network_lab.run_for(mut p, 2 * network_lab.SECOND)
+    let old = network_lab.request_path(mut p, network_lab.CLIENT_ALT, network_lab.SERVER_ALT, 1)
+    network_lab.run_for(mut p, 100 * network_lab.MS)
+    network_lab.expect_reach(mut p, network_lab.CLIENT_ALT, 1)
+    network_lab.withdraw(mut p, 0)
+    no_candidate(mut p)
+    // Late original behind the retransmission and withdrawal.
+    result
+        .unwrap(path_driver.receive(
+        mut p.client.driver,
+        mut p.client.ep,
+        p.now,
+        p.now,
+        path_driver.Packet(from: network_lab.SERVER, ecn, at, len),
+        mut delayed.data,
+        mut p.client.events,
+    ))
+    no_candidate(mut p)
+    network_lab.advertise(mut p, 1, network_lab.SERVER_NEW)
+    let fresh = network_lab.request_path(mut p, network_lab.CLIENT_NEW, network_lab.SERVER_NEW, 2)
+    network_lab.run_for(mut p, 100 * network_lab.MS)
+    network_lab.expect_reach(mut p, network_lab.CLIENT_NEW, 2)
+    let Error(
+        Stale,
+    ) = path_driver.probe(mut p.client.driver, mut p.client.ep, old, p.now, 83) else {
+        fail("old mapping reused")
+    }
+    assert(
+        result.unwrap(path_driver.probe(mut p.client.driver, mut p.client.ep, fresh, p.now, 84))
+            == Some(network_lab.SERVER_NEW),
+    )
+    assert(list.len(quic.paths(p.client.ep, p.client.handle)) == 1)
+    for dest in [network_lab.SERVER_ALT, network_lab.SERVER_NEW] {
+        assert(result.unwrap(path_driver.traffic(p.client.driver, dest)).bytes == 0)
+    }
+    network_lab.echo(mut p, b"original")
+    network_lab.check_session(p)
+    assert(p.net.relay_bytes == 0)
+}

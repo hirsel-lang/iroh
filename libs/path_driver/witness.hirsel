@@ -56,10 +56,11 @@ type Journal {
     changes: List[Change],
     sequence: u64,
     sent: u64,
+    gap: u64,
 }
 
 fn journal() -> Journal {
-    Journal(underlays: map.new(), changes: list.new(), sequence: 0, sent: 0)
+    Journal(underlays: map.new(), changes: list.new(), sequence: 0, sent: 0, gap: 0)
 }
 
 pub opaque type Watch {
@@ -277,4 +278,165 @@ pub fn transit(history: History, probe: Probe, hop: Hop) -> Option[List[Dependen
         }
     }
     Some(take out)
+}
+
+/// One owner on one local boot clock. Bind the reviewed command and
+/// directed leg independently of the observer's reports.
+pub opaque type ProbeLeg {
+    watch: Watch,
+    command: Command,
+    directed: LegKey,
+    sequence: u64,
+    gap: u64,
+    complete: bool,
+}
+
+pub opaque type ProbeHistory {
+    history: History,
+}
+
+fn observed_route(d: Driver) -> bool {
+    let Some(primary) = d.monitoring.primary else {
+        return false
+    }
+    primary.id == d.path && primary.peer == d.contact.addr
+}
+
+fn install_leg(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    boot: u64,
+    command: Command,
+    directed: LegKey,
+    take row: ObservedLeg,
+) -> Result[(), Reason] {
+    if !observed_route(d) {
+        return Error(Unvalidated)
+    }
+    let checked = evidence(mut d, mut ep, boot, command, [directed], [take row])?
+    let leg = checked.legs[0].leg
+    let facts = Underlay(
+        measured_at_ns: leg.measured_at_ns,
+        max_age_ns: leg.max_age_ns,
+        dependencies: clone(leg.dependencies),
+    )
+    let addr = d.contact.addr
+    observe_underlay(mut d, mut ep, boot, addr, Some(take facts))
+}
+
+/// Arm before issuing the probe, after observe_path on this route. An
+/// unobserved prefix cannot be filled with a later measurement.
+pub fn begin_probe_leg(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    boot: u64,
+    probe: Probe,
+    hop: Hop,
+    command: Command,
+    directed: LegKey,
+    take row: ObservedLeg,
+) -> Result[ProbeLeg, Reason] {
+    current(mut d, mut ep, boot)?
+    if !watching(d, ep, probe, hop) || d.journal.gap == int.U64_MAX {
+        return Error(Unvalidated)
+    }
+    install_leg(mut d, mut ep, boot, command, directed, take row)?
+    let watch = begin_watch(mut d, mut ep, boot, probe, hop)?
+    Ok(ProbeLeg(
+        watch: take watch,
+        command,
+        directed,
+        sequence: d.journal.sequence,
+        gap: d.journal.gap,
+        complete: true,
+    ))
+}
+
+/// Report every change of the active underlay synchronously. An error or
+/// explicit None makes the whole watch unusable even after recovery.
+pub fn observe_probe_leg(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    boot: u64,
+    mut leg: ProbeLeg,
+    take row: Option[ObservedLeg],
+) -> Result[(), Reason] {
+    let complete = leg.complete
+    let valid = leg.sequence == d.journal.sequence && leg.gap == d.journal.gap
+    leg.complete = false
+    current(mut d, mut ep, boot)?
+    if !valid || !watching(d, ep, leg.watch.probe, leg.watch.hop) {
+        return Error(Unvalidated)
+    }
+    let Some(take update) = take row else {
+        let addr = d.contact.addr
+        observe_underlay(mut d, mut ep, boot, addr, None)?
+        leg.sequence = d.journal.sequence
+        return Ok(())
+    }
+    install_leg(mut d, mut ep, boot, leg.command, leg.directed, take update)?
+    leg.sequence = d.journal.sequence
+    leg.complete = complete
+    Ok(())
+}
+
+/// Drain after each receive with take_observations, including the final
+/// input. A timeout does not require an ACK. No packet supplies underlay
+/// facts, and a settlement gap, unbound route or unreviewed leg is unknown.
+pub fn finish_probe_leg(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    boot: u64,
+    mono: u64,
+    take leg: ProbeLeg,
+) -> Option[ProbeHistory] {
+    if let Error(_) = take_observations(mut d, mut ep, boot, mono) {
+        return None
+    }
+    if !leg.complete
+        || leg.gap != d.journal.gap
+        || leg.sequence != d.journal.sequence
+        || !observed_route(d)
+        || leg.command.path_gen != d.path_gen
+        || boot - d.progress >= d.approval.progress_window {
+        return None
+    }
+    let ProbeLeg(watch: take watch, ..) = take leg
+    let Ok(take history) = end_watch(mut d, mut ep, boot, take watch) else {
+        return None
+    }
+    for interval in history.spans {
+        if interval.dependencies == None {
+            return None
+        }
+    }
+    Some(ProbeHistory(history: take history))
+}
+
+pub fn probe_intervals(history: ProbeHistory) -> List[Span] {
+    intervals(history.history)
+}
+
+fn checked_transit(
+    history: Option[ProbeHistory],
+    probe: Probe,
+    hop: Hop,
+) -> Option[List[Dependency]] {
+    let Some(h) = view history else {
+        return None
+    }
+    transit(h.history, probe, hop)
+}
+
+/// Install both projections before consuming the matching authenticated
+/// answer. Missing coverage remains unknown on its own hop.
+pub fn probe_transit(
+    probe: Probe,
+    controller: Option[ProbeHistory],
+    target: Option[ProbeHistory],
+) -> (Option[List[Dependency]], Option[List[Dependency]]) {
+    (
+        checked_transit(controller, probe, ControllerToWitness),
+        checked_transit(target, probe, WitnessToTarget),
+    )
 }

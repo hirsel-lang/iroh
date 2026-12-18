@@ -358,11 +358,15 @@ pub fn take_observations(
     mono: u64,
 ) -> Result[Observations, Reason] {
     current(mut d, mut ep, boot)?
-    let batch = quic.take_path_observations(mut ep, d.handle) ?=> |_| Transport
+    let Ok(take batch) = quic.take_path_observations(mut ep, d.handle) else {
+        d.journal.gap = int.saturating_add(d.journal.gap, 1)
+        return Error(Transport)
+    }
     match apply_observations(mut d, mut ep, boot, mono, take batch) {
         Ok(take report) => Ok(take report),
         Error(reason) => {
             d.samples = None
+            d.journal.gap = int.saturating_add(d.journal.gap, 1)
             reset_after_gap(mut d.monitoring)
             return Error(reason)
         },

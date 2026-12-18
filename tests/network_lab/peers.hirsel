@@ -1,6 +1,6 @@
 const PROTOCOL: String = "network-lab/1"
 
-fn transport() -> quic.TransportConfig {
+fn transport(protocol: String) -> quic.TransportConfig {
     quic.TransportConfig(
         max_idle_ms: 30000,
         initial_max_data: 262144,
@@ -10,7 +10,7 @@ fn transport() -> quic.TransportConfig {
         max_datagram_frame: 0,
         send_bytes: 65536,
         flow: quic.flow_defaults(),
-        alpn: [PROTOCOL],
+        alpn: [string.from(protocol)],
         client_pins: None,
     )
 }
@@ -21,7 +21,13 @@ fn material(r: Random, policy: String) -> Secret {
     result.unwrap(secret.seal(take random, policy))
 }
 
-fn endpoint(r: Random, server: bool, multipath_on: bool, capacity: u32) -> quic.Endpoint {
+pub type Offer {
+    protocol: String,
+    paths: bool,
+    addresses: u8,
+}
+
+fn endpoint(r: Random, server: bool, offer: Offer, capacity: u32) -> quic.Endpoint {
     let config = quic.EndpointConfig(
         member: 0,
         members: 1,
@@ -36,12 +42,16 @@ fn endpoint(r: Random, server: bool, multipath_on: bool, capacity: u32) -> quic.
     )
     let mut profiles: List[quic.ListenerProfile] = list.new()
     if server {
-        list.push(mut profiles, quic.ListenerProfile(identity: None, transport: transport()))
+        list.push(
+            mut profiles,
+            quic.ListenerProfile(identity: None, transport: transport(offer.protocol)),
+        )
     }
     let mut ep = result.unwrap(quic.endpoint(r, take config, take profiles))
-    if multipath_on {
+    if offer.paths {
         result.unwrap(quic.set_multipath(mut ep, 4))
     }
+    result.unwrap(quic.set_nat_traversal(mut ep, offer.addresses, 8))
     take ep
 }
 
@@ -94,10 +104,10 @@ fn handshake(
     quic.committed(mut sender, now, n)
 }
 
-fn connected(events: List[quic.Event]) -> quic.ConnectionHandle {
+fn connected(events: List[quic.Event], expected: String) -> quic.ConnectionHandle {
     for e in events {
         if let Connected(c: c, alpn: protocol) = e {
-            if protocol == PROTOCOL {
+            if protocol == expected {
                 return c
             }
         }
@@ -169,8 +179,9 @@ fn peer(
     take events: List[quic.Event],
     take a: path_driver.Approval,
     now: u64,
+    protocol: String,
 ) -> Peer {
-    let handle = connected(events)
+    let handle = connected(events, protocol)
     let mut attempts = path_driver.dials(a.context)
     let _ = result.unwrap(path_driver.start(mut attempts, now, a.expires))
     let driver = result.unwrap(path_driver.bind(mut attempts, 1, ep, handle, take a, now))
@@ -212,19 +223,51 @@ pub fn connect_offers(
     server_limit: u8,
     client_capacity: u32,
 ) -> Pair {
+    let dial = Offer(protocol: PROTOCOL, paths: multipath_on, addresses: client_limit)
+    let listen = Offer(protocol: PROTOCOL, paths: multipath_on, addresses: server_limit)
+    result.unwrap(negotiate(r, take net, server_addr, context, node, dial, listen, client_capacity))
+}
+
+/// Retain the dialer and both event lists when the handshake has no negotiated result.
+pub type Unbound {
+    client: quic.Endpoint,
+    handle: quic.ConnectionHandle,
+    pin: Bytes,
+    client_events: List[quic.Event],
+    server_events: List[quic.Event],
+    net: FirewallRouter,
+    now: u64,
+}
+
+pub fn negotiate(
+    r: Random,
+    take net: FirewallRouter,
+    server_addr: Addr,
+    context: u64,
+    node: u64,
+    dial: Offer,
+    listen: Offer,
+    client_capacity: u32,
+) -> Result[Pair, Unbound] {
     let mut router = take net
-    let mut c = endpoint(r, false, multipath_on, client_capacity)
-    let mut s = endpoint(r, true, multipath_on, 1)
-    result.unwrap(quic.set_nat_traversal(mut c, client_limit, 8))
-    result.unwrap(quic.set_nat_traversal(mut s, server_limit, 8))
+    let mut c = endpoint(r, false, dial, client_capacity)
+    let mut s = endpoint(r, true, listen, 1)
     let mut server_key: Bytes = list.with_capacity(32)
     let mut client_key: Bytes = list.with_capacity(32)
     let sk = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut server_key))
     let ck = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut client_key))
-    result.unwrap(quic.listen_raw(mut s, PROTOCOL, server_key, take sk))
+    result.unwrap(quic.listen_raw(mut s, listen.protocol, server_key, take sk))
     let mut now = SECOND
     let id = result
-        .unwrap(quic.connect_raw(mut c, now, server_addr, server_key, client_key, ck, transport()))
+        .unwrap(quic.connect_raw(
+        mut c,
+        now,
+        server_addr,
+        server_key,
+        client_key,
+        ck,
+        transport(dial.protocol),
+    ))
     let mut ce: List[quic.Event] = list.new()
     let mut se: List[quic.Event] = list.new()
     for _ in 0u64 .. 20 {
@@ -234,21 +277,33 @@ pub fn connect_offers(
         handshake(mut s, mut c, false, mut router, now, server_addr, mut ce)
         now += advance(mut router)
     }
+    if quic.negotiated_extensions(c, id) == None {
+        return Error(Unbound(
+            client: take c,
+            handle: id,
+            pin: take server_key,
+            client_events: take ce,
+            server_events: take se,
+            net: take router,
+            now,
+        ))
+    }
     let bound = now
     let mut a = approval(true, router.main_direct, server_key, bound)
     a.context = context
     a.node = node
     a.contacts[0].addr = server_addr
-    let mut client = peer(take c, take ce, take a, bound)
+    let mut client = peer(take c, take ce, take a, bound, dial.protocol)
     let server = peer(
         take s,
         take se,
         approval(false, router.main_direct, client_key, bound),
         bound,
+        listen.protocol,
     )
     assert(client.handle == id)
     let stream = result.unwrap(quic.open(mut client.ep, id, true))
-    Pair(client: take client, server: take server, net: take router, now, stream)
+    Ok(Pair(client: take client, server: take server, net: take router, now, stream))
 }
 
 pub fn second_dial(mut pair: Pair, r: Random) -> quic.ConnectionHandle {
@@ -263,7 +318,7 @@ pub fn second_dial(mut pair: Pair, r: Random) -> quic.ConnectionHandle {
         peer,
         public,
         key,
-        transport(),
+        transport(PROTOCOL),
     ))
 }
 

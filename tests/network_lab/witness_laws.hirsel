@@ -366,3 +366,222 @@ fn witness_history_loss_preserves_shared_then_distinct_legs(r: Random) {
     let distinct = finish(mut pair, take fresh)
     assert(path_driver.transit(distinct, p, WitnessToTarget) == Some([path_driver.Relay(8)]))
 }
+
+fn probe_row(
+    p: path_driver.Probe,
+    hop: path_driver.Hop,
+    now: u64,
+    dep: path_driver.Dependency,
+) -> path_driver.ObservedLeg {
+    let (context, from, node) = match hop {
+        ControllerToWitness => (p.controller_context, 1u64, p.witness.node),
+        WitnessToTarget => (p.witness_context, p.witness.node, p.target.node),
+    }
+    let command = path_driver.Command(
+        request_alias: 97,
+        session_id: Some(5),
+        snapshot: p.snapshot,
+        policy: p.policy,
+        scenario: 17,
+        operation: Session,
+        node,
+        incarnation: 7,
+        context,
+        conn_gen: 1,
+        path_gen: 1,
+        path_id: 0,
+    )
+    let directed = path_driver.LegKey(leg_id: context, from_endpoint: from, to_endpoint: node)
+    path_driver.ObservedLeg(
+        command,
+        directed,
+        leg: path_driver.Leg(
+            measured_at_ns: now,
+            max_age_ns: network_lab.SECOND,
+            complete: true,
+            dependencies: [dep],
+            reservation: 10,
+        ),
+    )
+}
+
+fn checked_start(
+    mut pair: network_lab.Pair,
+    p: path_driver.Probe,
+    hop: path_driver.Hop,
+    dep: path_driver.Dependency,
+) -> path_driver.ProbeLeg {
+    watch_route(mut pair, 0)
+    let row = probe_row(p, hop, pair.now, dep)
+    let command = row.command
+    let directed = row.directed
+    result
+        .unwrap(path_driver.begin_probe_leg(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        p,
+        hop,
+        command,
+        directed,
+        take row,
+    ))
+}
+
+fn checked_end(
+    mut pair: network_lab.Pair,
+    take leg: path_driver.ProbeLeg,
+) -> Option[path_driver.ProbeHistory] {
+    path_driver.finish_probe_leg(
+        mut pair.client.driver,
+        mut pair.client.ep,
+        pair.now,
+        pair.now,
+        take leg,
+    )
+}
+
+@test
+fn probe_history_binds_both_observed_legs(r: Random) {
+    let p = probe_for(3)
+    let mut a = network_lab.connect_peer(
+        r,
+        network_lab.router(1510, false, false),
+        true,
+        network_lab.SERVER,
+        p.controller_context,
+        p.witness.node,
+    )
+    let mut b = network_lab.connect_peer(
+        r,
+        network_lab.router(1511, false, true),
+        true,
+        network_lab.SERVER,
+        p.witness_context,
+        p.target.node,
+    )
+    let mut first = checked_start(mut a, p, ControllerToWitness, Relay(7))
+    let start = a.now
+    let _ = delivered_interval(mut a, p.controller_context, 0, 1, 21, 3 * network_lab.MS)
+    let change = a.now
+    let row = probe_row(p, ControllerToWitness, change, Relay(8))
+    result
+        .unwrap(path_driver.observe_probe_leg(
+        mut a.client.driver,
+        mut a.client.ep,
+        change,
+        mut first,
+        Some(take row),
+    ))
+    let _ = delivered_interval(mut a, p.controller_context, 0, 1, 22, 3 * network_lab.MS)
+    let control = checked_end(mut a, take first)
+    let Some(history) = view control else {
+        fail("missing checked history")
+    }
+    let spans = path_driver.probe_intervals(history)
+    assert(list.len(spans) == 2 && spans[0].start_ns == start && spans[0].end_ns == change)
+    assert(spans[1].start_ns == change && spans[1].end_ns == a.now)
+    assert(spans[0].dependencies == Some([path_driver.Relay(7)]))
+    assert(spans[1].dependencies == Some([path_driver.Relay(8)]))
+    let second = checked_start(mut b, p, WitnessToTarget, Overlay(7))
+    let _ = delivered_interval(mut b, p.witness_context, 0, 1, 23, 3 * network_lab.MS)
+    let target = checked_end(mut b, take second)
+    let (left, right) = path_driver.probe_transit(p, control, target)
+    assert(left == Some([path_driver.Relay(7), path_driver.Relay(8)]))
+    assert(right == Some([path_driver.Overlay(7)]))
+    assert(path_driver.probe_transit(p, target, control) == (None, None))
+    let mut other = p
+    other.window += 1
+    assert(path_driver.probe_transit(other, control, target) == (None, None))
+    assert(path_driver.probe_transit(p, control, None) == (left, None))
+}
+
+@test
+fn probe_history_unknown_is_sticky(r: Random) {
+    let p = probe_for(3)
+    for i in 0u64 .. 5 {
+        let mut a = network_lab.connect_peer(
+            r,
+            network_lab.router(1512 + i, false, false),
+            true,
+            network_lab.SERVER,
+            p.controller_context,
+            p.witness.node,
+        )
+        let mut first = checked_start(mut a, p, ControllerToWitness, Relay(7))
+        let start = a.now
+        let _ = delivered_interval(mut a, p.controller_context, 0, 1, 24, 3 * network_lab.MS)
+        if i == 0 {
+            result
+                .unwrap(path_driver.observe_probe_leg(
+                mut a.client.driver,
+                mut a.client.ep,
+                a.now,
+                mut first,
+                None,
+            ))
+        } else if i == 1 || i == 2 {
+            let mut bad = probe_row(p, ControllerToWitness, start, Relay(8))
+            if i == 1 {
+                bad.leg.max_age_ns = a.now - start
+            } else {
+                bad.directed.to_endpoint += 1
+            }
+            let Error(
+                Unvalidated,
+            ) = path_driver.observe_probe_leg(
+                mut a.client.driver,
+                mut a.client.ep,
+                a.now,
+                mut first,
+                Some(take bad),
+            ) else {
+                fail("invalid evidence accepted")
+            }
+        } else if i == 3 {
+            note(mut a, network_lab.SERVER, [path_driver.Relay(8)], network_lab.SECOND)
+        } else {
+            a.now = start + network_lab.SECOND
+        }
+        if i < 3 {
+            a.now += network_lab.MS
+            let row = probe_row(p, ControllerToWitness, a.now, Relay(9))
+            result
+                .unwrap(path_driver.observe_probe_leg(
+                mut a.client.driver,
+                mut a.client.ep,
+                a.now,
+                mut first,
+                Some(take row),
+            ))
+        }
+        let history = checked_end(mut a, take first)
+        assert(path_driver.probe_transit(p, history, None) == (None, None))
+    }
+}
+
+@test
+fn probe_history_drain_error_cannot_be_erased(r: Random) {
+    let p = probe_for(3)
+    let mut a = network_lab.connect_peer(
+        r,
+        network_lab.router(1517, false, false),
+        true,
+        network_lab.SERVER,
+        p.controller_context,
+        p.witness.node,
+    )
+    let first = checked_start(mut a, p, ControllerToWitness, Relay(7))
+    let _ = delivered_interval(mut a, p.controller_context, 0, 1, 25, 3 * network_lab.MS)
+    network_lab.enqueue(mut a, block(26))
+    fly(mut a, true, network_lab.MS)
+    ack_flight(mut a, network_lab.MS)
+    let Error(
+        Stale,
+    ) = path_driver.take_observations(mut a.client.driver, mut a.client.ep, a.now + 1, a.now) else {
+        fail("late ACK drain accepted")
+    }
+    a.now += 1
+    assert(list.len(drain_route(mut a).packets) == 0)
+    assert(!option.is_some(checked_end(mut a, take first)))
+}

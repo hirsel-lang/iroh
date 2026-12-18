@@ -39,6 +39,7 @@ pkg_v1.Package(
     ],
     tests: Some(Tests(
         sources: [
+            ("negotiation_laws.hirsel", "laws"),
             ("relay_laws.hirsel", "laws"),
             ("trust_laws.hirsel", "laws"),
             ("migration_laws.hirsel", "laws"),
