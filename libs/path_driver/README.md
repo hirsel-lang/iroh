@@ -2,6 +2,10 @@
 
 Give each ordered peer pair, policy and carrier profile its own QUIC endpoint, dial counter and serialized writer. Each poll checks the QUIC origin of every datagram against the bound connection. Foreign, closing or stateless traffic leaves the entire batch unsent. The caller owns sockets, grants, authentication, confirmation and quota. The driver has no discovery or service defaults.
 
+## Carrier policy
+
+Bind each purpose to its approved context and profile. `Either` permits direct and transit contacts. `DirectOnly` excludes transit even when the contact is listed. The `paths` selector ranks candidates. Only the driver checks each QUIC destination against `Approval` and records accepted datagrams through `committed`. Use `traffic` for actual carrier counts and `Scope` for the purpose, grant epoch, reservation and generation checks at issue.
+
 ## Driving a connection
 
 1. Call `start` before dialing. A new attempt supersedes the pending generation. Cancel a retired attempt. After QUIC connects, `bind` consumes that generation and compares the proven raw peer key and handshake address with the approved contact set. Use absolute boot nanoseconds for first send and exclusive expiry. The authority owner computes the earlier of the original confirmation deadline and any use deadline, refusing overflow. Never recompute that deadline on retry.

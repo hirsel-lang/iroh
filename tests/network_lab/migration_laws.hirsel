@@ -144,7 +144,30 @@ fn migration_survives_silent_loss_and_address_change(r: Random) {
 fn sticky_direct_survives_outage(r: Random) {
     let mut restricted = network_lab.connect(r, network_lab.router(72, false, true), false)
     let mut control = network_lab.connect(r, network_lab.router(73, false, false), true)
+    // Keep the proven peer and the listed transit contact. Changing only
+    // the profile must prevent binding even when that relay is reachable.
+    let pin = option.unwrap(quic.peer_raw_key(control.client.ep, control.client.handle))
+    let mut approval = network_lab.approval(true, false, pin, control.now)
+    assert(option.unwrap(path_driver.approved(approval, network_lab.SERVER)).carrier == Transit)
+    approval.profile = DirectOnly
+    let mut attempts = path_driver.dials(approval.context)
+    let _ = result.unwrap(path_driver.start(mut attempts, control.now, approval.expires))
+    let Error(
+        Unauthorized,
+    ) = path_driver.bind(
+        mut attempts,
+        1,
+        control.client.ep,
+        control.client.handle,
+        take approval,
+        control.now,
+    ) else {
+        fail("restricted binding accepted a transit route")
+    }
+    assert(accepted(control, network_lab.SERVER, Transit) == 0)
     network_lab.echo(mut restricted, b"before")
+    let before = accepted(restricted, network_lab.SERVER, Direct)
+    assert(before > 0)
     network_lab.inject(mut restricted.net, network_lab.CutDirect(true))
     network_lab.enqueue(mut restricted, b"after")
     for _ in 0u64 .. 4 {
@@ -162,7 +185,7 @@ fn sticky_direct_survives_outage(r: Random) {
         mut got,
     )
     assert(list.len(got) == 0 && restricted.net.drops > 0 && restricted.net.relay_bytes == 0)
-    assert(control.net.relayed > 0)
+    assert(control.net.relayed > 0 && accepted(control, network_lab.SERVER, Transit) > 0)
     assert(
         quic.received(control.server.ep, control.server.handle, control.stream)
             == 4 * list.len(b"unrestricted"),
@@ -170,6 +193,7 @@ fn sticky_direct_survives_outage(r: Random) {
     network_lab.inject(mut restricted.net, network_lab.CutDirect(false))
     network_lab.expect_echo(mut restricted, b"after")
     assert(network_lab.direct_only(restricted.net))
+    assert(accepted(restricted, network_lab.SERVER, Direct) > before)
     let mut leaked = clone(restricted.net)
     leaked.relay_bytes = 1
     assert(!network_lab.direct_only(leaked))

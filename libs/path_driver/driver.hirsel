@@ -109,9 +109,14 @@ pub opaque type Driver {
     next_advertisement: u64,
 }
 
+/// The profile filters already approved contacts. It cannot grant an address.
+pub fn allows_carrier(profile: Profile, carrier: Carrier) -> bool noalloc {
+    carrier == Direct || profile == Either
+}
+
 pub fn approved(a: Approval, addr: Addr) -> Option[TransportContact] {
     for c in a.contacts {
-        if c.addr == addr && c.mtu >= a.min_mtu && (c.carrier == Direct || a.profile == Either) {
+        if c.addr == addr && c.mtu >= a.min_mtu && allows_carrier(a.profile, c.carrier) {
             return Some(c)
         }
     }

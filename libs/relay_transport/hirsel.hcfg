@@ -60,6 +60,17 @@ pkg_v1.Package(
         ),
     ],
     tests: Some(Tests(
+        dependencies: Some([
+            (
+                "path_driver",
+                Path(
+                    package: "hirsel.ai/path_driver",
+                    major: 1,
+                    path: "../path_driver",
+                    authority: [Net, Clock, Random, Secret],
+                ),
+            ),
+        ]),
         sources: [
             ("fixture.hirsel", "laws"),
             ("route_laws.hirsel", "relay_transport"),

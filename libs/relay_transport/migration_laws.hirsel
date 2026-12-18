@@ -148,7 +148,10 @@ type Duet {
     path: u32
 }
 
-fn duet(n: Net, c: Clock, r: Random, hub: Fixture) -> Duet waits {
+fn duet(n: Net, c: Clock, r: Random, hub: Fixture, profile: path_driver.Profile) -> Duet waits {
+    if !path_driver.allows_carrier(profile, Transit) || !path_driver.allows_carrier(profile, Direct) {
+        fail("relay migration requires both carriers")
+    }
     protocol_duet(n, c, r, hub, iroh.ECHO_ALPN)
 }
 
@@ -555,7 +558,7 @@ fn carry_leg(mut d: Duet, c: Clock, done: fn(Duet) -> bool) -> Marks waits {
 @test
 fn one_stream_moves_between_relay_and_direct_paths(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
     let hub = start_relay(n, c, tasks, 2, 120000)
-    let mut d = duet(n, c, r, hub)
+    let mut d = duet(n, c, r, hub, Either)
     connect_duet(mut d, c)
     if !relayed_to(d.a.t, iroh.route(d.a.e, d.conn), iroh.id(d.b.e)) {
         fail("the dialed connection does not start on the relay")
@@ -616,7 +619,7 @@ fn one_stream_moves_between_relay_and_direct_paths(n: Net, c: Clock, r: Random, 
 @test
 fn relayed_or_reopened_legs_fail_continuity(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
     let hub = start_relay(n, c, tasks, 2, 60000)
-    let mut d = duet(n, c, r, hub)
+    let mut d = duet(n, c, r, hub, Either)
     connect_duet(mut d, c)
     let m1 = carry_leg(mut d, c, leg_in)
     check(leg_breach(d, OverRelay, m1))

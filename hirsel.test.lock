@@ -1,0 +1,153 @@
+// hirsel.test.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("hirsel.ai/bitpack@1", LockRow(
+            kind: Published(
+                version: "1.0.1",
+                root: "sha256:3892b8b313ed76b5baf34c376a9041c0958f5a094ad3b36b5fb267cd47a324a2",
+                source: Via("hirsel.ai/quic@1"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/blake3@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "libs/blake3",
+            ),
+            edges: [],
+        )),
+        ("hirsel.ai/exchange@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "libs/exchange",
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/iroh@1", LockRow(
+            kind: Member(
+                version: "1.0.1",
+                dir: "iroh",
+            ),
+            edges: ["hirsel.ai/quic@1", "std@1"],
+        )),
+        ("hirsel.ai/multipath@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "libs/multipath",
+                exact_root: Some("sha256:487e37708a435831792249fbb1b836d2884008f931009d8a61659007a004f6dd"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/nat_traversal@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "libs/nat_traversal",
+            ),
+            edges: ["hirsel.ai/multipath@1", "std@1"],
+        )),
+        ("hirsel.ai/packet_relay@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "libs/packet_relay",
+            ),
+            edges: ["hirsel.ai/relay_wire@1", "std@1"],
+        )),
+        ("hirsel.ai/packet_relay_service@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "libs/packet_relay/service",
+            ),
+            edges: ["hirsel.ai/packet_relay@1", "hirsel.ai/relay_wire@1", "std@1"],
+        )),
+        ("hirsel.ai/path_driver@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "libs/path_driver",
+            ),
+            edges: ["hirsel.ai/multipath@1", "hirsel.ai/nat_traversal@1", "hirsel.ai/paths@1", "hirsel.ai/quic@1", "std@1"],
+        )),
+        ("hirsel.ai/path_keys@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "libs/path_keys",
+                exact_root: Some("sha256:95c990d3922ec930b6bf64d65637e643009ac709acb30872d2a18e59beb05c80"),
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/paths@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "libs/paths",
+            ),
+            edges: ["std@1"],
+        )),
+        ("hirsel.ai/quic@1", LockRow(
+            kind: Published(
+                version: "1.8.0",
+                root: "sha256:704ffaff8dd23ccc26aa91646cdf73b2713a45f07a28cc4aa73c6d14350bf4f9",
+                source: Store,
+            ),
+            edges: ["hirsel.ai/bitpack@1", "hirsel.ai/multipath@1", "hirsel.ai/path_keys@1", "std@1"],
+        )),
+        ("hirsel.ai/relay@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "libs/relay",
+            ),
+            edges: ["hirsel.ai/blake3@1", "std@1"],
+        )),
+        ("hirsel.ai/relay_transport@1", LockRow(
+            kind: Member(
+                version: "1.0.1",
+                dir: "libs/relay_transport",
+            ),
+            edges: ["hirsel.ai/blake3@1", "hirsel.ai/iroh@1", "hirsel.ai/path_driver@1", "hirsel.ai/quic@1", "hirsel.ai/relay@1", "hirsel.ai/relay_wire@1", "std@1"],
+        )),
+        ("hirsel.ai/relay_wire@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "libs/relay_wire",
+            ),
+            edges: ["std@1"],
+        )),
+        ("local/iroh_bench@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "bench",
+            ),
+            edges: ["hirsel.ai/exchange@1", "hirsel.ai/iroh@1", "hirsel.ai/quic@1", "std@1"],
+        )),
+        ("local/iroh_direct@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/direct",
+            ),
+            edges: ["hirsel.ai/iroh@1", "hirsel.ai/quic@1", "std@1"],
+        )),
+        ("local/iroh_peer@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "examples/peer",
+            ),
+            edges: ["hirsel.ai/iroh@1", "hirsel.ai/quic@1", "std@1"],
+        )),
+        ("local/iroh_transfer@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "examples/transfer",
+            ),
+            edges: ["hirsel.ai/iroh@1", "hirsel.ai/quic@1", "std@1"],
+        )),
+        ("local/network_lab@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/network_lab",
+            ),
+            edges: ["hirsel.ai/multipath@1", "hirsel.ai/path_driver@1", "hirsel.ai/quic@1", "std@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)
