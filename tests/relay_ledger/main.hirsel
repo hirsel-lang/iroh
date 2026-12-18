@@ -146,14 +146,96 @@ fn balance(
     )
 }
 
+type Cut: key = AfterHold | AfterReturn | AfterIssue
+
+fn attempts_for(cut: Cut) -> u64 {
+    if cut == AfterHold {
+        1
+    } else {
+        2
+    }
+}
+
+fn read_exact(input: Stdin, count: u64) -> Bytes waits {
+    let mut raw: Bytes = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        list.push(mut raw, command(input))
+    }
+    take raw
+}
+
+// Provision independently of the untrusted frame. This process becomes the
+// successor only after the writer is lost.
+fn destination(input: Stdin, out: Stdout) waits {
+    let c = result.unwrap(packet_relay.installed(read_exact(input, 32), 3, 96))
+    log(out, "client installed")
+    match command(input) {
+        b'F' => {
+            let frame = read_exact(input, 37)
+            let verdict = packet_relay.receive(c, frame)
+            result.unwrap(stdout.write_bytes(out, frame))
+            match verdict {
+                Ok(payload) => {
+                    assert(payload == [7u8, 8, 9])
+                    log(out, "Accepted payload=\(payload[0]),\(payload[1]),\(payload[2])")
+                },
+                Error(BadFrame) => log(out, "BadFrame"),
+                Error(UnsupportedVersion) => fail("unexpected client version"),
+            }
+        },
+        b'L' => log(out, "no frame"),
+        _ => fail("expected client input"),
+    }
+}
+
+fn send_once(
+    mut s: packet_relay_service.Service,
+    a: Route,
+    b: Route,
+    hold: packet_relay_service.PoolDelta,
+    input: Stdin,
+    out: Stdout,
+) waits {
+    result.unwrap(stdout.write_bytes(out, packet_relay_service.provision(a.handle)))
+    result.unwrap(stdout.write_bytes(out, packet_relay_service.provision(b.handle)))
+    assert(command(input) == b'I')
+    let id = hold.reservation_id
+    let paid = result.unwrap(packet_relay_service.charge(mut s, Control, id, 2))
+    check_delta(paid, hold.pool, id, Forward, hold.units, out)
+    let tx = result.unwrap(packet_relay_service.issue(mut s, Control, id, 3))
+    assert(tx.destination == a.session.peer && list.len(tx.wire) == 37)
+    assert(2 * (list.len(a.wire) + list.len(tx.wire)) == paid.units)
+    assert(packet_relay_service.cancel(mut s, Control, id) == Error(Stale))
+    log(
+        out, "issue boot=\(packet_relay_service.boot(s)) id=\(id) destination=\(tx.destination) attempt=0 legs=\(list.len(a.wire)),\(list.len(tx.wire)) cancel=Stale",
+    )
+    result.unwrap(stdout.write_bytes(out, tx.wire))
+    // Loss here leaves the writer without a client verdict and a paid retry pending.
+    match command(input) {
+        b'A' => log(out, "writer observed Accepted"),
+        b'B' => log(out, "writer observed BadFrame"),
+        _ => fail("expected client verdict"),
+    }
+}
+
+fn reject_replay(mut s: packet_relay_service.Service, out: Stdout) waits {
+    assert(packet_relay_service.cancel(mut s, Control, 1) == Error(Stale))
+    assert(packet_relay_service.charge(mut s, Control, 1, 1) == Error(Stale))
+    let Error(Stale) = packet_relay_service.issue(mut s, Control, 1, 1) else {
+        fail("replayed charged attempt")
+    }
+    log(out, "boot=\(packet_relay_service.boot(s)) id=1 cancel=Stale charge=Stale issue=Stale")
+}
+
 fn owner(
     d: Dir,
     pool: packet_relay_service.Pool,
     caps: packet_relay_service.Limits,
-    attempts: u64,
+    cut: Cut,
     input: Stdin,
     out: Stdout,
 ) waits {
+    let attempts = attempts_for(cut)
     let units = 74 * attempts
     result.unwrap(packet_relay_service.fund(d, pool, units))
     let (take service, take r) = result.unwrap(packet_relay_service.recover(d, pool, caps))
@@ -175,7 +257,9 @@ fn owner(
     check_delta(hold, pool, 1, Hold, units, out)
     assert(reserve(mut s, b, attempts) == Error(Exhausted))
     log(out, "competing mapping=2 Exhausted")
-    if attempts == 2 {
+    if cut == AfterIssue {
+        send_once(mut s, a, b, hold, input, out)
+    } else if cut == AfterReturn {
         let refund = result.unwrap(packet_relay_service.cancel(mut s, Control, hold.reservation_id))
         check_delta(refund, pool, 1, Cancel, units, out)
         assert(packet_relay_service.cancel(mut s, Control, 1) == Error(Stale))
@@ -192,16 +276,20 @@ fn successor(
     d: Dir,
     pool: packet_relay_service.Pool,
     caps: packet_relay_service.Limits,
-    attempts: u64,
+    cut: Cut,
     input: Stdin,
     out: Stdout,
 ) waits {
+    let attempts = attempts_for(cut)
     let units = 74 * attempts
     let Error(Busy) = packet_relay_service.recover(d, pool, caps) else {
         fail("second writer")
     }
     log(out, "exclusive Busy")
     log(out, "2")
+    if cut == AfterIssue {
+        destination(input, out)
+    }
     assert(command(input) == b'G')
     assert(packet_relay_service.fund(d, pool, units) == Error(Storage))
     let other: packet_relay_service.Pool = match pool {
@@ -215,10 +303,27 @@ fn successor(
     let (take service, take r) = result.unwrap(packet_relay_service.recover(d, pool, caps))
     let mut s = take service
     assert(packet_relay_service.boot(s) == 2)
-    if attempts == 1 {
+    if cut == AfterHold {
         assert(list.len(r.deltas) == 1)
         check_delta(r.deltas[0], pool, 1, Crash, units, out)
         balance(r, pool, units, 0, 0, units, out)
+    } else if cut == AfterIssue {
+        assert(list.len(r.deltas) == 0)
+        balance(r, pool, units, 0, units, 0, out)
+        let fresh = route(mut s, pool, 1, Control, out)
+        let contender = route(mut s, pool, 2, Bulk, out)
+        reject_replay(mut s, out)
+        assert(reserve(mut s, fresh, 1) == Error(Exhausted))
+        assert(reserve(mut s, contender, 1) == Error(Exhausted))
+        log(out, "after-loss both mappings Exhausted")
+        result.unwrap(packet_relay_service.close(take s))
+        let (take again, take last) = result.unwrap(packet_relay_service.recover(d, pool, caps))
+        let mut next = take again
+        assert(list.len(last.deltas) == 0 && packet_relay_service.boot(next) == 3)
+        balance(last, pool, units, 0, units, 0, out)
+        reject_replay(mut next, out)
+        result.unwrap(packet_relay_service.close(take next))
+        return ()
     } else {
         assert(list.len(r.deltas) == 0)
         balance(r, pool, units, units, 0, 0, out)
@@ -283,14 +388,15 @@ pub fn main(d: Dir, input: Stdin, out: Stdout) -> Result[(), Exit] waits {
         b'T' => Transit(7),
         _ => return Error(Exit(status: 1)),
     }
-    let attempts: u64 = match command(input) {
-        b'S' => 1,
-        b'C' => 2,
+    let cut: Cut = match command(input) {
+        b'S' => AfterHold,
+        b'C' => AfterReturn,
+        b'P' => AfterIssue,
         _ => return Error(Exit(status: 2)),
     }
     match command(input) {
-        b'A' => owner(d, pool, caps, attempts, input, out),
-        b'B' => successor(d, pool, caps, attempts, input, out),
+        b'A' => owner(d, pool, caps, cut, input, out),
+        b'B' => successor(d, pool, caps, cut, input, out),
         _ => return Error(Exit(status: 3)),
     }
     Ok(())
