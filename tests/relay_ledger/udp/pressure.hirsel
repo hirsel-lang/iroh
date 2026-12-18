@@ -1,0 +1,524 @@
+const SECOND: u64 = 1000000000
+
+fn extra_connection(
+    mut pair: network_lab.Pair,
+    r: Random,
+    addr: Addr,
+) -> Result[quic.ConnectionHandle, quic.QuicError] {
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
+    let peer = option.unwrap(quic.peer_raw_key(pair.client.ep, pair.client.handle))
+    let config = quic.TransportConfig(
+        max_idle_ms: 30000,
+        initial_max_data: 262144,
+        initial_max_stream_data: 65536,
+        max_streams_bidi: 4,
+        max_streams_uni: 1,
+        max_datagram_frame: 0,
+        send_bytes: 65536,
+        flow: quic.flow_defaults(),
+        alpn: ["network-lab/1"],
+        client_pins: None,
+    )
+    quic.connect_raw(mut pair.client.ep, pair.now, addr, peer, public, key, take config)
+}
+
+fn quic_scope() -> path_driver.Scope {
+    let mut key = scope(1, 8)
+    key.session_id = 5
+    key
+}
+
+fn flush(
+    mut p: network_lab.Pair,
+    mut g: path_driver.Guard,
+    mut socket: UdpSocket,
+    time: Clock,
+    wall: Clock,
+    intent: u64,
+) -> path_driver.Flush waits {
+    let key = quic_scope()
+    let acquire: scoped[view] fn(
+        path_driver.Scope,
+        u64,
+    ) -> Option[()] waits = scoped fn(s: path_driver.Scope, n: u64) -> Option[()] waits {
+        if s == key && n <= 65536 {
+            Some(())
+        } else {
+            None
+        }
+    }
+    result
+        .unwrap(path_driver.flush(
+        mut p.client.driver,
+        mut p.client.ep,
+        mut g,
+        mut socket,
+        time,
+        key,
+        intent,
+        At(wall, host.mono_ns(wall) + 2 * SECOND),
+        acquire,
+    ))
+}
+
+fn burst(mut s: UdpSocket, clock: Clock, leg: path_driver.LegWrite, out: Stdout) -> Bytes waits {
+    let mut buf: Bytes = list.with_capacity(65536)
+    let mut packets: List[UdpPacket] = list.with_capacity(64)
+    let _ = result
+        .unwrap(host.udp_recv(
+        mut s,
+        mut buf,
+        mut packets,
+        At(clock, host.mono_ns(clock) + 2 * SECOND),
+    ))
+    let Complete = leg.outcome else {
+        fail("incomplete burst")
+    }
+    assert(
+        leg.datagrams == list.len(packets)
+            && leg.written == list.len(buf)
+            && leg.written == leg.attempted,
+    )
+    let UdpPacket(at, len, truncated, ..) = packets[0]
+    assert(!truncated && len > 0)
+    log(
+        out, "LegWrite conn=\(leg.scope.conn_gen) admission=\(leg.admission) attempted=\(leg.attempted) written=\(leg.written) datagrams=\(leg.datagrams) received=\(list.len(buf))",
+    )
+    clone(list.slice(buf, at, at + len))
+}
+
+fn paced_bulk(dir: Dir, n: Net, wall: Clock, r: Random, out: Stdout, shared: bool) waits {
+    let opts = UdpOptions(
+        slots: 64,
+        slot_bytes: 2048,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    let (take bound, addr) = result.unwrap(host.udp_bind(n, std.net.localhost(0), opts))
+    let mut receiver = take bound
+    let mut socket = result.unwrap(host.udp_open(n, false, opts))
+    let mut pair = network_lab.connect_at(r, network_lab.router(95, false, true), false, addr)
+    let (time, take hand) = provide.clock(pair.now, 0)
+    let mut h = take hand
+    let start = pair.now
+    let mut guard = path_driver.guard(quic_scope(), addr, start, start + 10 * SECOND, 65536)
+    network_lab.enqueue(mut pair, list.filled(65536, 7u8))
+    let Issued(first) = flush(mut pair, mut guard, mut socket, time, wall, 1) else {
+        fail("no QUIC burst")
+    }
+    let _ = option.unwrap(path_driver.finish(mut guard, 1, first.admission))
+    let payload = burst(mut receiver, wall, first, out)
+    pressure(
+        dir,
+        n,
+        wall,
+        out,
+        payload,
+        shared,
+        time,
+        mut h,
+        mut pair,
+        r,
+        addr,
+        mut guard,
+        mut socket,
+        mut receiver,
+    )
+}
+
+fn while_bulk_pending(
+    mut pair: network_lab.Pair,
+    r: Random,
+    addr: Addr,
+    mut guard: path_driver.Guard,
+    mut socket: UdpSocket,
+    mut receiver: UdpSocket,
+    time: Clock,
+    mut h: ClockHand,
+    wall: Clock,
+    out: Stdout,
+) waits {
+    let start = pair.now
+    let Error(Limit) = extra_connection(mut pair, r, addr) else {
+        fail("second connection")
+    }
+    let mut two = network_lab.connect_offers(
+        r,
+        network_lab.router(95, false, true),
+        false,
+        addr,
+        1,
+        2,
+        4,
+        3,
+        2,
+    )
+    let second = result.unwrap(extra_connection(mut two, r, addr))
+    assert(second != two.client.handle)
+    let Error(Limit) = extra_connection(mut two, r, addr) else {
+        fail("third connection")
+    }
+    log(out, "connections cap=1 second=Limit cap=2 second=Ok third=Limit")
+    let Idle(
+        next_mono: Some(wake),
+        ..,
+    ) = flush(mut pair, mut guard, mut socket, time, wall, 2) else {
+        fail("no wake deadline")
+    }
+    assert(wake > start && wake < start + SECOND)
+    clock.advance_to(mut h, wake - 1)
+    let Idle(
+        next_mono: Some(again),
+        ..,
+    ) = flush(mut pair, mut guard, mut socket, time, wall, 3) else {
+        fail("early write")
+    }
+    assert(again == wake && path_driver.pending(guard) == None)
+    clock.advance_to(mut h, wake)
+    network_lab.tick(mut pair.client, wake)
+    let Issued(next) = flush(mut pair, mut guard, mut socket, time, wall, 4) else {
+        fail("missed QUIC wake")
+    }
+    let accepted = option.unwrap(path_driver.pending(guard))
+    assert(accepted.boot_time == wake && next.admission == accepted.id)
+    let _ = burst(mut receiver, wall, next, out)
+    log(out, "QUIC start=\(start) wake=\(wake) early=Idle admitted=\(accepted.boot_time)")
+    let stop = option.unwrap(path_driver.shutdown(mut guard, 5, 1))
+    assert(stop.pending_admitted == 1)
+    let _ = option.unwrap(path_driver.finish(mut guard, 4, accepted.id))
+    assert(path_driver.pending(guard) == None)
+    quic.close(mut pair.client.ep, pair.client.handle, 0, b"")
+}
+
+fn pressure_grant(pool: service.Pool, id: u64, class: service.Class, start: u64) -> service.Grant {
+    let mut g = grant(pool, 1, id, class)
+    g.bytes = 6 * service.CONTROL_BYTES
+    g.attempts = 12
+    g.expires = start + 8 * SECOND
+    g.mtu = 49152
+    g
+}
+
+fn write_packet(
+    mut g: path_driver.Guard,
+    mut socket: UdpSocket,
+    time: Clock,
+    wall: Clock,
+    dst: Addr,
+    key: path_driver.Scope,
+    data: Bytes,
+) -> Result[path_driver.LegWrite, path_driver.SendResult] waits {
+    let size = list.len(data)
+    let packets: List[UdpTx] = [UdpTx(to: dst, at: 0, len: size, ecn: 0, dscp: 0)]
+    let acquire: scoped[view] fn(
+        path_driver.Scope,
+        u64,
+    ) -> Option[()] waits = scoped fn(s: path_driver.Scope, n: u64) -> Option[()] waits {
+        if s == key && n == size {
+            Some(())
+        } else {
+            None
+        }
+    }
+    path_driver.send(
+        mut g,
+        mut socket,
+        time,
+        key,
+        key.reservation_id,
+        data,
+        packets,
+        At(wall, host.mono_ns(wall) + 2 * SECOND),
+        acquire,
+    )
+}
+
+fn transmit(
+    mut service_state: service.Service,
+    mut g: path_driver.Guard,
+    mut sender: UdpSocket,
+    mut receiver: UdpSocket,
+    time: Clock,
+    wall: Clock,
+    src: Addr,
+    dst: Addr,
+    class: service.Class,
+    key: path_driver.Scope,
+    client: packet_relay.Client,
+    payload: Bytes,
+    out: Stdout,
+) -> u64 waits {
+    let id = key.reservation_id
+    let now = std.clock.boot_ns(time)
+    let tx = result.unwrap(service.issue(mut service_state, class, id, now))
+    assert(tx.destination == 999)
+    let leg = result.unwrap(write_packet(mut g, mut sender, time, wall, dst, key, tx.wire))
+    let Complete = leg.outcome else {
+        fail("missing datagram")
+    }
+    let at = option.unwrap(path_driver.pending(g))
+    assert(at.id == leg.admission && at.scope == leg.scope && at.boot_time == now)
+    let packet = receive(mut receiver, wall, src)
+    assert(
+        packet == tx.wire
+            && leg.written == list.len(packet)
+            && leg.attempted == leg.written
+            && leg.datagrams == 1
+            && leg.scope == key,
+    )
+    assert(result.unwrap(packet_relay.receive(client, packet)) == payload)
+    log(
+        out, "LegWrite boot_ns=\(at.boot_time) context=\(leg.scope.context) reservation=\(id) admission=\(leg.admission) attempted=\(leg.attempted) written=\(leg.written) received=\(list.len(packet))",
+    )
+    at.boot_time
+}
+
+fn complete(mut g: path_driver.Guard) {
+    let a = option.unwrap(path_driver.pending(g))
+    assert(option.unwrap(path_driver.finish(mut g, a.intent, a.id)).admission == Some(a.id))
+}
+
+fn pressure(
+    dir: Dir,
+    n: Net,
+    wall: Clock,
+    out: Stdout,
+    payload: Bytes,
+    shared: bool,
+    time: Clock,
+    mut h: ClockHand,
+    mut pair: network_lab.Pair,
+    r: Random,
+    addr: Addr,
+    mut guard: path_driver.Guard,
+    mut quic_sender: UdpSocket,
+    mut quic_receiver: UdpSocket,
+) waits {
+    let (take first, bulk_src) = bind(n)
+    let (take to, dst) = bind(n)
+    let mut bulk_sender = take first
+    let mut receiver = take to
+    let start = pair.now
+    let mut cap = limits()
+    cap.queued = service.CONTROL_BYTES
+    cap.rate = cap.queued
+    cap.frame = 49152
+    cap.idle = 8 * SECOND
+    cap.control_reserve = 5 * cap.queued
+    let pool: service.Pool = Relay(7)
+    let bulk_cost = (list.len(payload) + 34) * 4
+    let funded = bulk_cost + cap.control_reserve
+    result.unwrap(service.fund(dir, pool, funded))
+    let (take fresh, _) = result.unwrap(service.recover(dir, pool, cap))
+    let mut s = take fresh
+    let a = pressure_grant(pool, 1, Bulk, start)
+    let b = pressure_grant(pool, 2, Control, start)
+    let x = authorize(mut s, a, start)
+    let y = authorize(mut s, b, start)
+    let c = result.unwrap(packet_relay.installed(service.provision(x), 3, cap.frame))
+    let d = result.unwrap(packet_relay.installed(service.provision(y), 3, cap.frame))
+    let wire = result.unwrap(packet_relay.frame(c, payload, 3))
+    let end = start + 6 * SECOND
+    let hold = result.unwrap(service.enqueue(mut s, Some(session(a)), x, wire, end, 1, start))
+    assert(hold.units == bulk_cost && hold.reservation_id == 1)
+    let paid = result.unwrap(service.charge(mut s, Bulk, 1, start))
+    assert(paid.units == bulk_cost && paid.cause == Forward)
+    log(
+        out, "at=\(start) Hold id=\(hold.reservation_id) units=\(hold.units) Forward id=\(paid.reservation_id) units=\(paid.units)",
+    )
+    let mut guards = [
+        path_driver.guard(scope(2, 1), dst, start, end, bulk_cost / 2),
+        path_driver.guard(scope(3, 0), dst, start, end, 0),
+    ]
+    let _ = transmit(
+        mut s,
+        mut guards[0],
+        mut bulk_sender,
+        mut receiver,
+        time,
+        wall,
+        bulk_src,
+        dst,
+        Bulk,
+        scope(2, 1),
+        c,
+        payload,
+        out,
+    )
+    // Hold the real admitted write open. The relay's paid bulk retry still
+    // occupies its only cell. In the unsafe case control waits on this guard.
+    let idx = if shared {
+        0u64
+    } else {
+        1u64
+    }
+    let (take socket, src) = if shared {
+        (take bulk_sender, bulk_src)
+    } else {
+        bind(n)
+    }
+    let mut sender = take socket
+    let mut last = start
+    let mut gap = 0u64
+    let mut beats = 0u64
+    let mut returned = 0u64
+    log(
+        out, "shared=\(shared) bulk_pending=\(option.unwrap(path_driver.pending(guards[0])).id) bulk_bytes=\(bulk_cost) control_budget=\(cap.queued)",
+    )
+    while_bulk_pending(
+        mut pair,
+        r,
+        addr,
+        mut guard,
+        mut quic_sender,
+        mut quic_receiver,
+        time,
+        mut h,
+        wall,
+        out,
+    )
+    for tick in 1u64 .. 6 {
+        let now = start + tick * SECOND
+        clock.advance_to(mut h, now)
+        assert(service.timer(s, Bulk) == Some(end))
+        assert(
+            service.enqueue(mut s, Some(session(a)), x, wire, end, 0, now) == Error(Backpressure),
+        )
+        if let Some(refund) = result.unwrap(service.expire(mut s, Control, now)) {
+            assert(
+                refund.cause == Cancel && refund.reservation_id == tick && refund.units == 196608,
+            )
+            returned += refund.units
+            log(out, "at=\(now) Cancel id=\(refund.reservation_id) units=\(refund.units)")
+        }
+        let beat: Bytes = list.filled(49152 - 34, int.truncate(tick))
+        let frame = result.unwrap(packet_relay.frame(d, beat, 3))
+        let credit = result
+            .unwrap(service.enqueue(mut s, Some(session(b)), y, frame, now + SECOND, 1, now))
+        let id = credit.reservation_id
+        assert(
+            id == tick + 1
+                && credit.units == 196608
+                && service.timer(s, Control) == Some(now + SECOND),
+        )
+        assert(
+            service.enqueue(mut s, Some(session(b)), y, frame, end, 0, now) == Error(Backpressure),
+        )
+        log(
+            out, "at=\(now) Hold id=\(id) units=\(credit.units) full=both timer=\(option.unwrap(service.timer(s, Control)))",
+        )
+        assert(path_driver.pending(guards[0]) != None)
+        if tick == 5 {
+            complete(mut guards[0])
+        }
+        let key = scope(2 + idx, id)
+        if !path_driver.install(mut guards[idx], key, dst, now, end, credit.units / 2) {
+            assert(
+                shared
+                    && tick < 5
+                    && option.unwrap(path_driver.pending(guards[idx])).scope.reservation_id == 1,
+            )
+            log(out, "at=\(now) busy reservation=\(id)")
+            continue
+        }
+        let charge = result.unwrap(service.charge(mut s, Control, id, now))
+        assert(charge.cause == Forward && charge.units == credit.units)
+        log(out, "at=\(now) Forward id=\(charge.reservation_id) units=\(charge.units)")
+        let at = transmit(
+            mut s,
+            mut guards[idx],
+            mut sender,
+            mut receiver,
+            time,
+            wall,
+            src,
+            dst,
+            Control,
+            key,
+            d,
+            beat,
+            out,
+        )
+        gap = order.max(gap, at - last)
+        last = at
+        beats += 1
+        if tick < 5 {
+            complete(mut guards[idx])
+            clock.advance_to(mut h, now + 250000000)
+            let retry = transmit(
+                mut s,
+                mut guards[idx],
+                mut sender,
+                mut receiver,
+                time,
+                wall,
+                src,
+                dst,
+                Control,
+                key,
+                d,
+                beat,
+                out,
+            )
+            assert(retry - at == 250000000 && service.timer(s, Control) == None)
+            complete(mut guards[idx])
+            assert(
+                service.enqueue(mut s, Some(session(b)), y, frame, end, 0, now + 250000000)
+                    == Error(RateLimited),
+            )
+        }
+    }
+    assert((gap > 2 * SECOND) == shared)
+    if shared {
+        assert(beats == 1 && gap == 5 * SECOND)
+    } else {
+        assert(beats == 5 && gap == SECOND)
+    }
+    assert(service.timer(s, Control) == Some(end) && service.timer(s, Bulk) == Some(end))
+    let stop = option.unwrap(path_driver.shutdown(mut guards[idx], 1, 1))
+    assert(stop.pending_admitted == 1)
+    complete(mut guards[idx])
+    let Error(
+        refused,
+    ) = write_packet(mut guards[idx], mut sender, time, wall, dst, scope(2 + idx, 6), wire) else {
+        fail("post-shutdown admission")
+    }
+    assert(refused.admission == None && path_driver.pending(guards[idx]) == None)
+    if !shared {
+        assert(option.unwrap(path_driver.shutdown(mut guards[0], 1, 1)).pending_admitted == 0)
+    }
+    log(
+        out, "beats=\(beats) max_gap=\(gap) tripped=\(gap > 2 * SECOND) shutdown_pending=\(stop.pending_admitted) later=Unsent",
+    )
+    result.unwrap(service.close(take s))
+    let (take after, take recovery) = result.unwrap(service.recover(dir, pool, cap))
+    let balance = recovery.balance
+    assert(
+        list.len(recovery.deltas) == 0
+            && service.timer(after, Control) == None
+            && service.timer(after, Bulk) == None,
+    )
+    assert(
+        balance.funded == funded
+            && balance.available == returned
+            && balance.reserved == 0
+            && balance.stranded == 0
+            && balance.spent == bulk_cost + beats * 196608,
+    )
+    log(
+        out, "PoolReconciled funded=\(balance.funded) available=\(balance.available) reserved=\(balance.reserved) spent=\(balance.spent) stranded=\(balance.stranded)",
+    )
+    result.unwrap(service.close(take after))
+}
+
+@test
+fn paced_socket_under_pressure(dir: Dir, n: Net, wall: Clock, r: Random, out: Stdout) waits {
+    for shared in [false, true] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(host.mkdtemp(dir, mut name))
+        paced_bulk(d, n, wall, r, out, shared)
+    }
+}

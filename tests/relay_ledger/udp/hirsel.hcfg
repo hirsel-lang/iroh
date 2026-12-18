@@ -13,6 +13,23 @@ pkg_v1.Package(
         ("path_driver", Path(package: "hirsel.ai/path_driver", major: 1,
             path: "../../../libs/path_driver", authority: [Net, Clock, Random, Secret])),
     ],
+    tests: Some(Tests(
+        sources: [("pressure.hirsel", "main")],
+        dependencies: Some([
+            ("network_lab", Path(package: "local/network_lab", major: 1,
+                path: "../../network_lab", authority: [Net, Clock, Random, Secret])),
+            ("quic", Published(package: "hirsel.ai/quic", major: 1,
+                root: "sha256:704ffaff8dd23ccc26aa91646cdf73b2713a45f07a28cc4aa73c6d14350bf4f9",
+                locator: Store, authority: [Net, Clock, Random, Secret])),
+        ]),
+        root_limit: Some(268435456),
+        grants: [
+            Dir("."), Clock, Random, Stdout,
+            Net(UdpBind(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+            Net(UdpSend(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+        ],
+        runs: [],
+    )),
     program: Some(Program()),
     build: Some(Build(root_limit: Some(33554432))),
 )
