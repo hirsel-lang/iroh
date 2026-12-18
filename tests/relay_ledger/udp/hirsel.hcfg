@@ -1,0 +1,18 @@
+pkg_v1.Package(
+    name: "local/relay_udp",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main"), ("socket.hirsel", "main")],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("packet_relay", Path(package: "hirsel.ai/packet_relay", major: 1,
+            path: "../../../libs/packet_relay", authority: [])),
+        ("service", Path(package: "hirsel.ai/packet_relay_service", major: 1,
+            path: "../../../libs/packet_relay/service", authority: [Dir])),
+        ("path_driver", Path(package: "hirsel.ai/path_driver", major: 1,
+            path: "../../../libs/path_driver", authority: [Net, Clock, Random, Secret])),
+    ],
+    program: Some(Program()),
+    build: Some(Build(root_limit: Some(33554432))),
+)

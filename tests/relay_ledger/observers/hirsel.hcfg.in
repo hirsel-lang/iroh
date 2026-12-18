@@ -1,0 +1,18 @@
+pkg_v1.Package(
+    name: "local/pool_observers",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [
+        ("main.hirsel", "main"),
+        ("slots.hirsel", "main"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("lab", Path(package: "local/compute_lab", major: 1, path: "../compute_lab", authority: [])),
+        ("compute", Path(package: "hirsel.ai/compute", major: 1, path: "../compute", authority: [])),
+        ("fleet_kernel", Path(package: "fleet_kernel", major: 1, path: "../fleet_kernel", authority: [])),
+    ],
+    program: Some(Program()),
+    build: Some(Build(root_limit: Some(33554432))),
+)

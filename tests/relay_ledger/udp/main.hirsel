@@ -1,0 +1,208 @@
+fn limits() -> service.Limits {
+    service.Limits(
+        total: 4,
+        per_source: 4,
+        per_owner: 4,
+        frame: 128,
+        queued: 256,
+        idle: 1000,
+        rate: 512,
+        retries: 1,
+        control_reserve: 0,
+    )
+}
+
+fn grant(pool: service.Pool, boot: u64, id: u64, class: service.Class) -> service.Grant {
+    service.Grant(
+        pool,
+        boot,
+        id,
+        pair: service.Pair(left: id, right: 999),
+        source: id,
+        owner: 9,
+        profile: 5,
+        revision: 3,
+        class,
+        reverse: false,
+        expires: 100,
+        bytes: 148,
+        attempts: 2,
+        mtu: 96,
+        invitation: None,
+    )
+}
+
+fn authorize(mut s: service.Service, g: service.Grant, now: u64) -> service.Mapping {
+    result
+        .unwrap(service.authorize(
+        mut s,
+        service.Approval(operator: g, left: Some(g), right: Some(g), proof: None),
+        now,
+    ))
+}
+
+fn session(g: service.Grant) -> service.Session {
+    service.Session(
+        version: 3,
+        endpoint: g.pair.left,
+        peer: g.pair.right,
+        profile: g.profile,
+        revision: g.revision,
+        class: g.class,
+    )
+}
+
+fn writer(dir: Dir, pool: service.Pool, net: Net, clock: Clock, input: Stdin, out: Stdout) waits {
+    result.unwrap(service.fund(dir, pool, 148))
+    let (take loaded, take before) = result.unwrap(service.recover(dir, pool, limits()))
+    let mut s = take loaded
+    assert(before.balance.available == 148 && before.balance.pool == pool && service.boot(s) == 1)
+    let g = grant(pool, service.boot(s), 1, Control)
+    let h = authorize(mut s, g, 0)
+    let other = authorize(mut s, grant(pool, g.boot, 2, Bulk), 0)
+    let (take socket, local) = bind(net)
+    let mut sock = take socket
+    log(
+        out, "authorize boot=\(g.boot) mapping=\(g.id) owner=\(g.owner) pair=\(g.pair.left),\(g.pair.right) profile=\(g.profile) revision=\(g.revision) funded=\(before.balance.funded)",
+    )
+    publish(out, local)
+    result.unwrap(stdout.write_bytes(out, service.provision(h)))
+    result.unwrap(stdout.write_bytes(out, service.provision(other)))
+    let src = remote(input)
+    let dst = remote(input)
+    let wire = receive(mut sock, clock, src)
+    assert(list.len(wire) == 37)
+    assert(service.enqueue(mut s, None, h, wire, 90, 1, 1) == Error(Denied))
+    let d = result.unwrap(service.enqueue(mut s, Some(session(g)), h, wire, 90, 1, 1))
+    assert(
+        d
+            == service.PoolDelta(
+                pool,
+                reservation_id: 1,
+                from_state: Available,
+                to_state: Reserved,
+                units: 148,
+                cause: Hold,
+            ),
+    )
+    log(out, "PoolDelta id=\(d.reservation_id) Available->Reserved units=\(d.units) cause=Hold")
+    let paid = result.unwrap(service.charge(mut s, Control, d.reservation_id, 2))
+    assert(
+        paid
+            == service.PoolDelta(
+                pool,
+                reservation_id: d.reservation_id,
+                from_state: Reserved,
+                to_state: Spent,
+                units: 148,
+                cause: Forward,
+            ),
+    )
+    log(
+        out, "PoolDelta id=\(paid.reservation_id) Reserved->Spent units=\(paid.units) cause=Forward",
+    )
+    let tx = result.unwrap(service.issue(mut s, Control, paid.reservation_id, 3))
+    assert(tx.destination == 999 && 2 * (list.len(wire) + list.len(tx.wire)) == paid.units)
+    send(mut sock, clock, dst, scope(2, paid.reservation_id), tx.wire, out)
+    assert(service.cancel(mut s, Control, paid.reservation_id) == Error(Stale))
+    log(out, "sent cancel=Stale")
+    match read_exact(input, 1)[0] {
+        b'A' => log(out, "writer observed Accepted"),
+        b'B' => log(out, "writer observed BadFrame"),
+        _ => fail("bad verdict"),
+    }
+    let _ = read_exact(input, 1)
+    result.unwrap(service.close(take s))
+    fail("writer survived cut")
+}
+
+fn client(dir: Dir, pool: service.Pool, net: Net, clock: Clock, input: Stdin, out: Stdout) waits {
+    let relay = remote(input)
+    let a = result.unwrap(packet_relay.installed(read_exact(input, 32), 3, 96))
+    let b = result.unwrap(packet_relay.installed(read_exact(input, 32), 3, 96))
+    let data = read_exact(input, 3)
+    let Error(Busy) = service.recover(dir, pool, limits()) else {
+        fail("two writers")
+    }
+    let (take source, src) = bind(net)
+    let (take target, dst) = bind(net)
+    let mut sender = take source
+    let mut receiver = take target
+    publish(out, src)
+    publish(out, dst)
+    let frame = result.unwrap(packet_relay.frame(a, data, 3))
+    assert(read_exact(input, 1) == b"S")
+    // Ingress precedes quota admission. Its scope has no service reservation.
+    send(mut sender, clock, relay, scope(1, 0), frame, out)
+    assert(read_exact(input, 1) == b"R")
+    let wire = receive(mut receiver, clock, relay)
+    assert(list.len(wire) == 37)
+    result.unwrap(stdout.write_bytes(out, wire))
+    match packet_relay.receive(b, wire) {
+        Ok(payload) => {
+            assert(payload == data)
+            log(out, "Accepted")
+            result.unwrap(stdout.write_bytes(out, payload))
+        },
+        Error(BadFrame) => log(out, "BadFrame"),
+        _ => fail("unexpected verdict"),
+    }
+    for boot in 2u64 .. 4 {
+        assert(read_exact(input, 1) == b"G")
+        let (take loaded, take r) = result.unwrap(service.recover(dir, pool, limits()))
+        let mut s = take loaded
+        assert(service.boot(s) == boot && list.len(r.deltas) == 0)
+        let bal = r.balance
+        assert(
+            bal
+                == service.PoolReconciled(
+                    pool,
+                    funded: 148,
+                    available: 0,
+                    reserved: 0,
+                    spent: 148,
+                    stranded: 0,
+                ),
+        )
+        assert(service.cancel(mut s, Control, 1) == Error(Stale))
+        assert(service.charge(mut s, Control, 1, 1) == Error(Stale))
+        let Error(Stale) = service.issue(mut s, Control, 1, 1) else {
+            fail("replayed charged retry")
+        }
+        let g = grant(pool, boot, 1, Control)
+        let h = authorize(mut s, g, 1)
+        let c = result.unwrap(packet_relay.installed(service.provision(h), 3, 96))
+        assert(result.is_err(packet_relay.receive(c, wire)))
+        assert(
+            service.enqueue(
+                mut s,
+                Some(session(g)),
+                h,
+                result.unwrap(packet_relay.frame(c, data, 3)),
+                90,
+                0,
+                1,
+            )
+                == Error(Exhausted),
+        )
+        log(out, "boot=\(boot) cancel=Stale charge=Stale issue=Stale enqueue=Exhausted")
+        log(
+            out, "PoolReconciled funded=\(bal.funded) available=\(bal.available) reserved=\(bal.reserved) spent=\(bal.spent) stranded=\(bal.stranded)",
+        )
+        result.unwrap(service.close(take s))
+    }
+}
+
+pub fn main(dir: Dir, net: Net, clock: Clock, input: Stdin, out: Stdout) -> Result[(), Exit] waits {
+    let pool: service.Pool = match read_exact(input, 1)[0] {
+        b'R' => Relay(7),
+        b'T' => Transit(7),
+        _ => return Error(Exit(status: 1)),
+    }
+    match read_exact(input, 1)[0] {
+        b'A' => writer(dir, pool, net, clock, input, out),
+        b'B' => client(dir, pool, net, clock, input, out),
+        _ => return Error(Exit(status: 2)),
+    }
+    Ok(())
+}

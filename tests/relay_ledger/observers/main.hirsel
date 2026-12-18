@@ -1,0 +1,184 @@
+fn signal(input: Stdin) -> u8 waits {
+    let mut raw: Bytes = list.with_capacity(1)
+    assert(result.unwrap(stdin.read(input, mut raw, Never)) == 1)
+    raw[0]
+}
+
+type Credit = compute.protocol.Credit[u64, u64]
+
+type Trace = Option[compute.desk.CreditTrace[u64, u64]]
+
+fn step(
+    mut l: lab.script.Lab,
+    mut trace: Trace,
+    take e: compute.desk.Event[u64, u64],
+) -> List[compute.desk.Action[u64, u64]] {
+    let current = option.unwrap(list.pop(mut l.desk))
+    let (next, actions) = compute.desk.step_observed(take current, take e, mut trace)
+    list.push(mut l.desk, take next)
+    take actions
+}
+
+fn state(s: compute.pool.State) -> String {
+    match s {
+        Available => "Available",
+        Reserved => "Reserved",
+        Spent => "Spent",
+        Stranded => "Stranded",
+    }
+}
+
+fn credits(out: Stdout, trace: Trace, token: Credit, first: u64, end: u64) waits {
+    let Some(rows) = view trace else {
+        fail("missing worker trace")
+    }
+    assert(list.len(rows.rows) == end)
+    for i in first .. end {
+        let PoolDelta(d) = rows.rows[i] else {
+            fail("missing delta")
+        }
+        let c = d.reservation_id
+        assert(c == token && d.pool.desk_session == token.desk_session && d.units == 1)
+        let cause = match d.cause {
+            Funded => {
+                assert(i == 0 && d.from_state == Available && d.to_state == Available)
+                "Funded"
+            },
+            ReserveAccepted => {
+                assert(i == 1 && d.from_state == Available && d.to_state == Reserved)
+                "ReserveAccepted"
+            },
+            Settled => {
+                assert(i == 2 && d.from_state == Reserved && d.to_state == Spent)
+                "Settled"
+            },
+            Lost => {
+                assert(i == 2 && d.from_state == Reserved && d.to_state == Stranded)
+                "Lost"
+            },
+            _ => fail("unexpected ordinal transition"),
+        }
+        result
+            .unwrap(stdout.write_line(
+            out, "PoolDelta WorkerCredits(\(d.pool.desk_session)) credit=\(c.host),\(c.run),\(c.slot),\(c.serial),\(c.owner_epoch),\(c.desk_session) \(state(d.from_state))->\(state(d.to_state)) units=\(d.units) cause=\(cause)",
+        ))
+    }
+}
+
+pub fn main(d: Dir, input: Stdin, out: Stdout) -> Result[(), Exit] waits {
+    let mut funding: Map[u64, u64] = map.new()
+    map.insert(mut funding, 7, 2)
+    let mut slots = slot_trace(take funding)
+    let head = fleet_kernel.move_kernel.HeadView(
+        pair: fleet_kernel.move_kernel.HeadPair(
+            epoch: 1,
+            holder: fleet_kernel.move_kernel.id16_from_u64(7),
+        ),
+        origin: None,
+    )
+    let k = fleet_kernel.move_kernel.init_state(8, 1, 7, 1, head)
+    let codec: std.codec.Codec[fleet_kernel.move_kernel.State] = std.codec.of()
+    let mut encoded: Bytes = list.new()
+    result.unwrap(std.codec.encode(codec, mut encoded, k))
+    result.unwrap(std.file.replace(d, "place", encoded))
+    slot_transition(mut slots, k.place_id, map.new(), kernel_slots(k), PlaceWrite)
+    assert(list.len(slots.deltas) == 1)
+    let row = slots.deltas[0]
+    assert(
+        row.pool.node == 7
+            && row.reservation_id.place == 8
+            && row.from_state == Available
+            && row.to_state == Spent
+            && row.units == 1
+            && row.cause == PlaceWrite,
+    )
+    result
+        .unwrap(stdout.write_line(
+        out, "PoolDelta PlacementSlots(\(row.pool.node)) place=\(row.reservation_id.place) \(state(row.from_state))->\(state(row.to_state)) units=\(row.units) cause=PlaceWrite",
+    ))
+
+    let mut desk = lab.script.start(6, 2)
+    let mut trace: Trace = Some(compute.desk.capture(8))
+    lab.script.discover(mut desk, 9)
+    let token = lab.script.credit(desk, 9, 0, 1)
+    let offer = compute.protocol.Offer(credit: token, class_id: 0, principals: [1])
+    let _ = step(mut desk, mut trace, Offer(take offer, 1))
+    lab.script.report(mut desk, 1, token.host, Some(lab.script.measurement(10000000)))
+    let actions = step(mut desk, mut trace, Pop(0, 1, 0))
+    let Grant(_, picked) = actions[0] else {
+        fail("missing grant")
+    }
+    assert(picked == token)
+    credits(out, trace, token, 0, 2)
+    let payload: Bytes = [
+        int.truncate(row.pool.node),
+        int.truncate(row.reservation_id.place),
+        int.truncate(picked.host),
+    ]
+    result.unwrap(stdout.write_bytes(out, payload))
+    let accepted = signal(input) == b'A'
+    if accepted {
+        for byte in payload {
+            assert(signal(input) == byte)
+        }
+    }
+    // The independently injected worker event decides the ordinal's fate.
+    let lost = signal(input) == b'L'
+    assert(accepted || lost)
+    if lost {
+        let _ = step(mut desk, mut trace, WorkerDown(picked.host, 1))
+    } else {
+        let _ = step(mut desk, mut trace, Settle(1, picked))
+    }
+    credits(out, trace, token, 2, 3)
+    for boot in 2u8 .. 4 {
+        assert(signal(input) == boot)
+        let actions = step(mut desk, mut trace, Pop(0, 1, 0))
+        let NoCredit(0) = actions[0] else {
+            fail("reused ordinal")
+        }
+        let mut log = option.unwrap(take trace)
+        compute.desk.reconcile(desk.desk[0], mut log)
+        let PoolReconciled(worker) = log.rows[list.len(log.rows) - 1] else {
+            fail("missing balance")
+        }
+        assert(
+            worker.pool.desk_session == 6
+                && worker.funded == 1
+                && worker.available == 0
+                && worker.reserved == 0,
+        )
+        assert(worker.spent + worker.stranded == 1 && (worker.stranded == 1) == lost)
+        result
+            .unwrap(stdout.write_line(
+            out, "PoolReconciled WorkerCredits(\(worker.pool.desk_session)) funded=\(worker.funded) available=\(worker.available) reserved=\(worker.reserved) spent=\(worker.spent) stranded=\(worker.stranded)",
+        ))
+
+        trace = Some(take log)
+        let mut raw: Bytes = list.new()
+        result.unwrap(std.file.read_bounded(d, mut raw, "place", 4096))
+        let restored = result.unwrap(std.codec.decode(codec, raw))
+        assert(restored == k && list.len(restored.open_permits) == 0)
+        let mut load: Map[u64, NodeLoad] = map.new()
+        let mut seat = empty_load()
+        seat.held = 1
+        seat.reserved = 1
+        shift(mut load, restored.incumbent_node, seat, true)
+        reconcile_slots(mut slots, load)
+        assert(list.len(slots.recovered) == 1)
+        let p = slots.recovered[0]
+        assert(
+            p.pool == row.pool
+                && p.funded == 2
+                && p.available == 1
+                && p.spent == 1
+                && p.reserved == 0
+                && p.stranded == 0,
+        )
+        result
+            .unwrap(stdout.write_line(
+            out, "PoolReconciled PlacementSlots(\(p.pool.node)) funded=\(p.funded) available=\(p.available) reserved=\(p.reserved) spent=\(p.spent) stranded=\(p.stranded)",
+        ))
+    }
+    Ok(())
+}

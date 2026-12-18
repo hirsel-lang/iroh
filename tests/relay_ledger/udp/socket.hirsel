@@ -1,0 +1,114 @@
+fn log(out: Stdout, s: String) waits {
+    result.unwrap(stdout.write_line(out, s))
+}
+
+fn bind(n: Net) -> (UdpSocket, Addr) waits {
+    let opts = UdpOptions(
+        slots: 4,
+        slot_bytes: 65536,
+        recv_bytes: 0,
+        send_bytes: 0,
+        busy_poll_us: 0,
+        stamps: None,
+    )
+    result.unwrap(host.udp_bind(n, std.net.localhost(0), opts))
+}
+
+fn read_exact(input: Stdin, count: u64) -> Bytes waits {
+    let mut raw: Bytes = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let mut one: Bytes = list.with_capacity(1)
+        assert(result.unwrap(stdin.read(input, mut one, Never)) == 1)
+        list.push(mut raw, one[0])
+    }
+    take raw
+}
+
+fn publish(out: Stdout, addr: Addr) waits {
+    let mut raw: Bytes = list.new()
+    list.put_word_be(mut raw, addr.port)
+    result.unwrap(stdout.write_bytes(out, raw))
+}
+
+fn remote(input: Stdin) -> Addr waits {
+    std.net.localhost(list.word_be(read_exact(input, 2), 0))
+}
+
+fn receive(mut socket: UdpSocket, clock: Clock, peer: Addr) -> Bytes waits {
+    let mut data: Bytes = list.with_capacity(65536)
+    let mut packets: List[UdpPacket] = list.with_capacity(4)
+    let until = At(clock, host.mono_ns(clock) + 2000000000)
+    let _ = result.unwrap(host.udp_recv(mut socket, mut data, mut packets, until))
+    assert(list.len(packets) == 1)
+    let UdpPacket(peer: src, at, len, truncated, ..) = packets[0]
+    assert(!truncated && src == peer && at == 0 && len == list.len(data))
+    take data
+}
+
+fn scope(leg: u64, id: u64) -> path_driver.Scope {
+    path_driver.Scope(
+        context: leg,
+        path_id: 0,
+        leg_id: leg,
+        grant_epoch: 3,
+        purpose: 5,
+        transfer_id: 8,
+        session_id: 1,
+        path_gen: 1,
+        conn_gen: 1,
+        reservation_id: id,
+    )
+}
+
+fn send(
+    mut sock: UdpSocket,
+    clock: Clock,
+    to: Addr,
+    key: path_driver.Scope,
+    data: Bytes,
+    out: Stdout,
+) waits {
+    let now = std.clock.boot_ns(clock)
+    let size = list.len(data)
+    let mut guard = path_driver.guard(key, to, now, now + 2000000000, size)
+    let packets: List[UdpTx] = [UdpTx(to, at: 0, len: size, ecn: 0, dscp: 0)]
+    let until = At(clock, host.mono_ns(clock) + 2000000000)
+    let acquire: scoped[view] fn(
+        path_driver.Scope,
+        u64,
+    ) -> Option[()] waits = scoped fn(s: path_driver.Scope, n: u64) -> Option[()] waits {
+        if s == key && n == size {
+            Some(())
+        } else {
+            None
+        }
+    }
+    let leg = result
+        .unwrap(path_driver.send(
+        mut guard,
+        mut sock,
+        clock,
+        key,
+        key.transfer_id,
+        data,
+        packets,
+        until,
+        acquire,
+    ))
+    let Complete = leg.outcome else {
+        fail("incomplete UDP write")
+    }
+    assert(
+        leg.scope == key
+            && leg.leg == to
+            && leg.datagrams == 1
+            && leg.attempted == size
+            && leg.written == size,
+    )
+    let admitted = option.unwrap(path_driver.pending(guard))
+    assert(admitted.id == leg.admission && admitted.scope == leg.scope)
+    let _ = option.unwrap(path_driver.finish(mut guard, admitted.intent, leg.admission))
+    log(
+        out, "LegWrite context=\(leg.scope.context) conn=\(leg.scope.conn_gen) reservation=\(leg.scope.reservation_id) admission=\(leg.admission) port=\(leg.leg.port) attempted=\(leg.attempted) written=\(leg.written) datagrams=\(leg.datagrams) Complete",
+    )
+}
