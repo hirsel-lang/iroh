@@ -90,6 +90,7 @@ fn ack_flight(mut pair: network_lab.Pair, delay: u64) {
 
 fn delivered_interval(
     mut pair: network_lab.Pair,
+    context: u64,
     id: u32,
     generation: u64,
     marker: u8,
@@ -107,7 +108,7 @@ fn delivered_interval(
     ack_flight(mut pair, delay)
     let report = drain_route(mut pair)
     let row = option.unwrap(report.primary)
-    assert(report.context == 1 && report.conn_gen == 1 && report.path_gen == generation)
+    assert(report.context == context && report.conn_gen == 1 && report.path_gen == generation)
     assert(report.alternative == None && report.moved == None)
     assert(row.path_id == id && row.profile && !row.probe && row.delivered == 4096)
     assert(row.lost == 0 && row.acked >= 3 && row.loss_rate_ppm == 0 && row.consecutive_losses == 0)
@@ -123,22 +124,42 @@ fn delivered_interval(
     take report
 }
 
-fn measure_route(mut pair: network_lab.Pair, id: u32, delay: u64) -> path_driver.Observations {
-    let start = pair.now
-    let before = accepted(pair, network_lab.SERVER_ALT, Direct)
-    result
-        .unwrap(path_driver.request_measurement(
+fn candidate_output(pair: network_lab.Pair) -> path_driver.Traffic {
+    let count = result.unwrap(path_driver.traffic(pair.client.driver, network_lab.SERVER_ALT))
+    assert(count.carrier == Direct && count.conn_gen == 1)
+    count
+}
+
+fn request_candidate(
+    mut pair: network_lab.Pair,
+    mut allowance: path_driver.MeasurementAllowance,
+    id: u32,
+) -> Result[(), path_driver.Reason] {
+    path_driver.request_measurement(
         mut pair.client.driver,
         mut pair.client.ep,
+        mut allowance,
         id,
         pair.now,
-    ))
+    )
+}
+
+fn measure_route(
+    mut pair: network_lab.Pair,
+    mut allowance: path_driver.MeasurementAllowance,
+    id: u32,
+    delay: u64,
+) -> path_driver.Observations {
+    let start = pair.now
+    let before = candidate_output(pair)
+    result.unwrap(request_candidate(mut pair, mut allowance, id))
     fly(mut pair, true, delay)
-    assert(accepted(pair, network_lab.SERVER_ALT, Direct) - before == 1200)
+    assert(candidate_output(pair).bytes - before.bytes == 1200)
     let sent = drain_route(mut pair)
     assert(list.len(sent.packets) == 0 && sent.moved == None)
     ack_flight(mut pair, delay)
     let report = drain_route(mut pair)
+    assert(report.context == before.context)
     assert(report.primary == None && report.path_gen == 1 && report.conn_gen == 1)
     let row = option.unwrap(report.alternative)
     assert(row.path_id == id && row.peer == network_lab.SERVER_ALT)
@@ -225,6 +246,7 @@ fn gain_trace() -> String {
 
 @test
 fn observed_gain_after_one_spike(r: Random) {
+    let mut allowance = path_driver.measurement_allowance(5, 6000)
     let mut pair = network_lab.connect(r, network_lab.router(1411, false, true), true)
     let id = validated(mut pair, network_lab.SERVER_ALT)
     network_lab.run_for(mut pair, 100 * network_lab.MS)
@@ -232,7 +254,7 @@ fn observed_gain_after_one_spike(r: Random) {
     watch_route(mut pair, id)
     let ms = network_lab.MS
     // Actual 9 ms per leg and a 2 ms ACK timer give 20 ms on the incumbent.
-    let first = delivered_interval(mut pair, 0, 1, 41, 9 * ms)
+    let first = delivered_interval(mut pair, 1, 0, 1, 41, 9 * ms)
     let base = pair.now
     let mut trace: Option[
         std.sim.trace.Tape[(u64, u64, u32, u64, bool, u64, u64, u64), u64, u32],
@@ -248,7 +270,7 @@ fn observed_gain_after_one_spike(r: Random) {
         }
         let due = base + i * 500 * ms
         pair.now = due - 2 * delay - 2 * ms
-        let report = measure_route(mut pair, id, delay)
+        let report = measure_route(mut pair, mut allowance, id, delay)
         record_interval(mut trace, pair, report, base)
         let moved = clone(report.moved)
         assert(pair.now == due)
@@ -261,7 +283,7 @@ fn observed_gain_after_one_spike(r: Random) {
         }
     }
     watch_route(mut pair, id)
-    let final = delivered_interval(mut pair, id, 2, 42, 3 * ms)
+    let final = delivered_interval(mut pair, 1, id, 2, 42, 3 * ms)
     record_interval(mut trace, pair, final, base)
     let mut text = string.new()
     result.unwrap(std.sim.trace.ndjson(option.unwrap(take trace), mut text))
@@ -282,6 +304,7 @@ fn observed_gain_after_one_spike(r: Random) {
 
 @test
 fn observed_validation_reverse_and_dropped_data_do_not_deliver(r: Random) {
+    let mut allowance = path_driver.measurement_allowance(1, 1200)
     let mut pair = network_lab.connect(r, network_lab.router(1412, false, true), true)
     watch_route(mut pair, 0)
     let id = validated(mut pair, network_lab.SERVER_ALT)
@@ -307,17 +330,10 @@ fn observed_validation_reverse_and_dropped_data_do_not_deliver(r: Random) {
     let small_ack = drain_route(mut pair)
     let row = option.unwrap(small_ack.primary)
     assert(!row.profile && row.delivered == 5 && small_ack.moved == None)
-    let Error(
-        NoProgress,
-    ) = path_driver.request_measurement(
-        mut pair.client.driver,
-        mut pair.client.ep,
-        id,
-        pair.now,
-    ) else {
+    let Error(NoProgress) = request_candidate(mut pair, mut allowance, id) else {
         fail("validation or reverse traffic granted forward credit")
     }
-    let first = delivered_interval(mut pair, 0, 1, 52, 4 * network_lab.MS)
+    let first = delivered_interval(mut pair, 1, 0, 1, 52, 4 * network_lab.MS)
     let base = pair.now
     let mut trace: Option[
         std.sim.trace.Tape[(u64, u64, u32, u64, bool, u64, u64, u64), u64, u32],
@@ -381,28 +397,23 @@ fn observed_validation_reverse_and_dropped_data_do_not_deliver(r: Random) {
 
 @test
 fn observed_probes_never_extend_delivery(r: Random) {
+    let mut allowance = path_driver.measurement_allowance(10, 12000)
     let mut pair = network_lab.connect(r, network_lab.router(1413, false, true), true)
     let id = validated(mut pair, network_lab.SERVER_ALT)
     network_lab.run_for(mut pair, 100 * network_lab.MS)
     watch_route(mut pair, 0)
     watch_route(mut pair, id)
-    let _ = delivered_interval(mut pair, 0, 1, 61, 9 * network_lab.MS)
+    let _ = delivered_interval(mut pair, 1, 0, 1, 61, 9 * network_lab.MS)
     let base = pair.now
     for i in 1u64 .. 10 {
         pair.now = base + i * network_lab.SECOND
-        assert(measure_route(mut pair, id, 9 * network_lab.MS).moved == None)
+        assert(measure_route(mut pair, mut allowance, id, 9 * network_lab.MS).moved == None)
         selected(pair, 0, network_lab.SERVER)
     }
-    let Error(
-        Exhausted,
-    ) = path_driver.request_measurement(
-        mut pair.client.driver,
-        mut pair.client.ep,
-        id,
-        pair.now,
-    ) else {
+    let Error(Exhausted) = request_candidate(mut pair, mut allowance, id) else {
         fail("probe budget exceeded")
     }
+    assert(path_driver.measurement_remaining(allowance) == (1, 1200))
     // A caller-owned endpoint can send a PING without a driver request.
     // Its settlement cannot buy an extra sample.
     result.unwrap(quic.request_path_probe(mut pair.client.ep, pair.client.handle, id, 1, 1200))
@@ -434,16 +445,17 @@ fn observed_probes_never_extend_delivery(r: Random) {
 
 @test
 fn observed_promotion_preserves_original_deadline(r: Random) {
+    let mut allowance = path_driver.measurement_allowance(3, 3600)
     let mut pair = network_lab.connect(r, network_lab.router(1414, false, true), true)
     let id = validated(mut pair, network_lab.SERVER_ALT)
     network_lab.run_for(mut pair, 100 * network_lab.MS)
     watch_route(mut pair, 0)
     watch_route(mut pair, id)
-    let _ = delivered_interval(mut pair, 0, 1, 71, 9 * network_lab.MS)
+    let _ = delivered_interval(mut pair, 1, 0, 1, 71, 9 * network_lab.MS)
     let base = pair.now
     for i in 1u64 .. 4 {
         pair.now = base + i * 500 * network_lab.MS
-        let report = measure_route(mut pair, id, 6 * network_lab.MS)
+        let report = measure_route(mut pair, mut allowance, id, 6 * network_lab.MS)
         if i < 3 {
             assert(report.moved == None)
         } else {
@@ -494,12 +506,13 @@ fn observed_promotion_preserves_original_deadline(r: Random) {
 
 @test
 fn observed_late_drain_and_queue_gap_discard_samples(r: Random) {
+    let mut allowance = path_driver.measurement_allowance(1, 1200)
     let mut pair = network_lab.connect(r, network_lab.router(1415, false, true), true)
     let id = validated(mut pair, network_lab.SERVER_ALT)
     network_lab.run_for(mut pair, 100 * network_lab.MS)
     watch_route(mut pair, 0)
     watch_route(mut pair, id)
-    let _ = delivered_interval(mut pair, 0, 1, 81, 9 * network_lab.MS)
+    let _ = delivered_interval(mut pair, 1, 0, 1, 81, 9 * network_lab.MS)
     network_lab.enqueue(mut pair, block(82))
     fly(mut pair, true, network_lab.MS)
     ack_flight(mut pair, network_lab.MS)
@@ -531,14 +544,7 @@ fn observed_late_drain_and_queue_gap_discard_samples(r: Random) {
     ) else {
         fail("partial observation queue accepted")
     }
-    let Error(
-        NoProgress,
-    ) = path_driver.request_measurement(
-        mut pair.client.driver,
-        mut pair.client.ep,
-        id,
-        pair.now,
-    ) else {
+    let Error(NoProgress) = request_candidate(mut pair, mut allowance, id) else {
         fail("a missing interval funded a probe")
     }
     selected(pair, 0, network_lab.SERVER)
@@ -547,6 +553,7 @@ fn observed_late_drain_and_queue_gap_discard_samples(r: Random) {
 
 @test
 fn observed_wrong_return_peer_cannot_advance(r: Random) {
+    let mut allowance = path_driver.measurement_allowance(1, 1200)
     let mut pair = network_lab.connect(r, network_lab.router(1416, false, true), true)
     let id = validated(mut pair, network_lab.SERVER_ALT)
     network_lab.run_for(mut pair, 100 * network_lab.MS)
@@ -592,9 +599,7 @@ fn observed_wrong_return_peer_cannot_advance(r: Random) {
     // Path zero on the client discards a changed source before settlement.
     let dropped = drain_route(mut pair)
     assert(list.len(dropped.packets) == 0 && dropped.moved == None)
-    let Error(
-        NoProgress,
-    ) = path_driver.request_measurement(mut pair.client.driver, mut pair.client.ep, id, at) else {
+    let Error(NoProgress) = request_candidate(mut pair, mut allowance, id) else {
         fail("wrong return leg funded a probe")
     }
     selected(pair, 0, network_lab.SERVER)
@@ -602,13 +607,14 @@ fn observed_wrong_return_peer_cannot_advance(r: Random) {
 
 @test
 fn observed_ambiguous_ack_breaks_dwell(r: Random) {
+    let mut allowance = path_driver.measurement_allowance(2, 2400)
     let mut pair = network_lab.connect(r, network_lab.router(1417, false, true), true)
     let id = validated(mut pair, network_lab.SERVER_ALT)
     network_lab.run_for(mut pair, 100 * network_lab.MS)
     watch_route(mut pair, 0)
     watch_route(mut pair, id)
-    let _ = delivered_interval(mut pair, 0, 1, 101, 9 * network_lab.MS)
-    assert(measure_route(mut pair, id, 6 * network_lab.MS).moved == None)
+    let _ = delivered_interval(mut pair, 1, 0, 1, 101, 9 * network_lab.MS)
+    assert(measure_route(mut pair, mut allowance, id, 6 * network_lab.MS).moved == None)
     pair.now += network_lab.SECOND
     // A real co-timed flight has ambiguous settlement. It cannot provide
     // a fabricated positive RTT, refresh the incumbent or sustain a run.
@@ -625,16 +631,163 @@ fn observed_ambiguous_ack_breaks_dwell(r: Random) {
     ) else {
         fail("co-timed flight credited")
     }
-    let Error(
-        NoProgress,
-    ) = path_driver.request_measurement(
-        mut pair.client.driver,
-        mut pair.client.ep,
-        id,
-        pair.now,
-    ) else {
+    let Error(NoProgress) = request_candidate(mut pair, mut allowance, id) else {
         fail("ambiguous ACK kept the nomination active")
     }
+    assert(path_driver.measurement_remaining(allowance) == (1, 1200))
     selected(pair, 0, network_lab.SERVER)
     network_lab.check_session(pair)
+}
+
+fn measuring_peer(r: Random, seed: u64, context: u64) -> network_lab.Pair {
+    let mut pair = network_lab.connect_peer(
+        r,
+        network_lab.router(seed, false, true),
+        true,
+        network_lab.SERVER,
+        context,
+        context + 1,
+    )
+    let id = validated(mut pair, network_lab.SERVER_ALT)
+    assert(id == 1)
+    network_lab.run_for(mut pair, 100 * network_lab.MS)
+    watch_route(mut pair, 0)
+    watch_route(mut pair, id)
+    let _ = delivered_interval(mut pair, context, 0, 1, 111, 9 * network_lab.MS)
+    take pair
+}
+
+@test
+fn observed_shared_last_request(r: Random) {
+    let mut allowance = path_driver.measurement_allowance(5, 7200)
+    let mut first = measuring_peer(r, 1420, 1)
+    let mut second = measuring_peer(r, 1421, 3)
+    let base = order.max(first.now, second.now)
+    let delay = 6 * network_lab.MS
+    let a = candidate_output(first)
+    let b = candidate_output(second)
+    assert(a.context == 1 && b.context == 3)
+    for i in 1u64 .. 3 {
+        first.now = base + i * 500 * network_lab.MS
+        second.now = first.now
+        assert(measure_route(mut first, mut allowance, 1, delay).moved == None)
+        assert(measure_route(mut second, mut allowance, 1, delay).moved == None)
+    }
+    assert(path_driver.measurement_remaining(allowance) == (1, 2400))
+    first.now = base + 1500 * network_lab.MS
+    second.now = first.now
+    result.unwrap(request_candidate(mut first, mut allowance, 1))
+    assert(path_driver.measurement_remaining(allowance) == (0, 1200))
+    let other = request_candidate(mut second, mut allowance, 1)
+    fly(mut first, true, delay)
+    fly(mut second, true, delay)
+    let sent = candidate_output(first)
+    let held = candidate_output(second)
+    assert((sent.bytes - a.bytes) + (held.bytes - b.bytes) == 6000)
+    let Error(Exhausted) = other else {
+        fail("shared packet spent twice")
+    }
+    assert(sent.datagrams - a.datagrams == 3 && held.datagrams - b.datagrams == 2)
+    assert(sent.bytes - a.bytes == 3600 && held.bytes - b.bytes == 2400)
+    ack_flight(mut first, delay)
+    ack_flight(mut second, delay)
+    let win = drain_route(mut first)
+    let hold = drain_route(mut second)
+    switched(win.moved, 1, 2)
+    let probe = option.unwrap(win.alternative)
+    assert(probe.probe && probe.delivered == 0 && probe.rtt_ns == Some(14 * network_lab.MS))
+    assert(probe.measured_at == base + 1514 * network_lab.MS)
+    assert(hold.moved == None && list.len(hold.packets) == 0)
+    selected(first, 1, network_lab.SERVER_ALT)
+    selected(second, 0, network_lab.SERVER)
+    watch_route(mut first, 1)
+    watch_route(mut first, 0)
+    let _ = delivered_interval(mut first, 1, 1, 2, 112, delay)
+    let _ = delivered_interval(mut second, 3, 0, 1, 113, delay)
+    let Error(Exhausted) = request_candidate(mut first, mut allowance, 0) else {
+        fail("rebind replenished the shared allowance")
+    }
+    assert(path_driver.measurement_remaining(allowance) == (0, 1200))
+    assert(quic.received(first.server.ep, first.server.handle, first.stream) == 8192)
+    assert(quic.received(second.server.ep, second.server.handle, second.stream) == 8192)
+    network_lab.check_session(first)
+    network_lab.check_session(second)
+}
+
+@test
+fn observed_shared_one_byte_short(r: Random) {
+    let mut allowance = path_driver.measurement_allowance(2, 2399)
+    let mut first = measuring_peer(r, 1422, 4)
+    let mut pair = measuring_peer(r, 1426, 6)
+    assert(measure_route(mut first, mut allowance, 1, 6 * network_lab.MS).moved == None)
+    pair.now = order.max(first.now, pair.now)
+    assert(path_driver.measurement_remaining(allowance) == (1, 1199))
+    let before = candidate_output(pair)
+    let refused = request_candidate(mut pair, mut allowance, 1)
+    fly(mut pair, true, network_lab.MS)
+    assert(candidate_output(pair) == before)
+    assert(path_driver.measurement_remaining(allowance) == (1, 1199))
+    let Error(Exhausted) = refused else {
+        fail("1199 bytes funded a profile packet")
+    }
+}
+
+@test
+fn observed_shared_refusal_and_loss(r: Random) {
+    let mut allowance = path_driver.measurement_allowance(2, 2400)
+    let mut stale = measuring_peer(r, 1423, 5)
+    let mut dropped = measuring_peer(r, 1424, 7)
+    let mut ambiguous = measuring_peer(r, 1425, 9)
+    // The endpoint has already rebound this candidate. Only QUIC sees the
+    // newer generation, so this exercises rollback after reservation.
+    result.unwrap(quic.observe_path(mut stale.client.ep, stale.client.handle, 1, 2, 64))
+    let before = candidate_output(stale)
+    let Error(Transport) = request_candidate(mut stale, mut allowance, 1) else {
+        fail("superseded generation queued")
+    }
+    fly(mut stale, true, network_lab.MS)
+    assert(candidate_output(stale) == before)
+    assert(path_driver.measurement_remaining(allowance) == (2, 2400))
+
+    let sent = candidate_output(dropped)
+    network_lab.inject(mut dropped.net, network_lab.ClientMtu(256))
+    result.unwrap(request_candidate(mut dropped, mut allowance, 1))
+    let Error(Busy) = request_candidate(mut dropped, mut allowance, 1) else {
+        fail("second outstanding probe")
+    }
+    assert(path_driver.measurement_remaining(allowance) == (1, 1200))
+    fly(mut dropped, true, network_lab.MS)
+    assert(dropped.net.oversized == 1 && candidate_output(dropped).bytes - sent.bytes == 1200)
+    ack_flight(mut dropped, network_lab.MS)
+    assert(list.len(drain_route(mut dropped).packets) == 0)
+    assert(path_driver.measurement_remaining(allowance) == (1, 1200))
+
+    result.unwrap(request_candidate(mut ambiguous, mut allowance, 1))
+    assert(path_driver.measurement_remaining(allowance) == (0, 0))
+    fly(mut ambiguous, true, 0)
+    // The remote ACK timer advances while the sender clock stands still.
+    let now = ambiguous.now
+    let remote = now + 2 * network_lab.MS
+    network_lab.tick(mut ambiguous.server, remote)
+    network_lab.flight(
+        mut ambiguous.server,
+        mut ambiguous.client,
+        false,
+        mut ambiguous.net,
+        remote,
+        now,
+    )
+    let Error(
+        Unvalidated,
+    ) = path_driver.take_observations(
+        mut ambiguous.client.driver,
+        mut ambiguous.client.ep,
+        now,
+        now,
+    ) else {
+        fail("ambiguous probe ACK advanced the route")
+    }
+    assert(path_driver.measurement_remaining(allowance) == (0, 0))
+    selected(dropped, 0, network_lab.SERVER)
+    selected(ambiguous, 0, network_lab.SERVER)
 }

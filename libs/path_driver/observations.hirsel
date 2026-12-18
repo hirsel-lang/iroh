@@ -71,12 +71,28 @@ fn live_delivery(d: Driver, ep: quic.Endpoint, boot: u64) -> bool {
     false
 }
 
-/// One caller-funded request. No timer or retransmission is started here.
-/// Charge at most nine 1200-byte requests per path generation. A probe
-/// result cannot refresh the current route's delivery deadline.
+/// Keep one allowance at the caller for all contexts sharing these limits.
+/// It accounts for requested QUIC probes, independently of wire counters.
+pub opaque type MeasurementAllowance {
+    packets: u64,
+    bytes: u64,
+}
+
+pub fn measurement_allowance(packets: u64, profile_bytes: u64) -> MeasurementAllowance {
+    MeasurementAllowance(packets, bytes: profile_bytes)
+}
+
+pub fn measurement_remaining(a: MeasurementAllowance) -> (u64, u64) {
+    (a.packets, a.bytes)
+}
+
+/// Reserve one profile packet before queueing. Only a synchronous QUIC
+/// refusal returns the reservation. Neither settlement nor a new selection
+/// generation can replenish the shared allowance.
 pub fn request_measurement(
     mut d: Driver,
     mut ep: quic.Endpoint,
+    mut allowance: MeasurementAllowance,
     id: u32,
     boot: u64,
 ) -> Result[(), Reason] {
@@ -98,8 +114,17 @@ pub fn request_measurement(
     }
     for p in quic.paths(ep, d.handle) {
         if p.id == id && p.peer == candidate.peer && p.validated && !p.closing && !p.route {
-            quic.request_path_probe(mut ep, d.handle, id, d.path_gen, int.widen(d.approval.min_mtu))
-                ?=> |_| Transport
+            let size: u64 = int.widen(d.approval.min_mtu)
+            if allowance.packets == 0 || allowance.bytes < size {
+                return Error(Exhausted)
+            }
+            allowance.packets -= 1
+            allowance.bytes -= size
+            if let Error(_) = quic.request_path_probe(mut ep, d.handle, id, d.path_gen, size) {
+                allowance.packets += 1
+                allowance.bytes += size
+                return Error(Transport)
+            }
             d.monitoring.attempts += 1
             d.monitoring.requested = true
             return Ok(())
