@@ -346,3 +346,26 @@ fn losing_the_fence_cannot_refund_spent_bytes(dir: Dir) -> Result[(), ()] waits 
     result.unwrap(close(take service))
     Ok(())
 }
+
+@test
+fn final_serial_and_maximum_credit_never_wrap() -> Result[(), ()] {
+    let max = 0xffffffffffffffffu64
+    let b = PoolReconciled(
+        pool: Relay(9),
+        funded: max,
+        available: max,
+        reserved: 0,
+        spent: 0,
+        stranded: 0,
+    )
+    let j = Journal(balance: b, boot: 1, serial: max - 1, control: None, bulk: None)
+    let (held_last, hold) = result.unwrap(debit(j, Bulk, max))
+    assert(hold.reservation_id == max && held_last.balance.reserved == max)
+    assert(debit(held_last, Control, 1) == Error(Exhausted))
+    assert(settle(held_last, Bulk, max - 1, Cancel) == Error(Stale))
+    let (returned, release) = result.unwrap(settle(held_last, Bulk, max, Cancel))
+    assert(release.units == max && returned.balance == b)
+    assert(settle(returned, Bulk, max, Cancel) == Error(Stale))
+    assert(debit(returned, Control, 1) == Error(Exhausted))
+    Ok(())
+}

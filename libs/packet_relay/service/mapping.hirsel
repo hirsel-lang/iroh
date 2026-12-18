@@ -1,7 +1,5 @@
 // Inputs are local verdicts from the authenticated carrier and its policy owner.
 // Neither verdicts nor the peer and owner aliases are parsed from packet bytes.
-pub type Class: key = Control | Bulk
-
 pub type Pair: key {
     left: u64,
     right: u64
@@ -44,20 +42,6 @@ pub type Limits {
     retries: u64,
     control_reserve: u64
 }
-
-pub type Refusal: key =
-    Denied
-    | Full
-    | SourceFull
-    | OwnerFull
-    | Expired
-    | BadFrame
-    | Exhausted
-    | Busy
-    | Storage
-    | Stale
-    | Backpressure
-    | RateLimited
 
 pub opaque type Mapping: key {
     pool: Pool,

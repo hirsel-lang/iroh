@@ -153,8 +153,7 @@ pub fn enqueue(
     if units > cap.rate - used {
         return Error(RateLimited)
     }
-    let mut j = s.journal
-    let delta = debit(mut j, g.class, units)?
+    let (j, delta) = debit(s.journal, g.class, units)?
     // Protect the operator's funded control headroom even while the bulk
     // writer is blocked. Neither class can borrow past the common hard cap.
     if g.class == Bulk && j.balance.available < cap.control_reserve {
@@ -203,8 +202,7 @@ pub fn cancel(mut s: Service, class: Class, id: u64) -> Result[PoolDelta, Refusa
     if s.queue[i].charged {
         return Error(Stale)
     }
-    let mut j = s.journal
-    let delta = settle(mut j, class, id, Cancel)?
+    let (j, delta) = settle(s.journal, class, id, Cancel)?
     commit(mut s, j)?
     let _ = list.remove(mut s.queue, i)
     Ok(delta)
@@ -227,8 +225,7 @@ pub fn charge(mut s: Service, class: Class, id: u64, now: u64) -> Result[PoolDel
     advance(mut s.routes, now)?
     let i = queued(s, class, id)?
     current(s, i)?
-    let mut j = s.journal
-    let delta = settle(mut j, class, id, Forward)?
+    let (j, delta) = settle(s.journal, class, id, Forward)?
     commit(mut s, j)?
     s.queue[i].charged = true
     Ok(delta)
