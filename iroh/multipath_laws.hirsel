@@ -2,16 +2,16 @@
 // S_MAIN) and an alternate one (C_ALT to S_ALT) through bounded in-memory batches, each
 // link able to be cut. Datagrams to any other address are lost.
 
-const C_MAIN: Addr = std.net.localhost(5101)
+const C_MAIN: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 5101)
 
-const C_ALT: Addr = std.net.localhost(5102)
+const C_ALT: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 5102)
 
-const S_MAIN: Addr = std.net.localhost(5201)
+const S_MAIN: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 5201)
 
-const S_ALT: Addr = std.net.localhost(5202)
+const S_ALT: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 5202)
 
 /// An address nothing answers from.
-const NOWHERE: Addr = std.net.localhost(5299)
+const NOWHERE: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 5299)
 
 const MP_ALPN: String = "hirsel/multipath-law/1"
 

@@ -1,6 +1,6 @@
-const A: Addr = std.net.localhost(4101)
+const A: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 4101)
 
-const B: Addr = std.net.localhost(4102)
+const B: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 4102)
 
 const NOW: u64 = 7200000000000
 

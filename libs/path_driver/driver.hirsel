@@ -709,8 +709,8 @@ pub fn evidence(
         return Error(Unvalidated)
     }
     for i in 0u64 .. list.len(legs) {
-        let row = legs[i]
-        let leg = row.leg
+        let row = view legs[i]
+        let leg = view row.leg
         if row.command != command
             || row.directed != expected[i]
             || !leg.complete

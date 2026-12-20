@@ -2,17 +2,17 @@ pub const MS: u64 = 1000000
 
 pub const SECOND: u64 = 1000000000
 
-pub const CLIENT: Addr = std.net.localhost(4101)
+pub const CLIENT: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 4101)
 
-pub const SERVER: Addr = std.net.localhost(4201)
+pub const SERVER: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 4201)
 
-pub const CLIENT_ALT: Addr = std.net.localhost(4102)
+pub const CLIENT_ALT: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 4102)
 
-pub const SERVER_ALT: Addr = std.net.localhost(4202)
+pub const SERVER_ALT: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 4202)
 
-pub const CLIENT_NEW: Addr = std.net.localhost(4103)
+pub const CLIENT_NEW: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 4103)
 
-pub const SERVER_NEW: Addr = std.net.localhost(4203)
+pub const SERVER_NEW: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 4203)
 
 pub type Fault: key =
     BlockUdp(client: bool, server: bool)
