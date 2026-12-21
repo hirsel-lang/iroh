@@ -20,7 +20,7 @@ mkdir -p build
 work=$(mktemp -d build/udp.XXXXXXXX)
 here="$PWD/tests/relay_ledger"
 "$RUNNER" "$HIRSEL" build tests/relay_ledger/stage --frozen --package-store vendor \
-    --grant LaunchDir=owners -o "$work/stage-observers"
+    --grant LaunchDir=owners --grant LaunchReadOnlyDir=fixture -o "$work/stage-observers"
 "$RUNNER" "$HIRSEL" build tests/relay_ledger/udp --frozen --package-store vendor \
     --dir quota --grant Stdin --grant Stdout --grant Clock \
     --grant 'Net=UdpBind 127.0.0.1/32 0-65535;UdpSend 127.0.0.1/32 0-65535' -o "$work/relay-udp"

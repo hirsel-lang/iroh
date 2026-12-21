@@ -17,7 +17,7 @@ fn section(source: String, start: String, stop: String) -> String {
     "\(start)\(body)"
 }
 
-pub fn main(d: Dir) -> Result[(), Exit] waits {
+pub fn main(d: Dir, fixture: Dir) -> Result[(), Exit] waits {
     let slots = read(d, "fleet/placement_pool.hirsel")
     let load = read(d, "fleet/live_control.hirsel")
     let Some((head, tail)) = string.split_once(slots, "fn trace_row(") else {
@@ -29,6 +29,24 @@ pub fn main(d: Dir) -> Result[(), Exit] waits {
     let node = section(load, "type NodeLoad {", "fn load_of(")
     let shift = section(load, "fn shift(", "fn charge(")
     let output = "\(head)\npub fn slot_balance(\(balance)\n\(node)\n\(shift)"
+    let template = read(fixture, "hirsel.hdata.in")
+    let program = read(fixture, "main.hirsel")
+    let workspace = read(fixture, "workspace.hdata.in")
+    for pkg in ["compute", "compute_lab", "completion_cost", "claim_rule", "fleet_kernel"] {
+        let mut current = string.new()
+        match std.file.read_string_bounded(d, mut current, "\(pkg)/hirsel.hdata", 1048576) {
+            Ok(_) => (),
+            Error(ReadError(Io(NotFound))) => {
+                let config = read(d, "\(pkg)/hirsel.hcfg")
+                result.unwrap(std.file.write(d, "\(pkg)/hirsel.hdata", string.as_bytes(config)))
+            },
+            Error(_) => fail("cannot read package manifest"),
+        }
+    }
+    result.unwrap(std.dir.create_dir(d, "observers"))
+    result.unwrap(std.file.write(d, "hirsel.hdata", string.as_bytes(workspace)))
+    result.unwrap(std.file.write(d, "observers/hirsel.hdata", string.as_bytes(template)))
+    result.unwrap(std.file.write(d, "observers/main.hirsel", string.as_bytes(program)))
     result.unwrap(std.file.write(d, "observers/slots.hirsel", string.as_bytes(output)))
     Ok(())
 }

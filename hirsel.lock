@@ -159,6 +159,13 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/packet_relay@1", "hirsel.ai/packet_relay_service@1", "hirsel.ai/path_driver@1", "std@1"],
         )),
+        ("local/stage_isolation@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/relay_isolation/stage",
+            ),
+            edges: ["std@1"],
+        )),
         ("local/stage_observers@1", LockRow(
             kind: Member(
                 version: "1.0.0",

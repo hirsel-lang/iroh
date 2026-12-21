@@ -1,0 +1,101 @@
+fn read(d: Dir, path: String) -> String waits {
+    let mut source = string.new()
+    result.unwrap(std.file.read_string_bounded(d, mut source, path, 1048576))
+    take source
+}
+
+fn member(source: Dir, dest: Dir, name: String) waits {
+    let from = result.unwrap(std.dir.narrow(source, name))
+    let to = result.unwrap(std.dir.create_dir_all(dest, name))
+    let mut scratch: Bytes = list.with_capacity(65536)
+    let limits = std.dir.CopyLimits(entries: 4096, bytes: 33554432)
+    let _ = result.unwrap(std.dir.copy_tree(from, to, limits, mut scratch))
+}
+
+fn stage(source: Dir, dest: Dir, role: String) waits {
+    let direct = role == "negative" || role == "direct"
+    let fixture = if direct {
+        "direct"
+    } else {
+        string.from(role)
+    }
+    let pkg = "tests/relay_isolation/\(fixture)"
+    let _ = result.unwrap(std.dir.create_dir_all(dest, pkg))
+    result.unwrap(std.dir.create_dir(dest, "quota"))
+    let manifest = read(source, "\(pkg)/hirsel.hdata")
+    result.unwrap(std.file.write(dest, "\(pkg)/hirsel.hdata", string.as_bytes(manifest)))
+    let mut main = read(source, "\(pkg)/main.hirsel")
+    if role == "negative" {
+        let marker = "let d = path_driver.discovery(None)"
+        let Some((before, after)) = string.split_once(main, marker) else {
+            fail("missing discovery call")
+        }
+        main = "\(before)\(marker)\n    let _ = relay.canonical(\"https://example.invalid/\")\(after)"
+    }
+    result.unwrap(std.file.write(dest, "\(pkg)/main.hirsel", string.as_bytes(main)))
+    let libs: List[String] = if direct {
+        ["path_driver", "paths", "nat_traversal"]
+    } else {
+        ["packet_relay", "relay_wire"]
+    }
+    let mut workspace = "pkg_v1.Workspace(members: [\"\(pkg)\",\n"
+    for lib in libs {
+        member(source, dest, "libs/\(lib)")
+        string.push(mut workspace, "    \"libs/\(lib)\",\n")
+    }
+    if role == "transit" {
+        string.push(mut workspace, "    \"libs/packet_relay/service\",\n")
+    }
+    string.push(mut workspace, "])\n")
+    result.unwrap(std.file.write(dest, "hirsel.hdata", string.as_bytes(workspace)))
+}
+
+fn verify(dest: Dir, role: String) waits {
+    if role == "negative" {
+        let log = read(dest, "refusal")
+        assert(string.contains(
+            log,
+            "tests/relay_isolation/direct/main.hirsel:3:19-28: unknown function",
+        ))
+        assert(string.contains(log, "relay.canonical(\"https://example.invalid/\")"))
+        return
+    }
+    let lock = read(dest, "hirsel.lock")
+    if role == "direct" {
+        for name in ["iroh", "relay", "packet_relay"] {
+            if string.contains(lock, "hirsel.ai/\(name)") {
+                fail("forbidden direct dependency \(name)")
+            }
+        }
+    } else {
+        let mut lower = string.new()
+        std.string.push_lower(mut lower, lock)
+        let mut at = 0u64
+        while let Some((word, next)) = std.string.next_split(lower, at, "\"") {
+            at = next
+            if let Some((id, _)) = string.split_once(word, "@") {
+                for name in ["app", "operator", "store", "fleet"] {
+                    if string.starts_with(id, name) || string.contains(id, "/\(name)") {
+                        fail("forbidden transit dependency \(name)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn main(argv: Args, source: Dir, dest: Dir) -> Result[(), Exit] waits {
+    if args.len(argv) != 2 {
+        return Error(Exit(status: 2))
+    }
+    let role = option.unwrap(args.get(argv, 1))
+    if role != "direct" && role != "negative" && role != "transit" && role != "client" {
+        return Error(Exit(status: 2))
+    }
+    match option.unwrap(args.get(argv, 0)) {
+        "stage" => stage(source, dest, role),
+        "check" => verify(dest, role),
+        _ => return Error(Exit(status: 2)),
+    }
+    Ok(())
+}
