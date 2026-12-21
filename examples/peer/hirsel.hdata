@@ -7,7 +7,7 @@ pkg_v1.Package(
     sources: [("cli.hirsel", "cli"), ("main.hirsel", "main")],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("quic", Published(package: "hirsel.ai/quic", major: 1, root: "sha256:27e40cba898ca01895f68e681554fb8b2e3b7aa9d6d9c05c5196f373076195fb", locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "93fd819a546f87a1adb5ab607723e706b8639115", reference: None, dir: None), authority: [Net, Clock, Random, Secret])),
+        ("quic", Published(package: "hirsel.ai/quic", major: 1, root: "sha256:e808de11b8091f4abc66832073f9c8e1258f19c71fd73359c86ab0152290d9a7", locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "68510cd8c0ae1684db6ba43aeca2d4887beeaae3", reference: None, dir: None), authority: [Net, Clock, Random, Secret])),
         ("iroh", Path(package: "hirsel.ai/iroh", major: 1, path: "../../iroh", authority: [Net, Clock, Random, Secret])),
     ],
     program: Some(Program()),
