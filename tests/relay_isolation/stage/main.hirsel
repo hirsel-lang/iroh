@@ -89,20 +89,38 @@ fn absolute(path: String) -> bool {
     true
 }
 
+fn verify_compiler(work: Dir, digest: String) -> Result[(), Exit] waits {
+    let expected = std.hex.decode_fixed32(digest) ?=> |_| Exit(status: 2)
+    let mut image = std.file.open(work, "kit/hirsel", Read) ?=> |_| Exit(status: 2)
+    let mut buffer: Bytes = list.with_capacity(65536)
+    let mut hash = std.sha256.start()
+    loop {
+        list.clear(mut buffer)
+        let n = std.file.read_into(mut image, mut buffer) ?=> |_| Exit(status: 2)
+        if n == 0 {
+            break
+        }
+        std.sha256.add(mut hash, buffer, 0, n)
+    }
+    if std.sha256.finish(hash) != expected {
+        return Error(Exit(status: 3))
+    }
+    Ok(())
+}
+
 pub fn main(argv: Args, source: Dir, work: Dir, out: Dir) -> Result[(), Exit] waits {
-    if args.len(argv) != 5 {
+    if args.len(argv) != 4 {
         return Error(Exit(status: 2))
     }
-    let image = option.unwrap(args.get(argv, 0))
-    let digest = option.unwrap(args.get(argv, 1))
-    let scratch = option.unwrap(args.get(argv, 2))
-    let cache = option.unwrap(args.get(argv, 3))
-    let store = option.unwrap(args.get(argv, 4))
-    if !absolute(store) || !absolute(image) || !absolute(scratch) || !absolute(cache) {
+    let digest = option.unwrap(args.get(argv, 0))
+    let scratch = option.unwrap(args.get(argv, 1))
+    let cache = option.unwrap(args.get(argv, 2))
+    let store = option.unwrap(args.get(argv, 3))
+    if !absolute(store) || !absolute(scratch) || !absolute(cache) {
         return Error(Exit(status: 2))
     }
-    let _ = std.hex.decode_fixed32(digest) ?=> |_| Exit(status: 2)
-    let mut policy = "exec_v1.Policy(profiles: [(\"hirsel\", Profile(image: \"\(image)\", sha256: \"\(digest)\", argv0: \"hirsel\", args: [\n"
+    verify_compiler(work, digest)?
+    let mut policy = "exec_v1.Policy(profiles: [(\"hirsel\", Profile(image: \"\(scratch)/kit/hirsel\", argv0: \"hirsel\", args: [\n"
     for role in ["lock", "direct", "transit", "client"] {
         string.push(mut policy, "[")
         for word in command(role, store) {
