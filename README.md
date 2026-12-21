@@ -29,6 +29,8 @@ Use [relay](libs/relay/README.md) to sign in over a verified WebSocket. The [tra
 
 Use a Hirsel 0.6 development kit with the standard library and workspace support. The [workspace manifest](hirsel.hdata) lists integrated members. To discover the available test definitions, run `hirsel test --workspace --list --frozen --package-store vendor`. Run a package with `hirsel test DIR --frozen --package-store vendor` or select a specific definition with `hirsel test --workspace --frozen --package-store vendor --exact DEFINITION`. A listing shows coverage available to run. Check executed test bodies and exit status separately.
 
+See the [relay isolation checks](tests/relay_isolation/README.md) for the frozen client builds and the missing-import refusal.
+
 The [benchmark driver](bench/README.md) uses `n0/iroh-bench/0`. Compare identical upload and download lengths, stream concurrency, crypto, MTU, flow control, CPU allocation and network conditions. Keep cold connection establishment separate from warm transfers. Report receiver-verified bytes, elapsed time and CPU cost together. A local two-endpoint run exercises the driver. Speed comparisons require a separately measured reference endpoint.
 
 See [third-party notices](NOTICES.md) for the source revisions and license terms.

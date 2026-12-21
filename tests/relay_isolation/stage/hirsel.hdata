@@ -5,6 +5,11 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    tests: Some(Tests(
+        sources: [("laws.hirsel", "main")],
+        grants: [ReadOnlyDir("scratch"), Tasks, Exec(policy: "build/isolation.hdata", profiles: ["hirsel"])],
+        root_limit: Some(67108864),
+    )),
     program: Some(Program()),
     build: Some(Build(root_limit: Some(16777216))),
 )

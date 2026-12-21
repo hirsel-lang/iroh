@@ -50,52 +50,75 @@ fn stage(source: Dir, dest: Dir, role: String) waits {
     result.unwrap(std.file.write(dest, "hirsel.hdata", string.as_bytes(workspace)))
 }
 
-fn verify(dest: Dir, role: String) waits {
-    if role == "negative" {
-        let log = read(dest, "refusal")
-        assert(string.contains(
-            log,
-            "tests/relay_isolation/direct/main.hirsel:3:19-28: unknown function",
-        ))
-        assert(string.contains(log, "relay.canonical(\"https://example.invalid/\")"))
-        return
+fn command(role: String, store: String) -> List[String] {
+    if role == "lock" {
+        return ["lock", ".", "--offline", "--package-store", clone(store)]
     }
-    let lock = read(dest, "hirsel.lock")
-    if role == "direct" {
-        for name in ["iroh", "relay", "packet_relay"] {
-            if string.contains(lock, "hirsel.ai/\(name)") {
-                fail("forbidden direct dependency \(name)")
-            }
-        }
+    let pkg = if role == "negative" {
+        "tests/relay_isolation/direct"
     } else {
-        let mut lower = string.new()
-        std.string.push_lower(mut lower, lock)
-        let mut at = 0u64
-        while let Some((word, next)) = std.string.next_split(lower, at, "\"") {
-            at = next
-            if let Some((id, _)) = string.split_once(word, "@") {
-                for name in ["app", "operator", "store", "fleet"] {
-                    if string.starts_with(id, name) || string.contains(id, "/\(name)") {
-                        fail("forbidden transit dependency \(name)")
-                    }
-                }
-            }
-        }
+        "tests/relay_isolation/\(role)"
     }
+    let mut words: List[
+        String,
+    ] = ["build", take pkg, "--frozen", "--package-store", clone(store), "-o", "program"]
+    if role == "transit" {
+        list.push(mut words, "--dir")
+        list.push(mut words, "quota")
+    }
+    take words
 }
 
-pub fn main(argv: Args, source: Dir, dest: Dir) -> Result[(), Exit] waits {
-    if args.len(argv) != 2 {
+fn absolute(path: String) -> bool {
+    if !string.starts_with(path, "/") {
+        return false
+    }
+    for ch in string.as_bytes(path) {
+        if !(
+            ch >= 65 && ch <= 90
+                || ch >= 97 && ch <= 122
+                || ch >= 48 && ch <= 57
+                || ch == 47
+                || ch == 95
+                || ch == 46
+                || ch == 45
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn main(argv: Args, source: Dir, work: Dir, out: Dir) -> Result[(), Exit] waits {
+    if args.len(argv) != 5 {
         return Error(Exit(status: 2))
     }
-    let role = option.unwrap(args.get(argv, 1))
-    if role != "direct" && role != "negative" && role != "transit" && role != "client" {
+    let image = option.unwrap(args.get(argv, 0))
+    let digest = option.unwrap(args.get(argv, 1))
+    let scratch = option.unwrap(args.get(argv, 2))
+    let cache = option.unwrap(args.get(argv, 3))
+    let store = option.unwrap(args.get(argv, 4))
+    if !absolute(store) || !absolute(image) || !absolute(scratch) || !absolute(cache) {
         return Error(Exit(status: 2))
     }
-    match option.unwrap(args.get(argv, 0)) {
-        "stage" => stage(source, dest, role),
-        "check" => verify(dest, role),
-        _ => return Error(Exit(status: 2)),
+    let _ = std.hex.decode_fixed32(digest) ?=> |_| Exit(status: 2)
+    let mut policy = "exec_v1.Policy(profiles: [(\"hirsel\", Profile(image: \"\(image)\", sha256: \"\(digest)\", argv0: \"hirsel\", args: [\n"
+    for role in ["lock", "direct", "transit", "client"] {
+        string.push(mut policy, "[")
+        for word in command(role, store) {
+            string.push(mut policy, "Lit(\"\(word)\"),")
+        }
+        string.push(mut policy, "],\n")
     }
+    string.push(
+        mut policy, "], env: [(\"HIRSEL_MAX_JOBS\", Fixed(\"2\")), (\"HIRSEL_CACHE_DIR\", Fixed(\"\(cache)\"))], dirs: [(\"scratch\", \"\(scratch)\")]))])\n",
+    )
+    for role in ["direct", "negative", "transit", "client"] {
+        result.unwrap(std.dir.create_dir(work, role))
+        let dest = result.unwrap(std.dir.narrow(work, role))
+        stage(source, dest, role)
+    }
+    result.unwrap(std.file.write(work, "store", string.as_bytes(store)))
+    result.unwrap(std.file.write(out, "isolation.hdata", string.as_bytes(policy)))
     Ok(())
 }

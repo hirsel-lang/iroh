@@ -1,0 +1,85 @@
+fn verify(dest: Dir, role: String, log: String) waits {
+    if role == "negative" {
+        let Error(NotFound) = std.dir.stat(dest, "program") else {
+            fail("refused build left a program")
+        }
+        assert(string.contains(
+            log,
+            "tests/relay_isolation/direct/main.hirsel:3:19-28: unknown function",
+        ))
+        assert(string.contains(log, "relay.canonical(\"https://example.invalid/\")"))
+        return
+    }
+    let lock = read(dest, "hirsel.lock")
+    if role == "direct" {
+        for name in ["iroh", "relay", "packet_relay"] {
+            if string.contains(lock, "hirsel.ai/\(name)") {
+                fail("forbidden direct dependency \(name)")
+            }
+        }
+    } else {
+        let mut lower = string.new()
+        std.string.push_lower(mut lower, lock)
+        let mut at = 0u64
+        while let Some((word, next)) = std.string.next_split(lower, at, "\"") {
+            at = next
+            if let Some((id, _)) = string.split_once(word, "@") {
+                for name in ["app", "operator", "store", "fleet"] {
+                    if string.starts_with(id, name) || string.contains(id, "/\(name)") {
+                        fail("forbidden transit dependency \(name)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn invoke(
+    tasks: Tasks,
+    compiler: Exec,
+    role: String,
+    take words: List[String],
+    refusal: bool,
+) -> String waits {
+    let mut argv: List[Bytes] = list.new()
+    for word in words {
+        list.push(mut argv, string.into_bytes(clone(word)))
+    }
+    let request = Launch(
+        program: "hirsel",
+        args: take argv,
+        env: [],
+        dir: "scratch",
+        path: clone(role),
+        io: Streams(stdin: Discard, stdout: Discard, stderr: Piped),
+    )
+    let Ok(
+        take output,
+    ) = std.exec.output(tasks, compiler, request, bytes 0, bytes 65536, Never) else {
+        fail("compiler launch failed for \(role)")
+    }
+    let Exited(code) = output.termination else {
+        fail("compiler terminated for \(role)")
+    }
+    assert(!output.stderr.truncated)
+    let log = result.unwrap(string.from_utf8(clone(output.stderr.data)))
+    if (code != 0) != refusal {
+        fail("unexpected result for \(role) \(log)")
+    }
+    take log
+}
+
+@test
+fn isolated_closures(scratch: Dir, tasks: Tasks, compiler: Exec) -> Result[(), ()] waits {
+    let store = read(scratch, "store")
+    for role in ["direct", "negative", "transit", "client"] {
+        let dest = result.unwrap(std.dir.narrow(scratch, role))
+        let Error(NotFound) = std.dir.stat(dest, "program") else {
+            fail("expected a fresh workspace for \(role)")
+        }
+        let _ = invoke(tasks, compiler, role, command("lock", store), false)
+        let log = invoke(tasks, compiler, role, command(role, store), role == "negative")
+        verify(dest, role, log)
+    }
+    Ok(())
+}
