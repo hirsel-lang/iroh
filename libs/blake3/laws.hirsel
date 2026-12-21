@@ -1,28 +1,5 @@
-fn hex_nibble(b: u8) -> u8 {
-    if b >= 48 && b <= 57 {
-        b - 48
-    } else if b >= 97 && b <= 102 {
-        b - 87
-    } else if b >= 65 && b <= 70 {
-        b - 55
-    } else {
-        fail("invalid hex character")
-    }
-}
-
 fn hex_to_bytes(s: String) -> Bytes {
-    let raw = string.as_bytes(s)
-    let n = list.len(raw)
-    assert(n % 2 == 0)
-    let mut out: Bytes = list.with_capacity(n / 2)
-    let mut i: u64 = 0
-    while i < n {
-        let hi = hex_nibble(raw[i])
-        let lo = hex_nibble(raw[i + 1])
-        list.push(mut out, (hi << 4) | lo)
-        i += 2
-    }
-    out
+    result.unwrap(std.hex.decode_string(s))
 }
 
 fn make_test_input(length: u64) -> Bytes {
@@ -70,7 +47,16 @@ fn official_hash_vectors() -> Result[(), ()] {
         assert(inline_equals_bytes(digest_inline, expected_32))
 
         let xof = blake3.hash_xof(input, list.len(expected_xof))
-        assert(bytes_equal(xof, expected_xof))
+        if !bytes_equal(xof, expected_xof) {
+            for i in 0u64 .. list.len(expected_xof) {
+                if xof[i] != expected_xof[i] {
+                    fail(
+                        "BLAKE3 hash input \(tc.input_len) XOF byte \(i): got \(xof[i]), expected \(expected_xof[i])",
+                    )
+                }
+            }
+            fail("BLAKE3 XOF length")
+        }
     }
     Ok(())
 }

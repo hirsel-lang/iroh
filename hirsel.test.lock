@@ -3,8 +3,8 @@ pkg_v1.Lock(
     packages: [
         ("hirsel.ai/bitpack@1", LockRow(
             kind: Published(
-                version: "1.0.1",
-                root: "sha256:3892b8b313ed76b5baf34c376a9041c0958f5a094ad3b36b5fb267cd47a324a2",
+                version: "1.1.0",
+                root: "sha256:b6d1d3d7d874d5b52da18e06d1849a47140833cc071ba9ae295b9b292e9f1eb5",
                 source: Via("hirsel.ai/quic@1"),
             ),
             edges: ["std@1"],
@@ -14,7 +14,7 @@ pkg_v1.Lock(
                 version: "1.0.0",
                 dir: "libs/blake3",
             ),
-            edges: [],
+            edges: ["std@1"],
         )),
         ("hirsel.ai/exchange@1", LockRow(
             kind: Member(
@@ -31,10 +31,10 @@ pkg_v1.Lock(
             edges: ["hirsel.ai/quic@1", "std@1"],
         )),
         ("hirsel.ai/multipath@1", LockRow(
-            kind: Member(
+            kind: Published(
                 version: "1.0.0",
-                dir: "libs/multipath",
-                exact_root: Some("sha256:487e37708a435831792249fbb1b836d2884008f931009d8a61659007a004f6dd"),
+                root: "sha256:487e37708a435831792249fbb1b836d2884008f931009d8a61659007a004f6dd",
+                source: Via("hirsel.ai/quic@1"),
             ),
             edges: ["std@1"],
         )),
@@ -67,10 +67,10 @@ pkg_v1.Lock(
             edges: ["hirsel.ai/multipath@1", "hirsel.ai/nat_traversal@1", "hirsel.ai/paths@1", "hirsel.ai/quic@1", "std@1"],
         )),
         ("hirsel.ai/path_keys@1", LockRow(
-            kind: Member(
+            kind: Published(
                 version: "1.0.0",
-                dir: "libs/path_keys",
-                exact_root: Some("sha256:95c990d3922ec930b6bf64d65637e643009ac709acb30872d2a18e59beb05c80"),
+                root: "sha256:95c990d3922ec930b6bf64d65637e643009ac709acb30872d2a18e59beb05c80",
+                source: Via("hirsel.ai/quic@1"),
             ),
             edges: ["std@1"],
         )),
@@ -84,7 +84,7 @@ pkg_v1.Lock(
         ("hirsel.ai/quic@1", LockRow(
             kind: Published(
                 version: "1.8.0",
-                root: "sha256:750fe677455ceb14eee795bcf3c07440477807a374ed732b03545699bd70511e",
+                root: "sha256:a10e908b7ef50aa7dad693f9e9684e3455b382c0c67b30c91692ab555e95ad59",
                 source: Store,
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/multipath@1", "hirsel.ai/path_keys@1", "std@1"],
@@ -144,6 +144,27 @@ pkg_v1.Lock(
                 dir: "tests/network_lab",
             ),
             edges: ["hirsel.ai/multipath@1", "hirsel.ai/path_driver@1", "hirsel.ai/quic@1", "std@1"],
+        )),
+        ("local/relay_ledger@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/relay_ledger",
+            ),
+            edges: ["hirsel.ai/packet_relay@1", "hirsel.ai/packet_relay_service@1", "std@1"],
+        )),
+        ("local/relay_udp@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/relay_ledger/udp",
+            ),
+            edges: ["hirsel.ai/packet_relay@1", "hirsel.ai/packet_relay_service@1", "hirsel.ai/path_driver@1", "hirsel.ai/quic@1", "local/network_lab@1", "std@1"],
+        )),
+        ("local/stage_observers@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/relay_ledger/stage",
+            ),
+            edges: ["std@1"],
         )),
         ("std@1", LockRow(
             kind: Toolchain,

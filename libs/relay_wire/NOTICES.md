@@ -28,3 +28,5 @@ the MIT or Apache-2.0 license:
 The edwards25519 constants follow RFC 8032, whose code components are available under the
 Revised BSD License described in the
 [IETF Trust Legal Provisions](https://trustee.ietf.org/documents/trust-legal-provisions/).
+
+Relay Ping (type 9) at each RFC 9000 §16 variable-length integer width, with a network-order value and every proper prefix. Protocol facts only.

@@ -392,11 +392,12 @@ pub fn finish(h: Hasher) -> Bytes {
 /// Finalize into a seekable XOF OutputReader without mutating h. Alloc: none.
 pub fn finish_xof(h: Hasher) -> OutputReader noalloc {
     let out = root_output(h)
+    let root_flags = out.flags | FLAG_ROOT
     OutputReader(
         cv: out.cv,
         block_words: out.block_words,
         block_len: out.block_len,
-        flags: out.flags | FLAG_ROOT,
+        flags: root_flags,
         position: 0,
         cached_block: ZERO_BLOCK,
         cached_counter: 0,

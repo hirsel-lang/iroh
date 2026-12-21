@@ -38,9 +38,7 @@ pub type Config: key {
     max_pending_path_opens: u32,
 }
 
-pub type Event: key =
-    AddressAdded(Addr)
-    | AddressRemoved(Addr)
+pub type Event: key = AddressAdded(Addr) | AddressRemoved(Addr)
 
 pub type RoundInitiated: key {
     round: u64,
@@ -56,10 +54,7 @@ pub type ReachOutOutcome: key {
     next_retry_at_ns: Option[u64],
 }
 
-pub type FrameOutcome: key =
-    NoChange
-    | Emitted(Event)
-    | ReachOutHandled(ReachOutOutcome)
+pub type FrameOutcome: key = NoChange | Emitted(Event) | ReachOutHandled(ReachOutOutcome)
 
 pub type PathResponseOutcome: key {
     matched: bool,

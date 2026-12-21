@@ -13,8 +13,15 @@ type Side {
 }
 
 fn side(n: Net, r: Random) -> Side waits {
-    let (sock, addr) = result
-        .unwrap(host.udp_bind(n, std.net.localhost(0), iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu)))
+    let (
+        sock,
+        addr,
+    ) = result
+        .unwrap(host.udp_bind(
+        n,
+        std.net.localhost(0),
+        iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu),
+    ))
     Side(
         e: result.unwrap(iroh.create(r, transfer.ALPN)),
         sock: take sock,
@@ -40,7 +47,10 @@ fn pair(n: Net, clock: Clock, r: Random) -> (Side, Side, quic.ConnectionHandle) 
 }
 
 /// What the provider machine reported: a graceful end with its counts, or its refusal.
-type Served: key = Served(size: u64, sent: u64, early_fin: bool) | Refused(transfer.Refusal) | Unfinished
+type Served: key =
+    Served(size: u64, sent: u64, early_fin: bool)
+    | Refused(transfer.Refusal)
+    | Unfinished
 
 /// Feeds the provider side's events to its machine and pumps it.
 fn serve_round(mut prov: Side, mut p: Option[transfer.Provider]) -> Served {
@@ -145,7 +155,13 @@ fn downloads_complete_between_hirsel_peers(n: Net, clock: Clock, r: Random) wait
 
 /// A hand-driven provider answering a `size`-byte request with `payload` and FIN. Returns
 /// the fetcher's refusal.
-fn bad_provider(n: Net, clock: Clock, r: Random, size: u64, payload: Bytes) -> transfer.FetchError waits {
+fn bad_provider(
+    n: Net,
+    clock: Clock,
+    r: Random,
+    size: u64,
+    payload: Bytes,
+) -> transfer.FetchError waits {
     let (prov0, fetch0, c) = pair(n, clock, r)
     let mut prov = prov0
     let mut fetch = fetch0
@@ -218,7 +234,13 @@ fn the_fetcher_refuses_a_wrong_payload(n: Net, clock: Clock, r: Random) waits {
 /// A hand-driven fetcher writing `request`, with FIN when `fin`, then reading the response
 /// through FIN and closing with code 1. Returns what the provider machine reported, and
 /// the close code the hand-driven side saw if the provider closed first.
-fn bad_fetcher(n: Net, clock: Clock, r: Random, request: Bytes, fin: bool) -> (Served, Option[u64]) waits {
+fn bad_fetcher(
+    n: Net,
+    clock: Clock,
+    r: Random,
+    request: Bytes,
+    fin: bool,
+) -> (Served, Option[u64]) waits {
     let (prov0, fetch0, c) = pair(n, clock, r)
     let mut prov = prov0
     let mut fetch = fetch0
@@ -275,7 +297,10 @@ fn bad_fetcher(n: Net, clock: Clock, r: Random, request: Bytes, fin: bool) -> (S
 @test
 fn the_provider_refuses_requests_it_does_not_serve(n: Net, clock: Clock, r: Random) waits {
     let refused = Some(transfer.REFUSED)
-    assert(bad_fetcher(n, clock, r, b"\x00\x00\x00\x01\x01", false) == (Refused(Unsupported(Upload)), refused))
+    assert(
+        bad_fetcher(n, clock, r, b"\x00\x00\x00\x01\x01", false)
+            == (Refused(Unsupported(Upload)), refused),
+    )
     assert(
         bad_fetcher(n, clock, r, b"\x00\x00\x00\x03\x00\x01\x0a", false)
             == (Refused(Unsupported(Download(Time(10)))), refused),

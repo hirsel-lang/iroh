@@ -4,9 +4,10 @@ A native Hirsel endpoint for applications that know a peer's public key and have
 
 ## Building offline
 
-Pack [QUIC 1.6.0](https://github.com/hirsel-lang/quic/tree/04920fceed397a760b9300f96c0cff878e0a1287) into the same Hirsel package
-store before building this workspace. The endpoint, relay transport, examples and
-tests share its exact root. Use `hirsel test tests/direct --frozen` to exercise the UDP endpoint.
+The `vendor` directory includes [QUIC 1.8.0](https://github.com/hirsel-lang/quic/tree/821f5f675fc40594282d3debf5694b01f60a8fc5) and its locked dependencies.
+The endpoint, relay transport, examples and tests share its exact root. Run
+`hirsel test tests/direct --all --frozen --package-store vendor --grant Clock --grant Random --grant Tasks --grant Net` to exercise the UDP endpoint.
+The multipath and path key packages have independent workspace roots. Select each by directory.
 
 ## Direct connections
 
@@ -26,7 +27,7 @@ Use [relay](libs/relay/README.md) to sign in over a verified WebSocket. The [tra
 
 ## Tests and benchmarks
 
-Use a Hirsel 0.6 development kit with the standard library and workspace support. The [workspace manifest](hirsel.hcfg) lists integrated members. To discover the available test definitions, run `hirsel test --workspace --list`. Run a package with `hirsel test DIR` or select a specific definition with `hirsel test --workspace --exact DEFINITION`. A listing shows coverage available to run. Check executed test bodies and exit status separately.
+Use a Hirsel 0.6 development kit with the standard library and workspace support. The [workspace manifest](hirsel.hdata) lists integrated members. To discover the available test definitions, run `hirsel test --workspace --list --frozen --package-store vendor`. Run a package with `hirsel test DIR --frozen --package-store vendor` or select a specific definition with `hirsel test --workspace --frozen --package-store vendor --exact DEFINITION`. A listing shows coverage available to run. Check executed test bodies and exit status separately.
 
 The [benchmark driver](bench/README.md) uses `n0/iroh-bench/0`. Compare identical upload and download lengths, stream concurrency, crypto, MTU, flow control, CPU allocation and network conditions. Keep cold connection establishment separate from warm transfers. Report receiver-verified bytes, elapsed time and CPU cost together. A local two-endpoint run exercises the driver. Speed comparisons require a separately measured reference endpoint.
 

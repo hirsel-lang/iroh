@@ -154,10 +154,18 @@ fn command_lines_name_ids_addresses_and_size() -> Result[(), ()] {
         fail("RFC 8032 test 1 key")
     }
     assert(args(["id"]) == Ok(Id))
-    assert(args(["provide", "127.0.0.1:0", RFC8032_KEY]) == Ok(Provide(bind: std.net.localhost(0), allow: clone(id))))
+    assert(
+        args(["provide", "127.0.0.1:0", RFC8032_KEY])
+            == Ok(Provide(bind: std.net.localhost(0), allow: clone(id))),
+    )
     assert(
         args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:7000", "1M"])
-            == Ok(Fetch(bind: std.net.localhost(0), provider: id, to: std.net.localhost(7000), size: 1048576)),
+            == Ok(Fetch(
+                bind: std.net.localhost(0),
+                provider: id,
+                to: std.net.localhost(7000),
+                size: 1048576,
+            )),
     )
     assert(args([]) == Error(Missing("mode")))
     assert(args(["id", "x"]) == Error(Extra(1)))
@@ -165,7 +173,8 @@ fn command_lines_name_ids_addresses_and_size() -> Result[(), ()] {
     assert(args(["provide", "127.0.0.1:0", "*"]) == Error(BadId(which: "allowed", why: Length(1))))
     assert(args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:7000"]) == Error(Missing("size")))
     assert(
-        args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:0", "1"]) == Error(ZeroPort("provider")),
+        args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:0", "1"])
+            == Error(ZeroPort("provider")),
     )
     assert(
         args(["fetch", "0.0.0.0:0", RFC8032_KEY, "0.0.0.0:7000", "1"])
@@ -180,7 +189,9 @@ fn command_lines_name_ids_addresses_and_size() -> Result[(), ()] {
         args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:7000", "2G"])
             == Error(BadSize(Above(2147483648))),
     )
-    assert(args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:7000", "1", "x"]) == Error(Extra(5)))
+    assert(
+        args(["fetch", "127.0.0.1:0", RFC8032_KEY, "127.0.0.1:7000", "1", "x"]) == Error(Extra(5)),
+    )
     Ok(())
 }
 

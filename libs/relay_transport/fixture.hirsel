@@ -10,7 +10,7 @@ const CHALLENGE: String = "relay transport!"
 
 /// What a law asks of the running relay.
 type Command: send =
-    /// Send a relay frame to client `i`.
+/// Send a relay frame to client `i`.
     Inject(u64, Bytes)
     /// Forward client `i`'s datagrams as if they came from this ID, and send client `i` the
     /// datagrams addressed to it.

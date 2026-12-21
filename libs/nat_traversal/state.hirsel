@@ -348,7 +348,8 @@ fn purge_expired(mut s: State, now_ns: u64) -> ExpiryCounts {
 
     let mut ci = 0u64
     while ci < list.len(s.sent_challenges) {
-        if int.saturating_add(s.sent_challenges[ci].sent_at_ns, s.config.challenge_ttl_ns) <= now_ns {
+        if int.saturating_add(s.sent_challenges[ci].sent_at_ns, s.config.challenge_ttl_ns)
+            <= now_ns {
             let _ = list.remove(mut s.sent_challenges, ci)
             challenges_expired += 1
         } else {
@@ -361,7 +362,8 @@ fn purge_expired(mut s: State, now_ns: u64) -> ExpiryCounts {
         if int.saturating_add(
             s.paths_to_be_opened[pi].validated_at_ns,
             s.config.pending_path_open_ttl_ns,
-        ) <= now_ns {
+        )
+            <= now_ns {
             let _ = list.remove(mut s.paths_to_be_opened, pi)
             pending_opens_expired += 1
         } else {
@@ -389,7 +391,11 @@ pub fn retry_delay_ns(s: State) -> Option[u64] noalloc {
         return None
     }
     let raw_base = s.config.initial_rtt_ns / 10
-    let base = if raw_base == 0 { 1u64 } else { raw_base }
+    let base = if raw_base == 0 {
+        1u64
+    } else {
+        raw_base
+    }
     let cap = s.config.max_retry_interval_ns
     let exp = order.min(s.attempt, MAX_BACKOFF_EXPONENT)
     let mut interval = order.min(base, cap)
@@ -670,7 +676,10 @@ pub fn handle_reach_out(
         list.clear(mut s.pending_probes)
 
         let rem = s.config.max_probe_attempts - 1
-        list.push(mut s.server_remotes, ServerRemoteEntry(addr: mapped, probe: Active(remaining: rem)))
+        list.push(
+            mut s.server_remotes,
+            ServerRemoteEntry(addr: mapped, probe: Active(remaining: rem)),
+        )
         let _ = enqueue_pending_probe(mut s.pending_probes, mapped)
         if let Some(d) = retry_delay_ns(s) {
             s.next_retry_at_ns = Some(int.saturating_add(now_ns, d))
@@ -759,11 +768,7 @@ pub fn handle_frame(
 }
 
 /// Initiates a new client NAT traversal round, cancelling any previous round.
-pub fn initiate_round(
-    mut s: State,
-    now_ns: u64,
-    ipv6: bool,
-) -> Result[RoundInitiated, NatError] {
+pub fn initiate_round(mut s: State, now_ns: u64, ipv6: bool) -> Result[RoundInitiated, NatError] {
     require_active_negotiated(s)?
     require_role(s, Client)?
     require_admitted(s)?
@@ -803,9 +808,9 @@ pub fn initiate_round(
         list.push(mut probed_addrs, p)
     }
 
-    let mut reach_out_frames: List[multipath.ExtensionFrame] = list.with_capacity(
-        list.len(s.client_locals),
-    )
+    let mut reach_out_frames: List[
+        multipath.ExtensionFrame,
+    ] = list.with_capacity(list.len(s.client_locals))
     for local in s.client_locals {
         list.push(mut reach_out_frames, multipath.ReachOut(round: s.round, addr: local))
     }
@@ -834,10 +839,7 @@ pub fn next_probe_addr(s: State) -> Option[Addr] noalloc {
 }
 
 /// Returns true when an off-path PATH_RESPONSE should carry a client PATH_CHALLENGE.
-pub fn should_send_challenge_with_response(
-    s: State,
-    path_already_validated: bool,
-) -> bool noalloc {
+pub fn should_send_challenge_with_response(s: State, path_already_validated: bool) -> bool noalloc {
     !s.closed
         && is_negotiated(s)
         && s.negotiated.role == Client
@@ -912,7 +914,10 @@ fn queue_retries_inner(mut s: State, now_ns: u64, ipv6: bool) -> u64 {
                     Active(remaining: rem) => {
                         if rem > 0 {
                             s.server_remotes[i].probe = Active(remaining: rem - 1)
-                            if enqueue_pending_probe(mut s.pending_probes, s.server_remotes[i].addr) {
+                            if enqueue_pending_probe(
+                                mut s.pending_probes,
+                                s.server_remotes[i].addr,
+                            ) {
                                 queued += 1
                             }
                         }
@@ -934,11 +939,7 @@ fn queue_retries_inner(mut s: State, now_ns: u64, ipv6: bool) -> u64 {
 }
 
 /// Re-queues probes for all remotes that have not succeeded or exhausted retries.
-pub fn queue_retries(
-    mut s: State,
-    now_ns: u64,
-    ipv6: bool,
-) -> Result[RetryOutcome, NatError] {
+pub fn queue_retries(mut s: State, now_ns: u64, ipv6: bool) -> Result[RetryOutcome, NatError] {
     require_active_negotiated(s)?
     require_admitted(s)?
     check_monotonic_time(s, now_ns)?
@@ -990,11 +991,7 @@ pub fn next_timeout_ns(s: State) -> Option[u64] noalloc {
 }
 
 /// Advances expiry timers and triggers retry queueing when the retry deadline is reached.
-pub fn on_timeout(
-    mut s: State,
-    now_ns: u64,
-    ipv6: bool,
-) -> Result[TimeoutOutcome, NatError] {
+pub fn on_timeout(mut s: State, now_ns: u64, ipv6: bool) -> Result[TimeoutOutcome, NatError] {
     require_active_negotiated(s)?
     require_admitted(s)?
     check_monotonic_time(s, now_ns)?
@@ -1118,10 +1115,7 @@ pub fn handle_path_response(
 }
 
 /// Pops the next non-expired validated path to open (Client only).
-pub fn pop_pending_path_open(
-    mut s: State,
-    now_ns: u64,
-) -> Result[Option[FourTuple], NatError] {
+pub fn pop_pending_path_open(mut s: State, now_ns: u64) -> Result[Option[FourTuple], NatError] {
     require_active_negotiated(s)?
     require_role(s, Client)?
     require_admitted(s)?
@@ -1136,11 +1130,7 @@ pub fn pop_pending_path_open(
 }
 
 /// Re-queues a path at the front of the pending-open queue after a temporary open failure (Client only).
-pub fn push_pending_path_open(
-    mut s: State,
-    now_ns: u64,
-    path: FourTuple,
-) -> Result[(), NatError] {
+pub fn push_pending_path_open(mut s: State, now_ns: u64, path: FourTuple) -> Result[(), NatError] {
     require_active_negotiated(s)?
     require_role(s, Client)?
     require_admitted(s)?

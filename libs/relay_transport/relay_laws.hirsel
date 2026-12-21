@@ -100,7 +100,13 @@ fn step(
 
 /// Run the echo between two relayed endpoints, the relay clearing ECN bits when `bleach`.
 /// Returns what the relay saw from each and the reply.
-fn relayed_echo(n: Net, c: Clock, r: Random, tasks: Tasks, bleach: bool) -> (List[Seen], Bytes) waits {
+fn relayed_echo(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    bleach: bool,
+) -> (List[Seen], Bytes) waits {
     let hub = start_relay(n, c, tasks, 2, 20000)
     if bleach {
         command(hub, Bleach)
@@ -435,7 +441,9 @@ fn keepalive_notices_a_silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks) w
     let deadline = host.mono_ns(c) + 3 * SECOND
     let mut failed: Option[relay_transport.Error] = None
     while host.mono_ns(c) < deadline {
-        if let Error(take e) = relay_transport.drive(mut a.t, mut a.e, c, mut a.events, host.mono_ns(c) + MS) {
+        if let Error(
+            take e,
+        ) = relay_transport.drive(mut a.t, mut a.e, c, mut a.events, host.mono_ns(c) + MS) {
             failed = Some(take e)
             break
         }
@@ -490,7 +498,14 @@ fn dead_relay_leaves_direct_udp_working(n: Net, c: Clock, r: Random, tasks: Task
     let mut faults = 0u64
     let deadline = host.mono_ns(c) + 10 * SECOND
     while host.mono_ns(c) < deadline {
-        match relay_transport.drive_udp(mut a.t, mut a.e, c, mut a_udp, mut a.events, host.mono_ns(c) + MS) {
+        match relay_transport.drive_udp(
+            mut a.t,
+            mut a.e,
+            c,
+            mut a_udp,
+            mut a.events,
+            host.mono_ns(c) + MS,
+        ) {
             Ok(()) => {},
             Error(Relay(_)) => {
                 faults += 1

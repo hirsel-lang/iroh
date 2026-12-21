@@ -25,7 +25,8 @@ pkg_v1.Package(
         ],
         root_limit: Some(67108864),
         grants: [
-            Net(Loopback),
+            Net(Listen(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+            Net(Connect(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
             Net(Tls("127.0.0.1 0-65535 Roots=sha256:53906a94010232965ca60d2a9d442f91dd1e70eab302bc5099f527e0db425d85")),
             Clock,
             Tasks,

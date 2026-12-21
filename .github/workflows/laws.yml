@@ -1,0 +1,78 @@
+name: Package laws
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '18 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
+    with:
+      paths: |-
+        bench
+        examples/peer
+        examples/transfer
+        iroh
+        libs/blake3
+        libs/exchange
+        libs/nat_traversal
+        libs/packet_relay/service
+        libs/path_driver
+        libs/paths
+        libs/relay
+        libs/relay_transport
+        libs/relay_wire
+        tests/direct
+        tests/network_lab
+        tests/relay_ledger/udp
+        libs/multipath
+        libs/path_keys
+      package-store: vendor
+      tests: |-
+        bench --grant Clock --grant Random --grant Tasks --grant Net
+        examples/peer
+        examples/transfer --grant Random --grant Clock --grant Net
+        iroh --grant Random --grant Clock --grant Net
+        libs/blake3
+        libs/exchange
+        libs/nat_traversal
+        libs/packet_relay/service --grant Fs --grant Tasks
+        libs/path_driver --grant Clock --grant Net
+        libs/paths
+        libs/relay --grant Clock --grant Tasks --grant Net
+        libs/relay_transport --grant Random --grant Clock --grant Tasks --grant Net
+        libs/relay_wire
+        tests/direct --grant Clock --grant Random --grant Tasks --grant Net
+        tests/network_lab --grant Clock --grant Random --grant Net
+        tests/relay_ledger/udp --grant Fs --grant Clock --grant Random --grant Stdout --grant Net
+        libs/multipath
+        libs/path_keys
+      required: |-
+        hirsel.ai/relay_wire@1/laws/rfc9000_relay_varint_widths
+        hirsel.ai/blake3@1/laws/official_hash_vectors
+        hirsel.ai/blake3@1/laws/official_keyed_hash_vectors
+        hirsel.ai/blake3@1/laws/official_derive_key_vectors
+      floors: '{"bench --grant Clock --grant Random --grant Tasks --grant Net":14,"examples/peer":8,"examples/transfer --grant Random --grant Clock --grant Net":13,"iroh --grant Random --grant Clock --grant Net":22,"libs/blake3":12,"libs/exchange":10,"libs/nat_traversal":13,"libs/packet_relay/service --grant Fs --grant Tasks":14,"libs/path_driver --grant Clock --grant Net":2,"libs/paths":26,"libs/relay --grant Clock --grant Tasks --grant Net":12,"libs/relay_transport --grant Random --grant Clock --grant Tasks --grant Net":21,"libs/relay_wire":19,"tests/direct --grant Clock --grant Random --grant Tasks --grant Net":10,"tests/network_lab --grant Clock --grant Random --grant Net":61,"tests/relay_ledger/udp --grant Fs --grant Clock --grant Random --grant Stdout --grant Net":1,"libs/multipath":16,"libs/path_keys":6}'
+      corpus: |-
+        libs/blake3 --exact hirsel.ai/blake3@1/laws/official_hash_vectors
+        libs/blake3 --exact hirsel.ai/blake3@1/laws/official_keyed_hash_vectors
+        libs/blake3 --exact hirsel.ai/blake3@1/laws/official_derive_key_vectors
+        libs/relay_wire --exact hirsel.ai/relay_wire@1/laws/rfc9000_relay_varint_widths
+      corpus-required: |-
+        hirsel.ai/relay_wire@1/laws/rfc9000_relay_varint_widths
+        hirsel.ai/blake3@1/laws/official_hash_vectors
+        hirsel.ai/blake3@1/laws/official_keyed_hash_vectors
+        hirsel.ai/blake3@1/laws/official_derive_key_vectors
+      corpus-floors: '{"libs/relay_wire --exact hirsel.ai/relay_wire@1/laws/rfc9000_relay_varint_widths":1,"libs/blake3 --exact hirsel.ai/blake3@1/laws/official_hash_vectors":1,"libs/blake3 --exact hirsel.ai/blake3@1/laws/official_keyed_hash_vectors":1,"libs/blake3 --exact hirsel.ai/blake3@1/laws/official_derive_key_vectors":1}'

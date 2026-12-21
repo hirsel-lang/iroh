@@ -78,11 +78,9 @@ fn wrong_content_refused() -> Result[(), ()] {
     data[1234] = 0
     let mut i = exchange.incoming(4096)
     assert(exchange.accept(mut i, 1, list.slice(data, 0, 1000)) == Ok(()))
-    let Error(WrongContent(offset: offset, found: found)) = exchange.accept(
-        mut i,
-        2,
-        list.slice(data, 1000, 4096),
-    ) else {
+    let Error(
+        WrongContent(offset: offset, found: found),
+    ) = exchange.accept(mut i, 2, list.slice(data, 1000, 4096)) else {
         fail("a zero byte passed verification")
     }
     assert(offset == 1234)

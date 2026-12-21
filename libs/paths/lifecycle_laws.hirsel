@@ -80,7 +80,11 @@ fn has_any_multipath_action(actions: List[paths.Action], conn: paths.ConnId) -> 
     false
 }
 
-fn has_open_path(actions: List[paths.Action], conn: paths.ConnId, target: paths.NetworkPath) -> bool {
+fn has_open_path(
+    actions: List[paths.Action],
+    conn: paths.ConnId,
+    target: paths.NetworkPath,
+) -> bool {
     for a in actions {
         if let OpenPath(conn: c, path: p, ..) = a {
             if c == conn && p == target {
@@ -123,7 +127,11 @@ fn has_set_status(
     false
 }
 
-fn has_close_conn(actions: List[paths.Action], conn: paths.ConnId, reason: paths.CloseConnReason) -> bool {
+fn has_close_conn(
+    actions: List[paths.Action],
+    conn: paths.ConnId,
+    reason: paths.CloseConnReason,
+) -> bool {
     for a in actions {
         if let CloseConnection(conn: c, reason: r) = a {
             if c == conn && r == reason {
@@ -157,7 +165,8 @@ fn privacy_before_grants_blocks_candidate_disclosure() -> Result[(), ()] {
     // Pending connection over relay must NOT advertise local direct addresses or holepunch.
     let c1 = paths.conn_id(1)
     let rpath = paths.relay_path("https://relay.test")
-    let acts_add = result.unwrap(paths.step(
+    let acts_add = result
+        .unwrap(paths.step(
         mut mgr,
         2 * paths.SEC_NS,
         ConnectionAdded(
@@ -178,7 +187,8 @@ fn privacy_before_grants_blocks_candidate_disclosure() -> Result[(), ()] {
     let mut locals2: List[Addr] = list.new()
     list.push(mut locals2, loc1)
     list.push(mut locals2, loc2)
-    let acts_chg = result.unwrap(paths.step(
+    let acts_chg = result
+        .unwrap(paths.step(
         mut mgr,
         3 * paths.SEC_NS,
         NetworkReplug(is_major: true, new_local_addrs: Some(locals2)),
@@ -188,25 +198,24 @@ fn privacy_before_grants_blocks_candidate_disclosure() -> Result[(), ()] {
     assert(list.len(paths.advertised_candidates(mgr, c1)) == 0)
 
     // Denied connection closes immediately with zero candidates ever advertised.
-    let acts_deny = result.unwrap(paths.step(
-        mut mgr,
-        4 * paths.SEC_NS,
-        AdmissionDecided(conn: c1, decision: Deny),
-    ))
+    let acts_deny = result
+        .unwrap(paths.step(mut mgr, 4 * paths.SEC_NS, AdmissionDecided(conn: c1, decision: Deny)))
     assert(!has_advertise(acts_deny, c1))
     assert(!has_holepunch(acts_deny, c1))
     assert(has_close_conn(acts_deny, c1, AdmissionDenied))
     assert(list.len(paths.advertised_candidates(mgr, c1)) == 0)
 
     // Double decision refuses explicitly.
-    if let Error(AdmissionAlreadyDecided(_)) =
-        paths.step(mut mgr, 5 * paths.SEC_NS, AdmissionDecided(conn: c1, decision: Allow)) {} else {
+    if let Error(
+        AdmissionAlreadyDecided(_),
+    ) = paths.step(mut mgr, 5 * paths.SEC_NS, AdmissionDecided(conn: c1, decision: Allow)) {} else {
         fail("expected AdmissionAlreadyDecided")
     }
 
     // Second pending connection that IS granted advertises both local candidates and starts holepunching.
     let c2 = paths.conn_id(2)
-    let acts_p2 = result.unwrap(paths.step(
+    let acts_p2 = result
+        .unwrap(paths.step(
         mut mgr,
         6 * paths.SEC_NS,
         ConnectionAdded(
@@ -221,11 +230,8 @@ fn privacy_before_grants_blocks_candidate_disclosure() -> Result[(), ()] {
     assert(!has_advertise(acts_p2, c2))
     assert(!has_holepunch(acts_p2, c2))
 
-    let acts_allow = result.unwrap(paths.step(
-        mut mgr,
-        7 * paths.SEC_NS,
-        AdmissionDecided(conn: c2, decision: Allow),
-    ))
+    let acts_allow = result
+        .unwrap(paths.step(mut mgr, 7 * paths.SEC_NS, AdmissionDecided(conn: c2, decision: Allow)))
     assert(has_advertise_addr(acts_allow, c2, loc1))
     assert(has_advertise_addr(acts_allow, c2, loc2))
     assert(has_holepunch(acts_allow, c2))
@@ -242,7 +248,8 @@ fn fixed_path_mode_stays_single_path_and_survives_via_peer_activity() -> Result[
 
     let c1 = paths.conn_id(1)
     let rpath = paths.relay_path("https://relay.test")
-    let acts = result.unwrap(paths.step(
+    let acts = result
+        .unwrap(paths.step(
         mut mgr,
         0,
         ConnectionAdded(
@@ -258,7 +265,9 @@ fn fixed_path_mode_stays_single_path_and_survives_via_peer_activity() -> Result[
     assert(paths.path0_kind(mgr, c1) == Some(Relay))
     assert(!has_any_multipath_action(acts, c1))
 
-    if let Error(MultipathNotNegotiated(_)) = paths.step(
+    if let Error(
+        MultipathNotNegotiated(_),
+    ) = paths.step(
         mut mgr,
         1 * paths.SEC_NS,
         PathOpening(conn: c1, path_id: PathId(1), path: paths.ip_path(a4(2, 4433))),
@@ -268,7 +277,8 @@ fn fixed_path_mode_stays_single_path_and_survives_via_peer_activity() -> Result[
 
     for tick in 1u64 .. 14 {
         let t = tick * 5 * paths.SEC_NS
-        let _ = result.unwrap(paths.step(
+        let _ = result
+            .unwrap(paths.step(
             mut mgr,
             t,
             PathActivity(conn: c1, path_id: PathId(0), bytes_rx: 32, bytes_tx: 32),
@@ -293,7 +303,8 @@ fn client_only_opens_and_redundant_ip_closes() -> Result[(), ()] {
     let d1 = paths.ip_path(a4(1, 5000))
     let d2 = paths.ip_path(a4(2, 5001))
 
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr_srv,
         0,
         ConnectionAdded(
@@ -305,12 +316,14 @@ fn client_only_opens_and_redundant_ip_closes() -> Result[(), ()] {
             admission: Granted,
         ),
     ))
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr_srv,
         1 * paths.SEC_NS,
         PathValidated(conn: cs, path_id: PathId(1), path: clone(d1), rtt_ns: 40 * paths.MS_NS),
     ))
-    let srv_acts = result.unwrap(paths.step(
+    let srv_acts = result
+        .unwrap(paths.step(
         mut mgr_srv,
         2 * paths.SEC_NS,
         PathValidated(conn: cs, path_id: PathId(2), path: clone(d2), rtt_ns: 15 * paths.MS_NS),
@@ -324,7 +337,8 @@ fn client_only_opens_and_redundant_ip_closes() -> Result[(), ()] {
     let mut mgr_cli = result.unwrap(paths.new(paths.default_config()))
     let cc = paths.conn_id(10)
     let custom = paths.custom_path(7, b"mesh-peer-1")
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr_cli,
         0,
         ConnectionAdded(
@@ -336,18 +350,21 @@ fn client_only_opens_and_redundant_ip_closes() -> Result[(), ()] {
             admission: Granted,
         ),
     ))
-    let custom_acts = result.unwrap(paths.step(
+    let custom_acts = result
+        .unwrap(paths.step(
         mut mgr_cli,
         1 * paths.SEC_NS,
         PathValidated(conn: cc, path_id: PathId(1), path: clone(custom), rtt_ns: 50 * paths.MS_NS),
     ))
     assert(has_set_status(custom_acts, cc, PathId(0), Backup))
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr_cli,
         2 * paths.SEC_NS,
         PathValidated(conn: cc, path_id: PathId(2), path: clone(d1), rtt_ns: 35 * paths.MS_NS),
     ))
-    let cli_acts = result.unwrap(paths.step(
+    let cli_acts = result
+        .unwrap(paths.step(
         mut mgr_cli,
         3 * paths.SEC_NS,
         PathValidated(conn: cc, path_id: PathId(3), path: clone(d2), rtt_ns: 12 * paths.MS_NS),
@@ -376,7 +393,8 @@ fn path_validation_timeout_and_open_path_retry() -> Result[(), ()] {
     let d1 = paths.ip_path(a4(5, 5000))
     let d2 = paths.ip_path(a4(6, 5001))
 
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         0,
         ConnectionAdded(
@@ -388,7 +406,8 @@ fn path_validation_timeout_and_open_path_retry() -> Result[(), ()] {
             admission: Granted,
         ),
     ))
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         100 * paths.MS_NS,
         PathOpening(conn: c1, path_id: PathId(1), path: clone(d1)),
@@ -402,7 +421,8 @@ fn path_validation_timeout_and_open_path_retry() -> Result[(), ()] {
     assert(has_close_path(at_exp, c1, PathId(1), ValidationTimeout))
     assert(paths.selected_path(mgr) == Some(clone(rpath)))
 
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         3000 * paths.MS_NS,
         PathOpenFailed(conn: c1, path: clone(d2), error: RemoteCidsExhausted),
@@ -421,7 +441,8 @@ fn holepunch_coordination_throttling_and_upgrade_check() -> Result[(), ()] {
     let c5 = paths.conn_id(5)
     let c2 = paths.conn_id(2)
 
-    let a_first = result.unwrap(paths.step(
+    let a_first = result
+        .unwrap(paths.step(
         mut mgr,
         1 * paths.SEC_NS,
         ConnectionAdded(
@@ -434,13 +455,15 @@ fn holepunch_coordination_throttling_and_upgrade_check() -> Result[(), ()] {
         ),
     ))
     assert(has_holepunch(a_first, c5))
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         1 * paths.SEC_NS,
         HolepunchResult(conn: c5, outcome: Started(remote_addrs: list.new())),
     ))
 
-    let a_second = result.unwrap(paths.step(
+    let a_second = result
+        .unwrap(paths.step(
         mut mgr,
         2 * paths.SEC_NS,
         ConnectionAdded(
@@ -459,7 +482,8 @@ fn holepunch_coordination_throttling_and_upgrade_check() -> Result[(), ()] {
     assert(has_holepunch(a_sched, c2))
     assert(!has_holepunch(a_sched, c5))
 
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         6 * paths.SEC_NS,
         HolepunchResult(conn: c2, outcome: Retryable(NotEnoughAddresses)),
@@ -467,28 +491,51 @@ fn holepunch_coordination_throttling_and_upgrade_check() -> Result[(), ()] {
     let a_retry = result.unwrap(paths.on_timer(mut mgr, 6 * paths.SEC_NS + 100 * paths.MS_NS))
     assert(has_holepunch(a_retry, c2))
 
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         6 * paths.SEC_NS + 100 * paths.MS_NS,
         HolepunchResult(conn: c2, outcome: Started(remote_addrs: list.new())),
     ))
     let slow_ip = paths.ip_path(a4(8, 5000))
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         7 * paths.SEC_NS,
         PathValidated(conn: c2, path_id: PathId(1), path: clone(slow_ip), rtt_ns: 25 * paths.MS_NS),
     ))
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         7 * paths.SEC_NS,
         PathValidated(conn: c5, path_id: PathId(1), path: clone(slow_ip), rtt_ns: 25 * paths.MS_NS),
     ))
     for s in 1u64 .. 6 {
         let t = (7 + s * 10) * paths.SEC_NS
-        let _ = result.unwrap(paths.step(mut mgr, t, PathActivity(conn: c2, path_id: PathId(0), bytes_rx: 10, bytes_tx: 10)))
-        let _ = result.unwrap(paths.step(mut mgr, t, PathActivity(conn: c2, path_id: PathId(1), bytes_rx: 10, bytes_tx: 10)))
-        let _ = result.unwrap(paths.step(mut mgr, t, PathActivity(conn: c5, path_id: PathId(0), bytes_rx: 10, bytes_tx: 10)))
-        let _ = result.unwrap(paths.step(mut mgr, t, PathActivity(conn: c5, path_id: PathId(1), bytes_rx: 10, bytes_tx: 10)))
+        let _ = result
+            .unwrap(paths.step(
+            mut mgr,
+            t,
+            PathActivity(conn: c2, path_id: PathId(0), bytes_rx: 10, bytes_tx: 10),
+        ))
+        let _ = result
+            .unwrap(paths.step(
+            mut mgr,
+            t,
+            PathActivity(conn: c2, path_id: PathId(1), bytes_rx: 10, bytes_tx: 10),
+        ))
+        let _ = result
+            .unwrap(paths.step(
+            mut mgr,
+            t,
+            PathActivity(conn: c5, path_id: PathId(0), bytes_rx: 10, bytes_tx: 10),
+        ))
+        let _ = result
+            .unwrap(paths.step(
+            mut mgr,
+            t,
+            PathActivity(conn: c5, path_id: PathId(1), bytes_rx: 10, bytes_tx: 10),
+        ))
     }
     let a_upg = result.unwrap(paths.on_timer(mut mgr, 61 * paths.SEC_NS))
     assert(has_holepunch(a_upg, c2))
@@ -518,11 +565,14 @@ fn bounds_monotonic_clock_and_policy_switch() -> Result[(), ()] {
         assert(t.remote != Ip(own))
     }
 
-    if let Error(TimeWentBackwards(prev_ns: 1000, now_ns: 999)) = paths.on_timer(mut mgr, 999) {} else {
+    if let Error(
+        TimeWentBackwards(prev_ns: 1000, now_ns: 999),
+    ) = paths.on_timer(mut mgr, 999) {} else {
         fail("expected TimeWentBackwards")
     }
 
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         2000,
         ConnectionAdded(
@@ -534,17 +584,38 @@ fn bounds_monotonic_clock_and_policy_switch() -> Result[(), ()] {
             admission: Granted,
         ),
     ))
-    let _ = result.unwrap(paths.step(mut mgr, 3000, PathOpening(conn: c1, path_id: PathId(1), path: paths.ip_path(a4(2, 5000)))))
-    let _ = result.unwrap(paths.step(mut mgr, 3000, PathOpening(conn: c1, path_id: PathId(2), path: paths.ip_path(a4(3, 5001)))))
-    if let Error(PathLimitExceeded(_, 3)) =
-        paths.step(mut mgr, 3000, PathOpening(conn: c1, path_id: PathId(3), path: paths.ip_path(a4(4, 5002)))) {} else {
+    let _ = result
+        .unwrap(paths.step(
+        mut mgr,
+        3000,
+        PathOpening(conn: c1, path_id: PathId(1), path: paths.ip_path(a4(2, 5000))),
+    ))
+    let _ = result
+        .unwrap(paths.step(
+        mut mgr,
+        3000,
+        PathOpening(conn: c1, path_id: PathId(2), path: paths.ip_path(a4(3, 5001))),
+    ))
+    if let Error(
+        PathLimitExceeded(_, 3),
+    ) = paths.step(
+        mut mgr,
+        3000,
+        PathOpening(conn: c1, path_id: PathId(3), path: paths.ip_path(a4(4, 5002))),
+    ) {} else {
         fail("expected PathLimitExceeded(_, 3)")
     }
 
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         4000,
-        PathValidated(conn: c1, path_id: PathId(1), path: paths.ip_path(peer1), rtt_ns: 12 * paths.MS_NS),
+        PathValidated(
+            conn: c1,
+            path_id: PathId(1),
+            path: paths.ip_path(peer1),
+            rtt_ns: 12 * paths.MS_NS,
+        ),
     ))
     assert(paths.selected_path(mgr) == Some(paths.ip_path(peer1)))
     let mut pol = paths.default_policy()
@@ -559,8 +630,9 @@ fn bounds_monotonic_clock_and_policy_switch() -> Result[(), ()] {
     for i in 0u64 .. 33 {
         list.push(mut too_many, a6(int.narrow(i + 1), 6000))
     }
-    if let Error(LocalCandidateLimitExceeded(32)) =
-        paths.step(mut mgr, 6000, LocalAddrsChanged(addrs: too_many)) {} else {
+    if let Error(
+        LocalCandidateLimitExceeded(32),
+    ) = paths.step(mut mgr, 6000, LocalAddrsChanged(addrs: too_many)) {} else {
         fail("expected LocalCandidateLimitExceeded(32)")
     }
     Ok(())
@@ -579,7 +651,8 @@ fn direct_first_opens_known_relay_backup_and_remote_status_and_close_idle() -> R
     list.push(mut known, Relay(url: "https://relay.test"))
     let _ = result.unwrap(paths.step(mut mgr, 0, RemoteCandidatesAdded(addrs: known, source: App)))
 
-    let open_acts = result.unwrap(paths.step(
+    let open_acts = result
+        .unwrap(paths.step(
         mut mgr,
         1 * paths.SEC_NS,
         ConnectionAdded(
@@ -594,14 +667,16 @@ fn direct_first_opens_known_relay_backup_and_remote_status_and_close_idle() -> R
     assert(has_open_path(open_acts, c1, rpath))
 
     // New remote NAT candidate triggers holepunching immediately even inside 5s throttle window.
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         1 * paths.SEC_NS,
         HolepunchResult(conn: c1, outcome: Started(remote_addrs: list.new())),
     ))
     let mut r_nat: List[Addr] = list.new()
     list.push(mut r_nat, a4(99, 6000))
-    let nat_acts = result.unwrap(paths.step(
+    let nat_acts = result
+        .unwrap(paths.step(
         mut mgr,
         2 * paths.SEC_NS,
         RemoteNatCandidatesObserved(conn: c1, addrs: r_nat),
@@ -613,13 +688,19 @@ fn direct_first_opens_known_relay_backup_and_remote_status_and_close_idle() -> R
     for i in 0u64 .. 33 {
         list.push(mut nat33, a6(int.narrow(i + 1), 7000))
     }
-    if let Error(RemoteNatCandidateLimitExceeded(_, 32)) =
-        paths.step(mut mgr, 2 * paths.SEC_NS, RemoteNatCandidatesObserved(conn: c1, addrs: nat33)) {} else {
+    if let Error(
+        RemoteNatCandidateLimitExceeded(_, 32),
+    ) = paths.step(
+        mut mgr,
+        2 * paths.SEC_NS,
+        RemoteNatCandidatesObserved(conn: c1, addrs: nat33),
+    ) {} else {
         fail("expected RemoteNatCandidateLimitExceeded(_, 32)")
     }
 
     // Peer marking current path Backup causes immediate switch to peer-Available path.
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut mgr,
         3 * paths.SEC_NS,
         PathValidated(conn: c1, path_id: PathId(1), path: clone(d2), rtt_ns: 30 * paths.MS_NS),
@@ -627,7 +708,8 @@ fn direct_first_opens_known_relay_backup_and_remote_status_and_close_idle() -> R
     // Keep server-like second test on server side so both d1 and d2 remain open when remote status flips.
     let mut srv = result.unwrap(paths.new(paths.default_config()))
     let cs = paths.conn_id(1)
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut srv,
         0,
         ConnectionAdded(
@@ -639,13 +721,15 @@ fn direct_first_opens_known_relay_backup_and_remote_status_and_close_idle() -> R
             admission: Granted,
         ),
     ))
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut srv,
         1 * paths.SEC_NS,
         PathValidated(conn: cs, path_id: PathId(1), path: clone(d2), rtt_ns: 30 * paths.MS_NS),
     ))
     assert(paths.selected_path(srv) == Some(clone(d1)))
-    let _ = result.unwrap(paths.step(
+    let _ = result
+        .unwrap(paths.step(
         mut srv,
         2 * paths.SEC_NS,
         PathStatusObserved(conn: cs, path_id: PathId(0), remote_status: Backup),

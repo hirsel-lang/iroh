@@ -391,7 +391,8 @@ fn one_stream_moves_between_explicit_routes(r: Random) {
     }
     carry_stream(mut d, c, s, id, true, pattern(7, ROUND))
     run_for(mut d, 40, 50 * MS)
-    if path_state(iroh.paths(d.client, c), 1) != None || path_state(iroh.paths(d.server, s), 1) != None {
+    if path_state(iroh.paths(d.client, c), 1) != None
+        || path_state(iroh.paths(d.server, s), 1) != None {
         fail("an abandoned path outlived its drain")
     }
     carry_stream(mut d, c, s, id, false, pattern(8, ROUND))

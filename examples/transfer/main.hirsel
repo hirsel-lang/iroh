@@ -140,7 +140,12 @@ fn drain(mut e: iroh.Endpoint, clock: Clock, mut socket: UdpSocket, err: Stderr)
 }
 
 /// Checks that the transport admitted `c` for `peer` on this protocol.
-fn admitted_as(e: iroh.Endpoint, c: quic.ConnectionHandle, alpn: String, peer: Bytes) -> Result[(), Failure] {
+fn admitted_as(
+    e: iroh.Endpoint,
+    c: quic.ConnectionHandle,
+    alpn: String,
+    peer: Bytes,
+) -> Result[(), Failure] {
     if alpn != transfer.ALPN {
         return Error(Failure("the transport admitted ALPN \(alpn)"))
     }
@@ -199,8 +204,7 @@ fn provide(
                     Ok(true) => {
                         let ms = (host.mono_ns(clock) - started) / 1000000
                         say(
-                            err,
-                            "uploaded \(transfer.provider_sent(p)) bytes in \(ms) ms; the fetcher closed with code 1",
+                            err, "uploaded \(transfer.provider_sent(p)) bytes in \(ms) ms; the fetcher closed with code 1",
                         )
                         return Ok(())
                     },

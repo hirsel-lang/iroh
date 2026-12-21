@@ -130,7 +130,7 @@ pub fn frame_type_of(code: u64) -> Option[FrameType] noalloc {
 }
 
 pub type WireError: key =
-    /// The message ends inside its frame type, or is empty.
+/// The message ends inside its frame type, or is empty.
     TypeTruncated
     /// A frame type no version defines, with its decoded value.
     | UnknownFrameType(u64)
@@ -168,7 +168,7 @@ pub type Batch: key {
 
 /// A frame a relay sends to a client. Offsets index the decoded message.
 pub type RelayMsg: key =
-    /// Datagrams from the endpoint whose id is at `src`.
+/// Datagrams from the endpoint whose id is at `src`.
     Datagrams(src: u64, batch: Batch)
     /// The endpoint whose id is at `id` disconnected after sending to this client.
     | EndpointGone(id: u64)
@@ -184,7 +184,7 @@ pub type RelayMsg: key =
 
 /// A frame a client sends to a relay. Offsets index the decoded message.
 pub type ClientMsg: key =
-    /// Datagrams for the endpoint whose id is at `dst`.
+/// Datagrams for the endpoint whose id is at `dst`.
     Datagrams(dst: u64, batch: Batch)
     | Ping(u64)
     | Pong(u64)

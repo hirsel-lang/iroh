@@ -44,7 +44,12 @@ type Tap {
 }
 
 fn loopback_udp(n: Net) -> (UdpSocket, Addr) waits {
-    result.unwrap(host.udp_bind(n, std.net.localhost(0), iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu)))
+    result
+        .unwrap(host.udp_bind(
+        n,
+        std.net.localhost(0),
+        iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu),
+    ))
 }
 
 /// Forward what one side of the tap has queued to the other end, until it has nothing.
@@ -149,7 +154,8 @@ type Duet {
 }
 
 fn duet(n: Net, c: Clock, r: Random, hub: Fixture, profile: path_driver.Profile) -> Duet waits {
-    if !path_driver.allows_carrier(profile, Transit) || !path_driver.allows_carrier(profile, Direct) {
+    if !path_driver.allows_carrier(profile, Transit)
+        || !path_driver.allows_carrier(profile, Direct) {
         fail("relay migration requires both carriers")
     }
     protocol_duet(n, c, r, hub, iroh.ECHO_ALPN)
@@ -280,12 +286,16 @@ fn read_leg(mut d: Duet) {
 
 fn drive_paths(mut d: Duet, c: Clock) waits {
     let until_a = host.mono_ns(c) + SLACK
-    if let Error(_) = relay_transport.drive_udp(mut d.a.t, mut d.a.e, c, mut d.a_udp, mut d.a.events, until_a) {
+    if let Error(
+        _,
+    ) = relay_transport.drive_udp(mut d.a.t, mut d.a.e, c, mut d.a_udp, mut d.a.events, until_a) {
         fail("the dialer's combined drive failed")
     }
     hop(mut d.tap, c, true)
     let until_b = host.mono_ns(c) + SLACK
-    if let Error(_) = relay_transport.drive_udp(mut d.b.t, mut d.b.e, c, mut d.b_udp, mut d.b.events, until_b) {
+    if let Error(
+        _,
+    ) = relay_transport.drive_udp(mut d.b.t, mut d.b.e, c, mut d.b_udp, mut d.b.events, until_b) {
         fail("the listener's combined drive failed")
     }
     hop(mut d.tap, c, false)
@@ -356,7 +366,9 @@ fn cut_bites(d: Duet) -> bool {
 
 fn relayed_to(t: relay_transport.Transport, route: Option[Addr], peer: Bytes) -> bool {
     match route {
-        Some(a) => relay_transport.relayed(t, a) && relay_transport.peer_at(t, a) == Some(clone(peer)),
+        Some(
+            a,
+        ) => relay_transport.relayed(t, a) && relay_transport.peer_at(t, a) == Some(clone(peer)),
         None => false,
     }
 }
@@ -460,7 +472,10 @@ fn leg_breach(d: Duet, via: Via, before: Marks) -> Option[Breach] {
 /// One connection admitted once at each end, never closed, one stream opened by the
 /// dialer and seen once under the same ID by the listener, and exactly the bytes written.
 fn continuity_breach(d: Duet) -> Option[Breach] {
-    if d.connected_a != 1 || d.connected_b != 1 || iroh.connections(d.a.e) != 1 || iroh.connections(d.b.e) != 1 {
+    if d.connected_a != 1
+        || d.connected_b != 1
+        || iroh.connections(d.a.e) != 1
+        || iroh.connections(d.b.e) != 1 {
         return Some(Redialed)
     }
     if d.ended != 0 {
@@ -473,7 +488,8 @@ fn continuity_breach(d: Duet) -> Option[Breach] {
     if d.accepted != Some(h) || id != d.opened_a[0] {
         return Some(Reopened)
     }
-    if iroh.peer(d.a.e, d.conn) != Some(iroh.id(d.b.e)) || iroh.peer(d.b.e, h) != Some(iroh.id(d.a.e)) {
+    if iroh.peer(d.a.e, d.conn) != Some(iroh.id(d.b.e))
+        || iroh.peer(d.b.e, h) != Some(iroh.id(d.a.e)) {
         return Some(WrongPeer)
     }
     if d.got != list.slice(d.data, 0, list.len(d.got)) {
@@ -556,7 +572,12 @@ fn carry_leg(mut d: Duet, c: Clock, done: fn(Duet) -> bool) -> Marks waits {
 /// word-index content written, the tap's byte count on the direct path, the relay counts at
 /// each end and the relay's own count of what it forwarded.
 @test
-fn one_stream_moves_between_relay_and_direct_paths(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn one_stream_moves_between_relay_and_direct_paths(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
     let hub = start_relay(n, c, tasks, 2, 120000)
     let mut d = duet(n, c, r, hub, Either)
     connect_duet(mut d, c)
@@ -607,8 +628,16 @@ fn one_stream_moves_between_relay_and_direct_paths(n: Net, c: Clock, r: Random, 
     for s in seen {
         assert(s.trouble == None && s.unknown_dst == 0)
     }
-    assert(b_in <= seen[0].forwarded && seen[0].forwarded <= seen[0].datagrams && seen[0].datagrams <= a_out)
-    assert(a_in <= seen[1].forwarded && seen[1].forwarded <= seen[1].datagrams && seen[1].datagrams <= b_out)
+    assert(
+        b_in <= seen[0].forwarded
+            && seen[0].forwarded <= seen[0].datagrams
+            && seen[0].datagrams <= a_out,
+    )
+    assert(
+        a_in <= seen[1].forwarded
+            && seen[1].forwarded <= seen[1].datagrams
+            && seen[1].datagrams <= b_out,
+    )
 }
 
 /// bug: The checks above pass a run that only looks continuous: a leg that fell back to

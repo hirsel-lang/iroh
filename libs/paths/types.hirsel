@@ -66,10 +66,7 @@ pub type Side: key = Client | Server
 
 pub type TransportMode: key = FixedPath | Multipath(max_paths: u32, nat_traversal: bool)
 
-pub type TransportAddr: key =
-    Ip(Addr)
-    | Relay(url: String)
-    | Custom(transport: u32, addr: Bytes)
+pub type TransportAddr: key = Ip(Addr) | Relay(url: String) | Custom(transport: u32, addr: Bytes)
 
 pub type AddrKind: key = IpV4 | IpV6 | Relay | Custom
 
@@ -379,7 +376,9 @@ pub fn custom_path(transport: u32, addr: Bytes) -> NetworkPath {
 
 pub fn initial_metrics(rtt_ns: Option[u64], now_ns: u64) -> PathMetrics noalloc {
     match rtt_ns {
-        Some(r) => PathMetrics(
+        Some(
+            r,
+        ) => PathMetrics(
             rtt_ns: r,
             min_rtt_ns: r,
             rtt_var_ns: 0,
@@ -452,11 +451,7 @@ pub fn default_timings() -> Timings noalloc {
 }
 
 pub fn default_config() -> Config noalloc {
-    Config(
-        policy: default_policy(),
-        limits: default_limits(),
-        timings: default_timings(),
-    )
+    Config(policy: default_policy(), limits: default_limits(), timings: default_timings())
 }
 
 pub fn validate_policy(p: SelectionPolicy) -> Result[(), PathError] {

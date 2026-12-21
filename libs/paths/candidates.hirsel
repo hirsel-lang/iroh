@@ -11,7 +11,10 @@ type CandidateEntry {
 
 pub type ResolveStatus: key = Ready | Pending
 
-pub type ResolveOutcome: key = Resolved(waiters: u32) | NoResults(waiters: u32) | LookupFailed(waiters: u32)
+pub type ResolveOutcome: key =
+    Resolved(waiters: u32)
+    | NoResults(waiters: u32)
+    | LookupFailed(waiters: u32)
 
 pub type CandidateInsertReport: key {
     added: u32,
@@ -26,11 +29,7 @@ pub opaque type CandidatePool {
 }
 
 pub fn candidate_pool_new(limits: PathLimits) -> CandidatePool {
-    CandidatePool(
-        limits: limits,
-        entries: list.new(),
-        pending_resolves: 0,
-    )
+    CandidatePool(limits: limits, entries: list.new(), pending_resolves: 0)
 }
 
 pub fn candidate_len(pool: CandidatePool) -> u64 noalloc {
@@ -94,7 +93,10 @@ pub fn candidate_request_resolve(mut pool: CandidatePool) -> ResolveStatus noall
     Pending
 }
 
-pub fn candidate_lookup_finished(mut pool: CandidatePool, failed: bool) -> Option[ResolveOutcome] noalloc {
+pub fn candidate_lookup_finished(
+    mut pool: CandidatePool,
+    failed: bool,
+) -> Option[ResolveOutcome] noalloc {
     if pool.pending_resolves == 0 {
         return None
     }
@@ -224,11 +226,7 @@ pub fn candidate_insert_many(
     Ok(CandidateInsertReport(added: added, pruned: pruned, woken_resolves: woken))
 }
 
-pub fn candidate_mark_abandoned(
-    mut pool: CandidatePool,
-    addr: TransportAddr,
-    now_ns: u64,
-) -> bool {
+pub fn candidate_mark_abandoned(mut pool: CandidatePool, addr: TransportAddr, now_ns: u64) -> bool {
     let Some(idx) = find_entry_index(pool, addr) else {
         return false
     }

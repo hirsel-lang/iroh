@@ -1,0 +1,34 @@
+// Keep the slot observers independent of controller and transport dependencies.
+fn read(d: Dir, path: String) -> String waits {
+    let mut source = string.new()
+    if let Error(_) = std.file.read_string_bounded(d, mut source, path, 1048576) {
+        fail("cannot read \(path)")
+    }
+    take source
+}
+
+fn section(source: String, start: String, stop: String) -> String {
+    let Some((_, rest)) = string.split_once(source, start) else {
+        fail("missing \(start)")
+    }
+    let Some((body, _)) = string.split_once(rest, stop) else {
+        fail("missing \(stop)")
+    }
+    "\(start)\(body)"
+}
+
+pub fn main(d: Dir) -> Result[(), Exit] waits {
+    let slots = read(d, "fleet/placement_pool.hirsel")
+    let load = read(d, "fleet/live_control.hirsel")
+    let Some((head, tail)) = string.split_once(slots, "fn trace_row(") else {
+        fail("missing trace_row")
+    }
+    let Some((_, balance)) = string.split_once(tail, "pub fn slot_balance(") else {
+        fail("missing slot_balance")
+    }
+    let node = section(load, "type NodeLoad {", "fn load_of(")
+    let shift = section(load, "fn shift(", "fn charge(")
+    let output = "\(head)\npub fn slot_balance(\(balance)\n\(node)\n\(shift)"
+    result.unwrap(std.file.write(d, "observers/slots.hirsel", string.as_bytes(output)))
+    Ok(())
+}

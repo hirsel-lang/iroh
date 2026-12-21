@@ -46,7 +46,13 @@ fn routes(r: Random, max: u64) -> Routes {
 
 fn in_prefix(rt: Routes, a: Addr) -> bool noalloc {
     match a.ip {
-        V6(a0, a1, a2, a3, ..) => a0 == rt.prefix[0] && a1 == rt.prefix[1] && a2 == rt.prefix[2] && a3 == 0,
+        V6(
+            a0,
+            a1,
+            a2,
+            a3,
+            ..,
+        ) => a0 == rt.prefix[0] && a1 == rt.prefix[1] && a2 == rt.prefix[2] && a3 == 0,
         _ => false,
     }
 }

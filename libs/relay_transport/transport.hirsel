@@ -6,8 +6,8 @@
 
 /// Why the relay session ended. The transport holds no session afterwards until `reattach`.
 pub type Fault =
-    /// The WebSocket failed: a write or read error, a timeout during a write, a deadline
-    /// before the upgrade's bytes left, or a framing violation.
+/// The WebSocket failed: a write or read error, a timeout during a write, a deadline
+/// before the upgrade's bytes left, or a framing violation.
     Socket(std.websocket.Error)
     /// The relay closed the WebSocket with this Close payload.
     | PeerClosed(Bytes)
@@ -45,7 +45,7 @@ pub type Error =
 
 /// A datagram the transport discarded, by reason. Each is counted.
 pub type Drop: key =
-    /// Bound for the relay while no session was attached, or in a message whose write failed.
+/// Bound for the relay while no session was attached, or in a message whose write failed.
     RelayDown
     /// Bound for a relayed address whose route was forgotten or never bound.
     | Unrouted
@@ -210,7 +210,12 @@ fn checked(s: Settings) -> Result[(), Error] {
 }
 
 /// A transport over the logged-in connection `c`. `now` starts the keepalive clock.
-pub fn attach(r: Random, take c: relay.Relay, now: u64, take s: Settings) -> Result[Transport, Error] {
+pub fn attach(
+    r: Random,
+    take c: relay.Relay,
+    now: u64,
+    take s: Settings,
+) -> Result[Transport, Error] {
     checked(s)?
     let relay.Relay(session: take session, url: take url, endpoint: take own) = take c
     if list.len(own) != relay_wire.ENDPOINT_ID_LEN {
@@ -276,7 +281,9 @@ pub fn detach(mut t: Transport, clock: Clock, deadline: u64) waits {
         let mut code: Bytes = list.with_capacity(2)
         list.push(mut code, 0x03u8)
         list.push(mut code, 0xe8u8)
-        if let Ok(()) = std.websocket.send(mut session, CloseFrame, code, clock, t.random, deadline) {
+        if let Ok(
+            (),
+        ) = std.websocket.send(mut session, CloseFrame, code, clock, t.random, deadline) {
             loop {
                 match std.websocket.receive(mut session, clock, t.random, deadline) {
                     Ok(PeerClose(_)) => break,

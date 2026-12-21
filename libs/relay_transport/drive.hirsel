@@ -184,7 +184,13 @@ pub fn drive_udp(
 
 /// A relay-bound datagram could not be framed: commit what left, drop the message being
 /// filled, whose datagrams are staged again, and fail the drive.
-fn abort(mut t: Transport, mut e: iroh.Endpoint, clock: Clock, k: u64, take err: Error) -> Result[(), Error] waits {
+fn abort(
+    mut t: Transport,
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    k: u64,
+    take err: Error,
+) -> Result[(), Error] waits {
     t.pending = None
     list.clear(mut t.msg)
     commit(mut t, mut e, clock, k)
@@ -412,7 +418,12 @@ fn write(mut t: Transport, clock: Clock, mut budget: u64) -> bool waits {
 }
 
 /// Hand `t.udp` to the socket. Returns the datagrams it took and why it stopped short.
-fn flush_udp(mut t: Transport, mut sock: UdpSocket, clock: Clock, deadline: u64) -> (u64, Option[NetError]) waits {
+fn flush_udp(
+    mut t: Transport,
+    mut sock: UdpSocket,
+    clock: Clock,
+    deadline: u64,
+) -> (u64, Option[NetError]) waits {
     match host.udp_send(mut sock, t.out, t.udp, At(clock, deadline)) {
         Ok(k) => (k, None),
         Error(TimedOut) => (0, None),
@@ -597,7 +608,14 @@ fn receive_udp(
     list.clear(mut buf)
     list.clear(mut packets)
     let read = match wait {
-        Some(at) => host.udp_recv(mut sock, mut buf, mut packets, At(clock, order.max(at, host.mono_ns(clock) + 1))),
+        Some(
+            at,
+        ) => host.udp_recv(
+            mut sock,
+            mut buf,
+            mut packets,
+            At(clock, order.max(at, host.mono_ns(clock) + 1)),
+        ),
         None => host.udp_try_recv(mut sock, mut buf, mut packets),
     }
     let failed = match read {

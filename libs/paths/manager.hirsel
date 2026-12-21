@@ -226,7 +226,10 @@ pub fn next_deadline(m: PathManager) -> Option[u64] {
     }
     if let Some(since) = m.idle_since_ns {
         if is_actor_idle(m) {
-            best = min_deadline(best, int.saturating_add(since, m.config.timings.actor_idle_timeout_ns))
+            best = min_deadline(
+                best,
+                int.saturating_add(since, m.config.timings.actor_idle_timeout_ns),
+            )
         }
     }
     for c in m.connections {
@@ -472,7 +475,11 @@ fn effective_max_paths(limits: PathLimits, mode: TransportMode) -> u32 noalloc {
     }
 }
 
-fn path_idle_timeout_for(timings: Timings, mode: TransportMode, p: NetworkPath) -> Option[u64] noalloc {
+fn path_idle_timeout_for(
+    timings: Timings,
+    mode: TransportMode,
+    p: NetworkPath,
+) -> Option[u64] noalloc {
     match mode {
         FixedPath => None,
         Multipath(..) => {
@@ -550,11 +557,7 @@ fn conn_can_advertise_local(policy: SelectionPolicy, c: ConnEntry) -> bool noall
     }
 }
 
-fn sync_local_candidates_for_conn(
-    mut m: PathManager,
-    cidx: u64,
-    mut actions: List[Action],
-) {
+fn sync_local_candidates_for_conn(mut m: PathManager, cidx: u64, mut actions: List[Action]) {
     let can_adv = conn_can_advertise_local(m.config.policy, m.connections[cidx])
     let conn_id = m.connections[cidx].id
     if !can_adv {
@@ -685,12 +688,7 @@ fn find_holepunch_conn(m: PathManager) -> Option[u64] {
     best_idx
 }
 
-fn trigger_holepunching(
-    mut m: PathManager,
-    now_ns: u64,
-    force: bool,
-    mut actions: List[Action],
-) {
+fn trigger_holepunching(mut m: PathManager, now_ns: u64, force: bool, mut actions: List[Action]) {
     if !policy_allows_direct(m.config.policy) {
         return
     }
@@ -714,7 +712,10 @@ fn trigger_holepunching(
             let new_candidates = !addrs_subset(remote_cands, last.remote_candidates)
                 || !addrs_subset(local_cands, last.local_candidates)
             if !new_candidates {
-                let next_hp = int.saturating_add(last.when_ns, m.config.timings.holepunch_interval_ns)
+                let next_hp = int.saturating_add(
+                    last.when_ns,
+                    m.config.timings.holepunch_interval_ns,
+                )
                 if next_hp > now_ns {
                     m.scheduled_holepunch_ns = Some(next_hp)
                     return
@@ -869,7 +870,11 @@ fn apply_selected_path(mut m: PathManager, mut actions: List[Action]) {
                         m.connections[ci].selected_emitted = Some(p0_id)
                         list.push(
                             mut actions,
-                            EmitObservation(PathSelected(conn: conn_id, path_id: p0_id, path: take p0_path)),
+                            EmitObservation(PathSelected(
+                                conn: conn_id,
+                                path_id: p0_id,
+                                path: take p0_path,
+                            )),
                         )
                     }
                 }
@@ -908,13 +913,19 @@ fn apply_selected_path(mut m: PathManager, mut actions: List[Action]) {
                 if is_ip(p_path.remote) && active_ip_count > 0 {
                     active_ip_count -= 1
                 }
-                list.push(mut actions, ClosePath(conn: conn_id, path_id: pid, reason: PolicyDisallowed))
+                list.push(
+                    mut actions,
+                    ClosePath(conn: conn_id, path_id: pid, reason: PolicyDisallowed),
+                )
                 continue
             }
             if side == Client && is_ip(p_path.remote) && !is_sel && active_ip_count > 1 {
                 m.connections[ci].paths[pi].phase = Closing
                 active_ip_count -= 1
-                list.push(mut actions, ClosePath(conn: conn_id, path_id: pid, reason: RedundantDirect))
+                list.push(
+                    mut actions,
+                    ClosePath(conn: conn_id, path_id: pid, reason: RedundantDirect),
+                )
                 continue
             }
 
@@ -936,7 +947,11 @@ fn apply_selected_path(mut m: PathManager, mut actions: List[Action]) {
                 m.connections[ci].selected_emitted = Some(spid)
                 list.push(
                     mut actions,
-                    EmitObservation(PathSelected(conn: conn_id, path_id: spid, path: clone(selected))),
+                    EmitObservation(PathSelected(
+                        conn: conn_id,
+                        path_id: spid,
+                        path: clone(selected),
+                    )),
                 )
             }
         }
@@ -1035,7 +1050,12 @@ fn handle_connection_added(
         }
     }
 
-    let ins = candidate_insert_open(mut m.candidates, clone(initial_path.remote), Connection, now_ns)?
+    let ins = candidate_insert_open(
+        mut m.candidates,
+        clone(initial_path.remote),
+        Connection,
+        now_ns,
+    )?
     m.stats.candidates_pruned += ins.pruned
 
     if admission == Denied {
@@ -1055,7 +1075,11 @@ fn handle_connection_added(
     if admission == Granted {
         trigger_holepunching(mut m, now_ns, false, mut actions)
         if has_granted_client_multipath(m) && m.next_upgrade_check_ns == None {
-            m.next_upgrade_check_ns = Some(int.saturating_add(now_ns, m.config.timings.upgrade_interval_ns))
+            m
+                .next_upgrade_check_ns = Some(int.saturating_add(
+                now_ns,
+                m.config.timings.upgrade_interval_ns,
+            ))
         }
     } else if !fixed && side == Client {
         if let Multipath(max_paths: _, nat_traversal: true) = mode {
@@ -1158,7 +1182,9 @@ fn handle_admission_decided(
                 Multipath(..) => true,
                 FixedPath => false,
             }
-            if is_mp && m.connections[cidx].side == Client && list.len(m.connections[cidx].paths) > 0 {
+            if is_mp
+                && m.connections[cidx].side == Client
+                && list.len(m.connections[cidx].paths) > 0 {
                 let p0_is_relay = is_relay(m.connections[cidx].paths[0].path.remote)
                 if !p0_is_relay {
                     open_known_relays_on_conn(mut m, cidx, mut actions)
@@ -1166,7 +1192,11 @@ fn handle_admission_decided(
             }
             trigger_holepunching(mut m, now_ns, false, mut actions)
             if has_granted_client_multipath(m) && m.next_upgrade_check_ns == None {
-                m.next_upgrade_check_ns = Some(int.saturating_add(now_ns, m.config.timings.upgrade_interval_ns))
+                m
+                    .next_upgrade_check_ns = Some(int.saturating_add(
+                    now_ns,
+                    m.config.timings.upgrade_interval_ns,
+                ))
             }
             select_and_apply(mut m, mut actions)
             Ok(())
@@ -1192,8 +1222,11 @@ fn handle_path_opening(
     if let Some(pidx) = find_path_idx(m.connections[cidx], path_id) {
         m.connections[cidx].paths[pidx].path = clone(path)
         m.connections[cidx].paths[pidx].phase = Probing
-        m.connections[cidx].paths[pidx].probe_deadline_ns =
-            Some(int.saturating_add(now_ns, m.config.timings.validation_timeout_ns))
+        m.connections[cidx].paths[pidx]
+            .probe_deadline_ns = Some(int.saturating_add(
+            now_ns,
+            m.config.timings.validation_timeout_ns,
+        ))
         return Ok(())
     }
     let max_paths = effective_max_paths(m.config.limits, m.connections[cidx].mode)
@@ -1252,12 +1285,13 @@ fn handle_path_validated(
             m.connections[cidx].paths[pidx].probe_deadline_ns = None
             m.connections[cidx].paths[pidx].idle_timeout_ns = idle
             m.connections[cidx].paths[pidx].metrics.rtt_ns = rtt_ns
-            m.connections[cidx].paths[pidx].metrics.min_rtt_ns =
-                if m.connections[cidx].paths[pidx].metrics.has_rtt {
-                    order.min(m.connections[cidx].paths[pidx].metrics.min_rtt_ns, rtt_ns)
-                } else {
-                    rtt_ns
-                }
+            m.connections[cidx].paths[pidx]
+                .metrics
+                .min_rtt_ns = if m.connections[cidx].paths[pidx].metrics.has_rtt {
+                order.min(m.connections[cidx].paths[pidx].metrics.min_rtt_ns, rtt_ns)
+            } else {
+                rtt_ns
+            }
             m.connections[cidx].paths[pidx].metrics.has_rtt = true
             m.connections[cidx].paths[pidx].metrics.last_activity_ns = now_ns
             m.connections[cidx].paths[pidx].metrics.consecutive_losses = 0
@@ -1470,12 +1504,13 @@ fn handle_rtt_sample(
     }
     m.connections[cidx].paths[pidx].metrics.rtt_ns = rtt_ns
     m.connections[cidx].paths[pidx].metrics.rtt_var_ns = rtt_var_ns
-    m.connections[cidx].paths[pidx].metrics.min_rtt_ns =
-        if m.connections[cidx].paths[pidx].metrics.has_rtt {
-            order.min(m.connections[cidx].paths[pidx].metrics.min_rtt_ns, rtt_ns)
-        } else {
-            rtt_ns
-        }
+    m.connections[cidx].paths[pidx]
+        .metrics
+        .min_rtt_ns = if m.connections[cidx].paths[pidx].metrics.has_rtt {
+        order.min(m.connections[cidx].paths[pidx].metrics.min_rtt_ns, rtt_ns)
+    } else {
+        rtt_ns
+    }
     m.connections[cidx].paths[pidx].metrics.has_rtt = true
     m.connections[cidx].paths[pidx].metrics.last_activity_ns = now_ns
     m.connections[cidx].paths[pidx].metrics.consecutive_losses = 0
@@ -1507,7 +1542,11 @@ fn handle_packet_loss(
     m.connections[cidx].paths[pidx].metrics.consecutive_losses = consecutive_losses
 
     let relay_deg = is_path_relay_degraded(m, m.connections[cidx].paths[pidx].path)
-    let degraded = is_metrics_degraded(m.config.policy, m.connections[cidx].paths[pidx].metrics, relay_deg)
+    let degraded = is_metrics_degraded(
+        m.config.policy,
+        m.connections[cidx].paths[pidx].metrics,
+        relay_deg,
+    )
     let is_direct = is_ip(m.connections[cidx].paths[pidx].path.remote)
     if degraded && m.connections[cidx].paths[pidx].phase == Validated {
         m.connections[cidx].paths[pidx].last_ping_sent_ns = now_ns
@@ -1535,10 +1574,18 @@ fn handle_path_activity(
         return Error(UnknownPath(conn, path_id))
     }
     m.connections[cidx].paths[pidx].metrics.last_activity_ns = now_ns
-    m.connections[cidx].paths[pidx].metrics.bytes_received =
-        int.saturating_add(m.connections[cidx].paths[pidx].metrics.bytes_received, bytes_rx)
-    m.connections[cidx].paths[pidx].metrics.bytes_sent =
-        int.saturating_add(m.connections[cidx].paths[pidx].metrics.bytes_sent, bytes_tx)
+    m.connections[cidx].paths[pidx]
+        .metrics
+        .bytes_received = int.saturating_add(
+        m.connections[cidx].paths[pidx].metrics.bytes_received,
+        bytes_rx,
+    )
+    m.connections[cidx].paths[pidx]
+        .metrics
+        .bytes_sent = int.saturating_add(
+        m.connections[cidx].paths[pidx].metrics.bytes_sent,
+        bytes_tx,
+    )
     m.connections[cidx].paths[pidx].metrics.consecutive_losses = 0
     Ok(())
 }
@@ -1646,7 +1693,10 @@ fn handle_remote_nat_candidates(
     let deduped = dedup_addrs(addrs)
     let max_nat: u64 = int.widen(m.config.limits.max_remote_nat_candidates)
     if list.len(deduped) > max_nat {
-        return Error(RemoteNatCandidateLimitExceeded(conn, m.config.limits.max_remote_nat_candidates))
+        return Error(RemoteNatCandidateLimitExceeded(
+            conn,
+            m.config.limits.max_remote_nat_candidates,
+        ))
     }
     m.connections[cidx].remote_nat_candidates = take deduped
     trigger_holepunching(mut m, now_ns, false, mut actions)
@@ -1664,7 +1714,8 @@ fn handle_holepunch_result(
     }
     match outcome {
         Started(remote_addrs: remote_addrs) => {
-            m.last_holepunch = Some(HolepunchRecord(
+            m
+                .last_holepunch = Some(HolepunchRecord(
                 when_ns: now_ns,
                 local_candidates: clone(m.local_addrs),
                 remote_candidates: dedup_addrs(remote_addrs),
@@ -1672,8 +1723,11 @@ fn handle_holepunch_result(
             m.scheduled_holepunch_ns = None
         },
         Retryable(_) => {
-            m.scheduled_holepunch_ns =
-                Some(int.saturating_add(now_ns, m.config.timings.holepunch_retry_ns))
+            m
+                .scheduled_holepunch_ns = Some(int.saturating_add(
+                now_ns,
+                m.config.timings.holepunch_retry_ns,
+            ))
         },
         Fatal(_) => {
             m.scheduled_holepunch_ns = None
@@ -1753,7 +1807,11 @@ fn handle_relay_event(
                         if is_mp && side == Client {
                             list.push(
                                 mut actions,
-                                ClosePath(conn: conn_id, path_id: removed.id, reason: RelayEndpointGone),
+                                ClosePath(
+                                    conn: conn_id,
+                                    path_id: removed.id,
+                                    reason: RelayEndpointGone,
+                                ),
                             )
                         }
                         list.push(
@@ -1866,7 +1924,11 @@ fn handle_timer_tick(mut m: PathManager, now_ns: u64, mut actions: List[Action])
             let mut expired = false
             if list.len(m.connections[ci].paths) > 0 {
                 let p0 = m.connections[ci].paths[0]
-                if int.saturating_add(p0.metrics.last_activity_ns, m.config.timings.conn_idle_timeout_ns) <= now_ns {
+                if int.saturating_add(
+                    p0.metrics.last_activity_ns,
+                    m.config.timings.conn_idle_timeout_ns,
+                )
+                    <= now_ns {
                     expired = true
                 }
             }
@@ -1904,7 +1966,13 @@ fn handle_timer_tick(mut m: PathManager, now_ns: u64, mut actions: List[Action])
             while pi < list.len(m.connections[ci].paths) {
                 let p_exp = if m.connections[ci].paths[pi].phase == Validated {
                     match m.connections[ci].paths[pi].idle_timeout_ns {
-                        Some(idle) => int.saturating_add(m.connections[ci].paths[pi].metrics.last_activity_ns, idle) <= now_ns,
+                        Some(
+                            idle,
+                        ) => int.saturating_add(
+                            m.connections[ci].paths[pi].metrics.last_activity_ns,
+                            idle,
+                        )
+                            <= now_ns,
                         None => false,
                     }
                 } else {
@@ -1924,7 +1992,11 @@ fn handle_timer_tick(mut m: PathManager, now_ns: u64, mut actions: List[Action])
                         )
                     }
                     if !any_conn_holds_remote(m, removed.path.remote) {
-                        let _ = candidate_mark_abandoned(mut m.candidates, removed.path.remote, now_ns)
+                        let _ = candidate_mark_abandoned(
+                            mut m.candidates,
+                            removed.path.remote,
+                            now_ns,
+                        )
                     }
                     list.push(
                         mut actions,
@@ -1999,8 +2071,11 @@ fn handle_timer_tick(mut m: PathManager, now_ns: u64, mut actions: List[Action])
                 if !connections_good_enough(m) {
                     trigger_holepunching(mut m, now_ns, false, mut actions)
                 }
-                m.next_upgrade_check_ns =
-                    Some(int.saturating_add(now_ns, m.config.timings.upgrade_interval_ns))
+                m
+                    .next_upgrade_check_ns = Some(int.saturating_add(
+                    now_ns,
+                    m.config.timings.upgrade_interval_ns,
+                ))
             } else {
                 m.next_upgrade_check_ns = None
             }

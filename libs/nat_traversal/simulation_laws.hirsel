@@ -86,7 +86,8 @@ fn deliver_packet(
     if pkt.from_client {
         // Delivered to server.
         if let Some(resp_tok) = pkt.response {
-            let res = result.unwrap(nat_traversal.handle_path_response(
+            let res = result
+                .unwrap(nat_traversal.handle_path_response(
                 mut server,
                 now_ns,
                 nat_traversal.four_tuple(Some(fw.server_public.ip), pkt.src),
@@ -111,7 +112,8 @@ fn deliver_packet(
     } else {
         // Delivered to client.
         if let Some(resp_tok) = pkt.response {
-            let res = result.unwrap(nat_traversal.handle_path_response(
+            let res = result
+                .unwrap(nat_traversal.handle_path_response(
                 mut client,
                 now_ns,
                 nat_traversal.four_tuple(Some(fw.client_public.ip), pkt.src),
@@ -128,7 +130,8 @@ fn deliver_packet(
             let mut piggyback: Option[u64] = None
             if nat_traversal.should_send_challenge_with_response(client, false) {
                 next_token += 1
-                result.unwrap(nat_traversal.mark_probe_sent(mut client, now_ns, pkt.src, next_token))
+                result
+                    .unwrap(nat_traversal.mark_probe_sent(mut client, now_ns, pkt.src, next_token))
                 piggyback = Some(next_token)
             }
             list.push(
@@ -201,7 +204,14 @@ fn sim_both_firewalls_holepunch_with_challenge_on_response() -> Result[(), ()] {
     // Server advertises its address over wire; client decodes and stores it.
     let add_frame = option.unwrap(result.unwrap(nat_traversal.add_local_address(mut server, s_pub)))
     let decoded_add = wire_roundtrip(s_neg, add_frame)
-    let ev = result.unwrap(nat_traversal.handle_frame(mut client, SIM_EPOCH, multipath.OneRtt, decoded_add, true))
+    let ev = result
+        .unwrap(nat_traversal.handle_frame(
+        mut client,
+        SIM_EPOCH,
+        multipath.OneRtt,
+        decoded_add,
+        true,
+    ))
     assert(ev == nat_traversal.Emitted(nat_traversal.AddressAdded(s_pub)))
 
     // Client adds local address and starts round 1; ReachOut travels over wire to server.
@@ -210,7 +220,14 @@ fn sim_both_firewalls_holepunch_with_challenge_on_response() -> Result[(), ()] {
     assert(started.round == 1)
     assert(list.len(started.reach_out_frames) == 1)
     let decoded_ro = wire_roundtrip(c_neg, started.reach_out_frames[0])
-    let ro_out = result.unwrap(nat_traversal.handle_frame(mut server, SIM_EPOCH, multipath.OneRtt, decoded_ro, true))
+    let ro_out = result
+        .unwrap(nat_traversal.handle_frame(
+        mut server,
+        SIM_EPOCH,
+        multipath.OneRtt,
+        decoded_ro,
+        true,
+    ))
     match ro_out {
         ReachOutHandled(o) => assert(o.round_started && o.queued),
         _ => fail("expected ReachOutHandled"),
@@ -313,12 +330,23 @@ fn sim_hard_nat_client_and_hard_nat_server_both_converge() -> Result[(), ()] {
             drop_next_probes: 0,
         )
 
-        let add_f = wire_roundtrip(s_neg, option.unwrap(result.unwrap(nat_traversal.add_local_address(mut server, s_pub))))
-        let _ = result.unwrap(nat_traversal.handle_frame(mut client, SIM_EPOCH, multipath.OneRtt, add_f, true))
+        let add_f = wire_roundtrip(
+            s_neg,
+            option.unwrap(result.unwrap(nat_traversal.add_local_address(mut server, s_pub))),
+        )
+        let _ = result
+            .unwrap(nat_traversal.handle_frame(
+            mut client,
+            SIM_EPOCH,
+            multipath.OneRtt,
+            add_f,
+            true,
+        ))
         assert(result.unwrap(nat_traversal.add_local_address(mut client, c_dummy)) == None)
         let started = result.unwrap(nat_traversal.initiate_round(mut client, SIM_EPOCH, true))
         let ro_f = wire_roundtrip(c_neg, started.reach_out_frames[0])
-        let _ = result.unwrap(nat_traversal.handle_frame(mut server, SIM_EPOCH, multipath.OneRtt, ro_f, true))
+        let _ = result
+            .unwrap(nat_traversal.handle_frame(mut server, SIM_EPOCH, multipath.OneRtt, ro_f, true))
 
         let mut token = 200u64
         let mut q1: List[SimPacket] = list.new()
@@ -329,16 +357,39 @@ fn sim_hard_nat_client_and_hard_nat_server_both_converge() -> Result[(), ()] {
         let mut unadv = false
         pump_probes(mut client, mut server, fw, SIM_EPOCH, mut token, mut q1)
         for pkt in q1 {
-            deliver_packet(mut client, mut server, mut fw, pkt, SIM_EPOCH + 10 * SIM_MS_NS, mut token, mut q2, mut server_opened, mut client_opened, mut unadv)
+            deliver_packet(
+                mut client,
+                mut server,
+                mut fw,
+                pkt,
+                SIM_EPOCH + 10 * SIM_MS_NS,
+                mut token,
+                mut q2,
+                mut server_opened,
+                mut client_opened,
+                mut unadv,
+            )
         }
         for pkt in q2 {
-            deliver_packet(mut client, mut server, mut fw, pkt, SIM_EPOCH + 20 * SIM_MS_NS, mut token, mut q3, mut server_opened, mut client_opened, mut unadv)
+            deliver_packet(
+                mut client,
+                mut server,
+                mut fw,
+                pkt,
+                SIM_EPOCH + 20 * SIM_MS_NS,
+                mut token,
+                mut q3,
+                mut server_opened,
+                mut client_opened,
+                mut unadv,
+            )
         }
         assert(!server_opened)
         assert(client_opened == 1)
         assert(!unadv)
         assert(
-            result.unwrap(nat_traversal.pop_pending_path_open(mut client, SIM_EPOCH + 20 * SIM_MS_NS))
+            result
+                .unwrap(nat_traversal.pop_pending_path_open(mut client, SIM_EPOCH + 20 * SIM_MS_NS))
                 == Some(nat_traversal.four_tuple(Some(c_real.ip), s_pub)),
         )
     }
@@ -360,12 +411,23 @@ fn sim_hard_nat_client_and_hard_nat_server_both_converge() -> Result[(), ()] {
             drop_next_probes: 0,
         )
 
-        let add_f = wire_roundtrip(s_neg, option.unwrap(result.unwrap(nat_traversal.add_local_address(mut server, s_dummy))))
-        let _ = result.unwrap(nat_traversal.handle_frame(mut client, SIM_EPOCH, multipath.OneRtt, add_f, true))
+        let add_f = wire_roundtrip(
+            s_neg,
+            option.unwrap(result.unwrap(nat_traversal.add_local_address(mut server, s_dummy))),
+        )
+        let _ = result
+            .unwrap(nat_traversal.handle_frame(
+            mut client,
+            SIM_EPOCH,
+            multipath.OneRtt,
+            add_f,
+            true,
+        ))
         assert(result.unwrap(nat_traversal.add_local_address(mut client, c_pub)) == None)
         let started = result.unwrap(nat_traversal.initiate_round(mut client, SIM_EPOCH, true))
         let ro_f = wire_roundtrip(c_neg, started.reach_out_frames[0])
-        let _ = result.unwrap(nat_traversal.handle_frame(mut server, SIM_EPOCH, multipath.OneRtt, ro_f, true))
+        let _ = result
+            .unwrap(nat_traversal.handle_frame(mut server, SIM_EPOCH, multipath.OneRtt, ro_f, true))
 
         let mut token = 300u64
         let mut q1: List[SimPacket] = list.new()
@@ -377,19 +439,53 @@ fn sim_hard_nat_client_and_hard_nat_server_both_converge() -> Result[(), ()] {
         let mut unadv = false
         pump_probes(mut client, mut server, fw, SIM_EPOCH, mut token, mut q1)
         for pkt in q1 {
-            deliver_packet(mut client, mut server, mut fw, pkt, SIM_EPOCH + 10 * SIM_MS_NS, mut token, mut q2, mut server_opened, mut client_opened, mut unadv)
+            deliver_packet(
+                mut client,
+                mut server,
+                mut fw,
+                pkt,
+                SIM_EPOCH + 10 * SIM_MS_NS,
+                mut token,
+                mut q2,
+                mut server_opened,
+                mut client_opened,
+                mut unadv,
+            )
         }
         for pkt in q2 {
-            deliver_packet(mut client, mut server, mut fw, pkt, SIM_EPOCH + 20 * SIM_MS_NS, mut token, mut q3, mut server_opened, mut client_opened, mut unadv)
+            deliver_packet(
+                mut client,
+                mut server,
+                mut fw,
+                pkt,
+                SIM_EPOCH + 20 * SIM_MS_NS,
+                mut token,
+                mut q3,
+                mut server_opened,
+                mut client_opened,
+                mut unadv,
+            )
         }
         for pkt in q3 {
-            deliver_packet(mut client, mut server, mut fw, pkt, SIM_EPOCH + 30 * SIM_MS_NS, mut token, mut q4, mut server_opened, mut client_opened, mut unadv)
+            deliver_packet(
+                mut client,
+                mut server,
+                mut fw,
+                pkt,
+                SIM_EPOCH + 30 * SIM_MS_NS,
+                mut token,
+                mut q4,
+                mut server_opened,
+                mut client_opened,
+                mut unadv,
+            )
         }
         assert(!server_opened)
         assert(client_opened == 1)
         assert(unadv)
         assert(
-            result.unwrap(nat_traversal.pop_pending_path_open(mut client, SIM_EPOCH + 30 * SIM_MS_NS))
+            result
+                .unwrap(nat_traversal.pop_pending_path_open(mut client, SIM_EPOCH + 30 * SIM_MS_NS))
                 == Some(nat_traversal.four_tuple(Some(c_pub.ip), s_real)),
         )
     }
@@ -411,12 +507,17 @@ fn sim_lossy_retries_revalidation_and_temporary_open_backpressure() -> Result[()
         drop_next_probes: 4,
     )
 
-    let add_f = wire_roundtrip(s_neg, option.unwrap(result.unwrap(nat_traversal.add_local_address(mut server, s_pub))))
-    let _ = result.unwrap(nat_traversal.handle_frame(mut client, SIM_EPOCH, multipath.OneRtt, add_f, true))
+    let add_f = wire_roundtrip(
+        s_neg,
+        option.unwrap(result.unwrap(nat_traversal.add_local_address(mut server, s_pub))),
+    )
+    let _ = result
+        .unwrap(nat_traversal.handle_frame(mut client, SIM_EPOCH, multipath.OneRtt, add_f, true))
     assert(result.unwrap(nat_traversal.add_local_address(mut client, c_pub)) == None)
     let r1 = result.unwrap(nat_traversal.initiate_round(mut client, SIM_EPOCH, true))
     let ro1 = wire_roundtrip(c_neg, r1.reach_out_frames[0])
-    let _ = result.unwrap(nat_traversal.handle_frame(mut server, SIM_EPOCH, multipath.OneRtt, ro1, true))
+    let _ = result
+        .unwrap(nat_traversal.handle_frame(mut server, SIM_EPOCH, multipath.OneRtt, ro1, true))
 
     // First 2 waves (4 probes) are dropped; 3rd wave succeeds via deterministic on_timeout backoff.
     let mut now = SIM_EPOCH
@@ -436,15 +537,48 @@ fn sim_lossy_retries_revalidation_and_temporary_open_backpressure() -> Result[()
         }
         let mut replies: List[SimPacket] = list.new()
         for pkt in q {
-            deliver_packet(mut client, mut server, mut fw, pkt, now + 1 * SIM_MS_NS, mut token, mut replies, mut server_opened, mut client_opened, mut unadv)
+            deliver_packet(
+                mut client,
+                mut server,
+                mut fw,
+                pkt,
+                now + 1 * SIM_MS_NS,
+                mut token,
+                mut replies,
+                mut server_opened,
+                mut client_opened,
+                mut unadv,
+            )
         }
         let mut replies2: List[SimPacket] = list.new()
         for pkt in replies {
-            deliver_packet(mut client, mut server, mut fw, pkt, now + 2 * SIM_MS_NS, mut token, mut replies2, mut server_opened, mut client_opened, mut unadv)
+            deliver_packet(
+                mut client,
+                mut server,
+                mut fw,
+                pkt,
+                now + 2 * SIM_MS_NS,
+                mut token,
+                mut replies2,
+                mut server_opened,
+                mut client_opened,
+                mut unadv,
+            )
         }
         let mut replies3: List[SimPacket] = list.new()
         for pkt in replies2 {
-            deliver_packet(mut client, mut server, mut fw, pkt, now + 3 * SIM_MS_NS, mut token, mut replies3, mut server_opened, mut client_opened, mut unadv)
+            deliver_packet(
+                mut client,
+                mut server,
+                mut fw,
+                pkt,
+                now + 3 * SIM_MS_NS,
+                mut token,
+                mut replies3,
+                mut server_opened,
+                mut client_opened,
+                mut unadv,
+            )
         }
         if client_opened == 0 {
             let next_due = option.unwrap(nat_traversal.next_timeout_ns(client))
@@ -460,9 +594,12 @@ fn sim_lossy_retries_revalidation_and_temporary_open_backpressure() -> Result[()
 
     // Temporary path-open failure (e.g. RemoteCidsExhausted): pop, push back to front, pop again.
     let t_open = now + 5 * SIM_MS_NS
-    let popped = option.unwrap(result.unwrap(nat_traversal.pop_pending_path_open(mut client, t_open)))
+    let popped = option
+        .unwrap(result.unwrap(nat_traversal.pop_pending_path_open(mut client, t_open)))
     result.unwrap(nat_traversal.push_pending_path_open(mut client, t_open, popped))
-    let popped_again = option.unwrap(result.unwrap(nat_traversal.pop_pending_path_open(mut client, t_open + 1 * SIM_MS_NS)))
+    let popped_again = option
+        .unwrap(result
+        .unwrap(nat_traversal.pop_pending_path_open(mut client, t_open + 1 * SIM_MS_NS)))
     assert(popped_again == popped)
 
     // Revalidation round 2 clears old challenges so late round-1 response is rejected.
@@ -471,14 +608,16 @@ fn sim_lossy_retries_revalidation_and_temporary_open_backpressure() -> Result[()
     assert(r2.round == 2)
     assert(list.len(r2.probed_addrs) == 1)
     let ro2 = wire_roundtrip(c_neg, r2.reach_out_frames[0])
-    let s_r2 = result.unwrap(nat_traversal.handle_frame(mut server, t_r2, multipath.OneRtt, ro2, true))
+    let s_r2 = result
+        .unwrap(nat_traversal.handle_frame(mut server, t_r2, multipath.OneRtt, ro2, true))
     match s_r2 {
         ReachOutHandled(o) => assert(o.round_started && o.queued),
         _ => fail("expected server round 2 start"),
     }
     assert(nat_traversal.current_round(server) == 2)
 
-    let stale_r1 = result.unwrap(nat_traversal.handle_path_response(
+    let stale_r1 = result
+        .unwrap(nat_traversal.handle_path_response(
         mut client,
         t_r2 + 1 * SIM_MS_NS,
         nat_traversal.four_tuple(Some(c_pub.ip), s_pub),

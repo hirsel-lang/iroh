@@ -88,7 +88,7 @@ pub type Small: send {
 }
 
 pub type Begin: send =
-    /// Once the bulk client has moved its first bytes.
+/// Once the bulk client has moved its first bytes.
     WithBulk
     /// Once the bulk client has ended, so no exchange can overlap it.
     | AfterBulk
@@ -131,7 +131,7 @@ pub fn contend(mut run: Run, requests: u64) noalloc {
 }
 
 pub type Failure: send =
-    /// An endpoint or socket operation failed.
+/// An endpoint or socket operation failed.
     Endpoint(String)
     /// Received stream bytes broke the exchange.
     | Fault(exchange.Fault)
@@ -152,7 +152,7 @@ pub type Failure: send =
 
 /// Where a run was when it reached its deadline.
 pub type Stage: send =
-    /// Waiting for an endpoint's key or for the go to dial.
+/// Waiting for an endpoint's key or for the go to dial.
     Start
     /// A client's handshake.
     | Connect
@@ -236,7 +236,9 @@ pub fn classify(moved_at: Option[u64], pending_at: u64, spans: List[Span]) -> Co
     for s in spans {
         let took = since(s.done_at, s.opened_at)
         match moved_at {
-            Some(from) if from <= s.opened_at && s.done_at <= pending_at => list.push(mut c.under, took),
+            Some(
+                from,
+            ) if from <= s.opened_at && s.done_at <= pending_at => list.push(mut c.under, took),
             Some(from) if from <= s.done_at && s.opened_at <= pending_at => {
                 c.partial += 1
             },
@@ -282,22 +284,23 @@ pub fn report_small(mut out: String, s: SmallOutcome) {
     string.push(mut out, "Small request stats:\n\nConnect time: ")
     exchange.push_ms(mut out, s.connect_ns)
     string.push(
-        mut out,
-        "\n\nCompleted \(s.exchanges) exchanges of \(s.request) bytes up and \(s.reply) down, one outstanding, every reply checked\n\n",
+        mut out, "\n\nCompleted \(s.exchanges) exchanges of \(s.request) bytes up and \(s.reply) down, one outstanding, every reply checked\n\n",
     )
     match s.busy_ns {
         Some(ns) => {
             string.push(mut out, "Bulk busy for ")
             exchange.push_ms(mut out, ns)
-            string.push(mut out, ", from its first moved bytes to the last time it saw a stream unfinished\n\n")
+            string.push(
+                mut out,
+                ", from its first moved bytes to the last time it saw a stream unfinished\n\n",
+            )
         },
         None => string.push(mut out, "Bulk busy: never seen moving bytes\n\n"),
     }
     let under = list.len(s.contention.under)
     let apart = list.len(s.contention.apart)
     string.push(
-        mut out,
-        "Exchanges under bulk: \(under), partly under: \(s.contention.partial), apart: \(apart)\n\n",
+        mut out, "Exchanges under bulk: \(under), partly under: \(s.contention.partial), apart: \(apart)\n\n",
     )
     if under == 0 {
         string.push(
@@ -344,7 +347,13 @@ fn push_latency(mut out: String, name: String, samples: List[u64]) {
 
 /// Runs the workload to its end or its deadline. A client failure is returned after every
 /// task has ended or been cancelled.
-pub fn run(tasks: Tasks, n: Net, clock: Clock, r: Random, take plan: Run) -> Result[Outcome, Failure] waits {
+pub fn run(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+    r: Random,
+    take plan: Run,
+) -> Result[Outcome, Failure] waits {
     let contended = plan.small.requests > 0
     if contended && plan.clients != 1 {
         return Error(Plan("small requests need exactly one bulk client"))
@@ -445,8 +454,14 @@ pub fn run(tasks: Tasks, n: Net, clock: Clock, r: Random, take plan: Run) -> Res
         match bind(n, plan.v6, plan.max_mtu) {
             Ok(take bound) => {
                 let (take sock, _) = take bound
-                let (key_tx, key_rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
-                let (go_tx, go_rx): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
+                let (
+                    key_tx,
+                    key_rx,
+                ): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
+                let (
+                    go_tx,
+                    go_rx,
+                ): (Sender[Option[Bytes]], Receiver[Option[Bytes]]) = channel.new(1)
                 small_report = Some(take key_rx)
                 small_go = Some(take go_tx)
                 small_task = Some(task.spawn(
@@ -621,13 +636,22 @@ pub fn run(tasks: Tasks, n: Net, clock: Clock, r: Random, take plan: Run) -> Res
 }
 
 /// A contended run's summary, once both peers finished exactly the planned work.
-fn contention(plan: Run, bulk: ClientResult, served: Served, take s: SmallResult) -> Result[SmallOutcome, Failure] {
+fn contention(
+    plan: Run,
+    bulk: ClientResult,
+    served: Served,
+    take s: SmallResult,
+) -> Result[SmallOutcome, Failure] {
     if bulk.download.streams != plan.streams || served.streams != plan.streams {
-        return Error(Count("the bulk client finished \(bulk.download.streams) streams and the server answered \(served.streams) of \(plan.streams)"))
+        return Error(Count(
+            "the bulk client finished \(bulk.download.streams) streams and the server answered \(served.streams) of \(plan.streams)",
+        ))
     }
     let exchanges = list.len(s.spans)
     if exchanges != plan.small.requests || served.small != plan.small.requests {
-        return Error(Count("the small peer finished \(exchanges) exchanges and the server answered \(served.small) of \(plan.small.requests)"))
+        return Error(Count(
+            "the small peer finished \(exchanges) exchanges and the server answered \(served.small) of \(plan.small.requests)",
+        ))
     }
     let busy_ns = match bulk.moved_at {
         Some(from) => Some(since(bulk.pending_at, from)),
@@ -660,7 +684,9 @@ pub fn push_failure(mut out: String, f: Failure) {
     match f {
         Endpoint(text) => string.push(mut out, text),
         Fault(fault) => exchange.push_fault(mut out, fault),
-        PeerClosed(code) => string.push(mut out, "the peer closed the connection with code \(code)"),
+        PeerClosed(
+            code,
+        ) => string.push(mut out, "the peer closed the connection with code \(code)"),
         Ended(text) => string.push(mut out, text),
         Peer(text) => string.push(mut out, text),
         Silent(i) => string.push(mut out, "client \(i) ended before reporting its key"),
@@ -919,12 +945,16 @@ fn client(take p: ClientPlan) -> Result[ClientResult, Failure] waits {
         if now >= deadline {
             iroh.close(mut e, c, 0)
             flush(mut e, clock, mut sock)
-            return Error(TimedOut(match connected_at {
-                Some(_) => Transfer,
-                None => Connect,
-            }))
+            return Error(TimedOut(
+                match connected_at {
+                    Some(_) => Transfer,
+                    None => Connect,
+                },
+            ))
         }
-        if let Error(err) = iroh.drive(mut e, clock, mut sock, mut events, order.min(now + SLICE_NS, deadline)) {
+        if let Error(
+            err,
+        ) = iroh.drive(mut e, clock, mut sock, mut events, order.min(now + SLICE_NS, deadline)) {
             return Error(Endpoint(label(err)))
         }
         let at = host.mono_ns(clock)
@@ -1022,7 +1052,8 @@ fn client(take p: ClientPlan) -> Result[ClientResult, Failure] waits {
             pump(mut e, c, calls[k].s, mut calls[k].out, block, run.client.fill)?
         }
         // Finished streams count only for the bytes they carried: an empty stream moves none.
-        if watching && (result.upload.total_size + result.download.total_size > 0 || moving(calls)) {
+        if watching
+            && (result.upload.total_size + result.download.total_size > 0 || moving(calls)) {
             watching = false
             let first = host.mono_ns(clock)
             result.moved_at = Some(first)
@@ -1104,7 +1135,12 @@ fn moving(calls: List[Call]) -> bool noalloc {
 fn record(mut result: ClientResult, call: Call, up: u64, down: u64, upload: u64) {
     exchange.record(
         mut result.upload,
-        exchange.Transfer(duration_ns: since(up, call.opened_at), size: upload, ttfb_ns: 0, chunks: 0),
+        exchange.Transfer(
+            duration_ns: since(up, call.opened_at),
+            size: upload,
+            ttfb_ns: 0,
+            chunks: 0,
+        ),
     )
     let first = match call.inc.first_at {
         Some(t) => since(t, up),
@@ -1206,13 +1242,17 @@ fn small(take p: SmallPlan) -> Result[SmallResult, Failure] waits {
         if now >= deadline {
             iroh.close(mut e, c, 0)
             flush(mut e, clock, mut sock)
-            return Error(TimedOut(if connected {
-                Transfer
-            } else {
-                Connect
-            }))
+            return Error(TimedOut(
+                if connected {
+                    Transfer
+                } else {
+                    Connect
+                },
+            ))
         }
-        if let Error(err) = iroh.drive(mut e, clock, mut sock, mut events, order.min(now + SLICE_NS, deadline)) {
+        if let Error(
+            err,
+        ) = iroh.drive(mut e, clock, mut sock, mut events, order.min(now + SLICE_NS, deadline)) {
             return Error(Endpoint(label(err)))
         }
         let at = host.mono_ns(clock)
@@ -1396,7 +1436,9 @@ fn server(take p: ServerPlan) -> Result[Served, Failure] waits {
             flush(mut e, clock, mut sock)
             return Error(TimedOut(Transfer))
         }
-        if let Error(err) = iroh.drive(mut e, clock, mut sock, mut events, order.min(now + SLICE_NS, deadline)) {
+        if let Error(
+            err,
+        ) = iroh.drive(mut e, clock, mut sock, mut events, order.min(now + SLICE_NS, deadline)) {
             return Error(Endpoint(label(err)))
         }
         let at = host.mono_ns(clock)
@@ -1463,9 +1505,23 @@ fn server(take p: ServerPlan) -> Result[Served, Failure] waits {
         while k < list.len(answers) {
             if answers[k].replying {
                 if answers[k].small {
-                    pump(mut e, answers[k].c, answers[k].s, mut answers[k].out, small_block, run.small.server.fill)?
+                    pump(
+                        mut e,
+                        answers[k].c,
+                        answers[k].s,
+                        mut answers[k].out,
+                        small_block,
+                        run.small.server.fill,
+                    )?
                 } else {
-                    pump(mut e, answers[k].c, answers[k].s, mut answers[k].out, block, run.server.fill)?
+                    pump(
+                        mut e,
+                        answers[k].c,
+                        answers[k].s,
+                        mut answers[k].out,
+                        block,
+                        run.server.fill,
+                    )?
                 }
             }
             if answers[k].out.closed {
@@ -1496,7 +1552,13 @@ fn find(answers: List[Answer], c: quic.ConnectionHandle, s: quic.StreamId) -> Op
     None
 }
 
-fn answer(mut answers: List[Answer], c: quic.ConnectionHandle, s: quic.StreamId, side: Side, small: bool) {
+fn answer(
+    mut answers: List[Answer],
+    c: quic.ConnectionHandle,
+    s: quic.StreamId,
+    side: Side,
+    small: bool,
+) {
     if let None = find(answers, c, s) {
         list.push(
             mut answers,

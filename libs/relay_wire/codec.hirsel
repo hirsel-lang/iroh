@@ -68,7 +68,11 @@ fn batch_at(msg: Bytes, at: u64, batch: bool) -> Result[Batch, WireError] noallo
 /// Decodes one relay-to-client message under the negotiated version. The 64 KiB limit
 /// counts the body after the frame type, so the frame type is read first. Ids pass through
 /// `ids` as a stock client checks them.
-pub fn decode_relay(msg: Bytes, version: Version, mut ids: IdCache) -> Result[RelayMsg, WireError] noalloc {
+pub fn decode_relay(
+    msg: Bytes,
+    version: Version,
+    mut ids: IdCache,
+) -> Result[RelayMsg, WireError] noalloc {
     let (tag, body) = read_type(msg)?
     let t = known_type(tag)?
     let body_len = list.len(msg) - body
@@ -177,7 +181,12 @@ fn put_batch(mut out: Bytes, tag: u8, id: Bytes, b: Batch, contents: Bytes) {
 /// Appends a client-to-relay datagram message for `dst` carrying `contents[b.at ..
 /// b.at + b.len]`. A nonzero segment size selects the batch type. The whole message must
 /// fit in MAX_PACKET_SIZE, as a stock client checks before sending.
-pub fn put_client_datagrams(mut out: Bytes, dst: Bytes, b: Batch, contents: Bytes) -> Result[(), WireError] {
+pub fn put_client_datagrams(
+    mut out: Bytes,
+    dst: Bytes,
+    b: Batch,
+    contents: Bytes,
+) -> Result[(), WireError] {
     let body = check_batch(dst, b, contents)?
     let total = 1 + body
     if total > MAX_PACKET_SIZE {
@@ -195,7 +204,12 @@ pub fn put_client_datagrams(mut out: Bytes, dst: Bytes, b: Batch, contents: Byte
 
 /// Appends a relay-to-client datagram message from `src`. The body after the type must
 /// fit in MAX_PACKET_SIZE; a stock relay drops a larger packet instead of sending it.
-pub fn put_relay_datagrams(mut out: Bytes, src: Bytes, b: Batch, contents: Bytes) -> Result[(), WireError] {
+pub fn put_relay_datagrams(
+    mut out: Bytes,
+    src: Bytes,
+    b: Batch,
+    contents: Bytes,
+) -> Result[(), WireError] {
     let body = check_batch(src, b, contents)?
     if body > MAX_PACKET_SIZE {
         return Error(FrameTooLarge(body))
@@ -250,7 +264,11 @@ pub fn put_health(mut out: Bytes, problem: Bytes) -> Result[(), WireError] {
     Ok(())
 }
 
-pub fn put_restarting(mut out: Bytes, reconnect_in_ms: u32, try_for_ms: u32) -> Result[(), WireError] {
+pub fn put_restarting(
+    mut out: Bytes,
+    reconnect_in_ms: u32,
+    try_for_ms: u32,
+) -> Result[(), WireError] {
     reserve(mut out, 9)?
     list.push(mut out, frame_type_code(Restarting))
     list.put_word_be(mut out, reconnect_in_ms)

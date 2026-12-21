@@ -33,7 +33,9 @@ fn key_uses_bound_roles(r: Random) {
         fail("a key was accepted under another key's ID")
     }
     let (other, other_public) = key(r, "sign(ed25519) tls_serve")
-    if let Error(InvalidId) = iroh.from_key(r, ALPN, take other, list.slice(other_public, 0, 31)) {} else {
+    if let Error(
+        InvalidId,
+    ) = iroh.from_key(r, ALPN, take other, list.slice(other_public, 0, 31)) {} else {
         fail("a 31-byte ID was accepted")
     }
 }

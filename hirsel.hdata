@@ -1,11 +1,9 @@
 pkg_v1.Workspace(members: [
     "libs/blake3",
     "libs/exchange",
-    "libs/multipath",
     "libs/nat_traversal",
     "libs/packet_relay",
     "libs/packet_relay/service",
-    "libs/path_keys",
     "libs/paths",
     "libs/path_driver",
     "libs/relay_wire",
@@ -16,5 +14,8 @@ pkg_v1.Workspace(members: [
     "examples/transfer",
     "tests/direct",
     "tests/network_lab",
+    "tests/relay_ledger",
+    "tests/relay_ledger/stage",
+    "tests/relay_ledger/udp",
     "bench",
 ])
