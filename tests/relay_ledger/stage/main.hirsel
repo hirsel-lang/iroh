@@ -32,17 +32,6 @@ pub fn main(d: Dir, fixture: Dir) -> Result[(), Exit] waits {
     let template = read(fixture, "hirsel.hdata.in")
     let program = read(fixture, "main.hirsel")
     let workspace = read(fixture, "workspace.hdata.in")
-    for pkg in ["compute", "compute_lab", "completion_cost", "claim_rule", "fleet_kernel"] {
-        let mut current = string.new()
-        match std.file.read_string_bounded(d, mut current, "\(pkg)/hirsel.hdata", 1048576) {
-            Ok(_) => (),
-            Error(ReadError(Io(NotFound))) => {
-                let config = read(d, "\(pkg)/hirsel.hcfg")
-                result.unwrap(std.file.write(d, "\(pkg)/hirsel.hdata", string.as_bytes(config)))
-            },
-            Error(_) => fail("cannot read package manifest"),
-        }
-    }
     result.unwrap(std.dir.create_dir(d, "observers"))
     result.unwrap(std.file.write(d, "hirsel.hdata", string.as_bytes(workspace)))
     result.unwrap(std.file.write(d, "observers/hirsel.hdata", string.as_bytes(template)))

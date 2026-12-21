@@ -9,7 +9,7 @@ pkg_v1.Package(
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("lab", Path(package: "local/compute_lab", major: 1, path: "../compute_lab", authority: [])),
+        ("lab", Path(package: "local/compute_lab", major: 1, path: "../compute_lab", authority: [Dir, Stdout, Stderr])),
         ("compute", Path(package: "hirsel.ai/compute", major: 1, path: "../compute", authority: [])),
         ("fleet_kernel", Path(package: "fleet_kernel", major: 1, path: "../fleet_kernel", authority: [])),
     ],

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 here=$(cd -- "$(dirname -- "$0")" && pwd)
-revision=${HL_REV:-a9439be6c7c3f53a42e362333e1fdac32ec9bfa2}
+revision=${HL_REV:-c69f930669c86f7945214c648066ee01549ce6ce}
 mkdir -p owners/quota
 cd -- owners || exit 1
 git -C "${HL_GIT:?}" archive "$revision" core/programs/{compute,compute_lab,completion_cost,claim_rule,fleet_kernel,fleet/placement_pool.hirsel,fleet/live_control.hirsel} | tar -x --strip-components=2
