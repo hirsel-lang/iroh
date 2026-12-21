@@ -34,8 +34,8 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/quic",
                 major: 1,
-                root: "sha256:8fe390c44f6b3ab70608697fbdd4361a16dc1c3de53b79c1d6054a591da0d0f7",
-                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "e899d0555653ca97c27868e077456b516283f300", reference: None, dir: None),
+                root: "sha256:2b802f0e929560740589f366ad199cdeb771a40139672c8523eedab9b0535c20",
+                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "98f141b25f60e760a27f832710b5bf9a47cd2cf1", reference: None, dir: None),
                 authority: [Net, Clock, Random, Secret],
             ),
         ),
