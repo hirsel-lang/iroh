@@ -159,15 +159,69 @@ pub fn probe(
     challenge: u64,
 ) -> Result[Option[Addr], Reason] {
     check_round(mut d, mut ep, round, boot)?
-    let _ = nat_traversal.on_timeout(mut d.traversal, boot, round.ipv6) ?=> |_| Stale
+    next_probe(mut d, boot, round.ipv6, challenge)
+}
+
+pub fn traversal_timer(d: Driver) -> Option[u64] {
+    if d.lost != None {
+        return None
+    }
+    let Some(due) = nat_traversal.next_timeout_ns(d.traversal) else {
+        return None
+    }
+    Some(order.min(due, d.approval.expires))
+}
+
+fn next_probe(
+    mut d: Driver,
+    boot: u64,
+    ipv6: bool,
+    challenge: u64,
+) -> Result[Option[Addr], Reason] {
+    let _ = nat_traversal.on_timeout(mut d.traversal, boot, ipv6) ?=> |_| Stale
     let Some(addr) = nat_traversal.next_probe_addr(d.traversal) else {
         return Ok(None)
     }
-    if approved(d.approval, addr) == None {
+    let Some(TransportContact(carrier: Direct, ..)) = approved(d.approval, addr) else {
         return Error(Unauthorized)
     }
     nat_traversal.mark_probe_sent(mut d.traversal, boot, addr, challenge) ?=> |_| Exhausted
     Ok(Some(addr))
+}
+
+/// Server side. Drain authenticated reach-outs before selecting an initial probe or retry.
+pub fn reach_probe(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    boot: u64,
+    ipv6: bool,
+    challenge: u64,
+) -> Result[Option[Addr], Reason] {
+    let _ = take_reach_out(mut d, mut ep, boot, ipv6)?
+    next_probe(mut d, boot, ipv6, challenge)
+}
+
+/// Stop the server's probes for this address. Only the client can open a path.
+pub fn reach_response(
+    mut d: Driver,
+    mut ep: quic.Endpoint,
+    boot: u64,
+    ipv6: bool,
+    source: Addr,
+    challenge: u64,
+) -> Result[(), Reason] {
+    let _ = take_reach_out(mut d, mut ep, boot, ipv6)?
+    let response = nat_traversal.handle_path_response(
+        mut d.traversal,
+        boot,
+        nat_traversal.four_tuple_remote(source),
+        challenge,
+    )
+        ?=> |_| Stale
+    if !response.matched || response.unadvertised_remote {
+        return Error(Unvalidated)
+    }
+    Ok(())
 }
 
 pub fn response(

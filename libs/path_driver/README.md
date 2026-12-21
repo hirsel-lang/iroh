@@ -15,7 +15,7 @@ Bind each purpose to its approved context and profile. `Either` permits direct a
 
 Enable multipath and NAT traversal with `quic.set_multipath` and `quic.set_nat_traversal` before connecting or accepting. Bound the received frame queue. The server queues approved address changes through `quic.send_nat_frame`. The client calls `begin_round` with its approved local address. The driver requires both handshake offers and drains the connection’s authenticated controls in order before probing or accepting a response. Leave that queue to the driver. A local enqueue alone cannot make an address usable. Only approved direct addresses can become candidates.
 
-The caller handles transmission of the returned control frames, uses fresh challenge values with `probe` and passes matching responses to `response`. A later round invalidates earlier challenges. QUIC independently validates the new path. Connections without mutual offers can continue on a permitted fixed path.
+The caller transmits the returned control frames. Use `probe` and `response` on the client and `reach_probe` and `reach_response` on the server. Drain probes until `None` with a fresh challenge per send, then wake on new controls or the boot deadline from `traversal_timer`. The server consumes reach-outs automatically. Use `take_reach_out` only for optional notifications. Either peer can send the first probe. A matching response retires outstanding retries for its destination. A later round invalidates earlier challenges. Only the client opens a path, which QUIC validates independently. Connections without mutual offers can continue on a permitted fixed path.
 
 ## Observations
 
@@ -41,7 +41,7 @@ Supply complete typed dependencies with `observe_underlay` for each approved con
 
 Call `transit` with the original probe and hop for each history. It returns the union in first-seen order, or `None` if any span is unknown. Use `None` on missing histories or watch errors too. The history retains up to 64 changes per watch and 64 distinct dependencies per projected hop. Exceeding either limit makes the projection unknown. Supply both projections to the outstanding probe before its answer. The consumer checks authenticated results, actual probe issuance, freshness, independence and the decision policy.
 
-Use `traffic` to read cumulative QUIC datagrams and bytes accepted on each approved destination for the connection generation. Snapshot each contact separately across migration. A prepared batch adds nothing until `committed` accepts its prefix. Keep independent application delivery evidence and outer relay framing charges.
+Use `traffic` to read cumulative counters per approved contact and connection generation. Snapshot each contact separately across migration. Output `datagrams` and `bytes` count only the prefix accepted by `committed`. Input `received_datagrams` and `received_bytes` count packets admitted to QUIC, including duplicates. Empty or out-of-bounds inputs are unauthorized and inputs over the contact MTU return `Unsupported`. Neither contributes traffic. Keep independent application delivery evidence and outer relay framing charges.
 
 ### Joining checked witness legs
 

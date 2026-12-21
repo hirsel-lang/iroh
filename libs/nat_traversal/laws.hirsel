@@ -163,6 +163,14 @@ fn retry_delay_schedule_server_ipv6() -> Result[(), ()] {
     assert(!resp.unadvertised_remote)
     assert(nat_traversal.retry_delay_ns(s) == None)
     assert(nat_traversal.pending_path_open_count(s) == 0)
+    let late = result
+        .unwrap(nat_traversal.handle_path_response(
+        mut s,
+        now,
+        nat_traversal.four_tuple(Some(local_ip), remote),
+        1,
+    ))
+    assert(!late.matched && nat_traversal.next_timeout_ns(s) == None)
     match nat_traversal.pop_pending_path_open(mut s, now) {
         Error(WrongConnectionSide) => {},
         _ => fail("server must never pop pending path opens"),
@@ -219,6 +227,11 @@ fn retry_delay_schedule_client_ipv6_and_path_open() -> Result[(), ()] {
     assert(nat_traversal.retry_delay_ns(c) == None)
     assert(nat_traversal.pending_path_open_count(c) == 1)
     assert(result.unwrap(nat_traversal.pop_pending_path_open(mut c, now)) == Some(tuple))
+    for token in 1u64 .. 7 {
+        let late = result.unwrap(nat_traversal.handle_path_response(mut c, now, tuple, token))
+        assert(!late.matched && !late.should_open_path)
+    }
+    assert(nat_traversal.next_timeout_ns(c) == None)
     assert(result.unwrap(nat_traversal.pop_pending_path_open(mut c, now)) == None)
     Ok(())
 }

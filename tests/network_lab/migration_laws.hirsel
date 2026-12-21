@@ -543,22 +543,43 @@ fn guarded_quic_prefix_reaches_socket(r: Random, n: Net, host_clock: Clock) wait
     )
     let actual = result.unwrap(path_driver.traffic(pair.client.driver, addr))
     assert(actual.bytes == list.len(buf) && actual.datagrams == list.len(packets))
-    for packet in packets {
-        let UdpPacket(at, len, ecn, ..) = packet
-        quic.receive_datagram(
+    let mut oversized = list.filled(1453, 0u8)
+    assert(
+        path_driver.receive(
+            mut pair.server.driver,
             mut pair.server.ep,
+            pair.now,
+            pair.now,
+            path_driver.Packet(from: network_lab.CLIENT, ecn: 0, at: 0, len: 1453),
+            mut oversized,
             mut pair.server.events,
-            host.mono_ns(clock),
-            network_lab.CLIENT,
-            ecn,
-            mut buf,
-            at,
-            len,
         )
+            == Error(Unsupported),
+    )
+    for copies in 1u64 .. 3 {
+        let mut input = clone(buf)
+        for packet in packets {
+            let UdpPacket(at, len, ecn, ..) = packet
+            result
+                .unwrap(path_driver.receive(
+                mut pair.server.driver,
+                mut pair.server.ep,
+                pair.now,
+                host.mono_ns(clock),
+                path_driver.Packet(from: network_lab.CLIENT, ecn, at, len),
+                mut input,
+                mut pair.server.events,
+            ))
+        }
+        let received = result.unwrap(path_driver.traffic(pair.server.driver, network_lab.CLIENT))
+        assert(received.received_bytes == copies * list.len(buf))
+        assert(received.received_datagrams == copies * list.len(packets))
+        assert(received.datagrams == 0 && received.bytes == 0 && received.carrier == Direct)
     }
     let mut got: Bytes = list.with_capacity(32)
     let _ = result.unwrap(quic.read(mut pair.server.ep, pair.server.handle, pair.stream, mut got))
     assert(got == b"one effect")
+    assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 10)
 }
 
 @test
@@ -676,8 +697,17 @@ fn migration_one_way_full_size_on_one_stream(r: Random) {
         fail("no fallback")
     }
     let before = accepted(pair, network_lab.SERVER, Transit)
+    let relay = result.unwrap(path_driver.traffic(pair.server.driver, network_lab.CLIENT))
+    let direct = result.unwrap(path_driver.traffic(pair.server.driver, network_lab.CLIENT_ALT))
     network_lab.expect_echo(mut pair, body)
     assert(accepted(pair, network_lab.SERVER, Transit) - before > 4096)
+    let recovered = result.unwrap(path_driver.traffic(pair.server.driver, network_lab.CLIENT))
+    assert(recovered.carrier == Transit && recovered.received_datagrams > relay.received_datagrams)
+    assert(
+        recovered.received_bytes - relay.received_bytes
+            == accepted(pair, network_lab.SERVER, Transit) - before,
+    )
+    assert(direct.received_bytes > 4096 && direct.carrier == Direct)
     network_lab.inject(mut pair.net, network_lab.ClientMtu(1452))
     network_lab.run_for(mut pair, 100 * network_lab.MS)
     assert(accepted(pair, network_lab.SERVER_NEW, Direct) == 0)
@@ -841,6 +871,91 @@ fn negotiated_client_checks_hints_before_probing(r: Random) {
         fail("relay address accepted for a direct reach-out")
     }
     assert(list.len(quic.paths(pair.server.ep, pair.server.handle)) == 1)
+}
+
+@test
+fn negotiated_probes_in_either_order_stop_on_the_first_response(r: Random) {
+    for server_first in [true, false] {
+        let mut p = network_lab.connect(r, network_lab.router(792, false, false), true)
+        let local = network_lab.CLIENT_ALT
+        let remote = network_lab.SERVER_ALT
+        network_lab.advertise(mut p, 0, remote)
+        let round = network_lab.request_path(mut p, local, remote, 1)
+        network_lab.run_for(mut p, 20 * network_lab.MS)
+        let start = p.now
+        for server in [server_first, !server_first] {
+            if server {
+                assert(
+                    path_driver.reach_probe(mut p.server.driver, mut p.server.ep, start, false, 1)
+                        == Ok(Some(local)),
+                )
+            } else {
+                assert(
+                    path_driver.probe(mut p.client.driver, mut p.client.ep, round, start, 2)
+                        == Ok(Some(remote)),
+                )
+            }
+        }
+        let due = start + 33300000
+        assert(path_driver.traversal_timer(p.server.driver) == Some(due))
+        assert(
+            path_driver.reach_response(
+                mut p.server.driver,
+                mut p.server.ep,
+                start,
+                false,
+                network_lab.CLIENT_NEW,
+                1,
+            )
+                == Error(Unvalidated),
+        )
+        assert(
+            path_driver.reach_probe(mut p.server.driver, mut p.server.ep, due - 1, false, 3)
+                == Ok(None),
+        )
+        assert(
+            path_driver.reach_probe(mut p.server.driver, mut p.server.ep, due, false, 3)
+                == Ok(Some(local)),
+        )
+        assert(
+            path_driver.probe(mut p.client.driver, mut p.client.ep, round, due, 4)
+                == Ok(Some(remote)),
+        )
+        p.now = due
+        result
+            .unwrap(path_driver.reach_response(
+            mut p.server.driver,
+            mut p.server.ep,
+            due,
+            false,
+            local,
+            3,
+        ))
+        assert(
+            path_driver.reach_response(mut p.server.driver, mut p.server.ep, due, false, local, 1)
+                == Error(Unvalidated),
+        )
+        assert(path_driver.traversal_timer(p.server.driver) == None)
+        assert(list.len(quic.paths(p.server.ep, p.server.handle)) == 1)
+        let path = result
+            .unwrap(path_driver.response(
+            mut p.client.driver,
+            mut p.client.ep,
+            round,
+            due,
+            due,
+            remote,
+            2,
+        ))
+        assert(
+            path_driver.response(mut p.client.driver, mut p.client.ep, round, due, due, remote, 4)
+                == Error(Unvalidated),
+        )
+        assert(path_driver.traversal_timer(p.client.driver) == None)
+        promote(mut p, path, remote)
+        network_lab.echo(mut p, b"one stream")
+        network_lab.check_session(p)
+    }
 }
 
 @test

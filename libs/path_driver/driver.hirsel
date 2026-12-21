@@ -480,6 +480,8 @@ pub type Traffic: key {
     carrier: Carrier,
     datagrams: u64,
     bytes: u64,
+    received_datagrams: u64,
+    received_bytes: u64,
 }
 
 fn counters(d: Driver, c: TransportContact) -> Traffic {
@@ -492,18 +494,23 @@ fn counters(d: Driver, c: TransportContact) -> Traffic {
             carrier: c.carrier,
             datagrams: 0,
             bytes: 0,
+            received_datagrams: 0,
+            received_bytes: 0,
         ),
     )
 }
 
-/// Accepted QUIC datagrams per approved destination over this binding.
-/// Includes validation and retransmission traffic. Delivery requires independent evidence.
+/// Committed output and input admitted to QUIC per contact over this binding.
+/// Includes validation, duplicates and retransmissions. It cannot prove delivery.
 pub fn traffic(d: Driver, addr: Addr) -> Result[Traffic, Reason] {
     let Some(c) = approved(d.approval, addr) else {
         return Error(Unauthorized)
     }
     let count = counters(d, c)
-    if count.bytes == int.U64_MAX || count.datagrams == int.U64_MAX {
+    if count.bytes == int.U64_MAX
+        || count.datagrams == int.U64_MAX
+        || count.received_bytes == int.U64_MAX
+        || count.received_datagrams == int.U64_MAX {
         return Error(Exhausted)
     }
     Ok(count)
@@ -608,9 +615,16 @@ pub fn receive(
             let Some(c) = approved(d.approval, from) else {
                 return Error(Unauthorized)
             }
-            if at > list.len(data) || len > list.len(data) - at {
+            if len == 0 || at > list.len(data) || len > list.len(data) - at {
                 return Error(Unauthorized)
             }
+            if len > int.widen(c.mtu) {
+                return Error(Unsupported)
+            }
+            let mut count = counters(d, c)
+            count.received_datagrams = int.saturating_add(count.received_datagrams, 1)
+            count.received_bytes = int.saturating_add(count.received_bytes, len)
+            map.insert(mut d.traffic, from, count)
             changed(mut d, c, false)
             quic.receive_datagram(mut ep, mut events, mono, from, ecn, mut data, at, len)
         },

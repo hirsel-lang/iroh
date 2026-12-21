@@ -1031,6 +1031,18 @@ fn enqueue_pending_path_open_back(
     Ok(())
 }
 
+// One successful attempt resolves every outstanding retry for this destination.
+fn complete_probe(mut s: State, remote: Addr) {
+    let mut i = list.len(s.sent_challenges)
+    while i > 0 {
+        i -= 1
+        if s.sent_challenges[i].remote == remote {
+            let _ = list.remove(mut s.sent_challenges, i)
+        }
+    }
+    remove_pending_probe(mut s.pending_probes, remote)
+}
+
 /// Matches a received PATH_RESPONSE against live sent probes.
 /// Only Client sets should_open_path = true and enqueues the FourTuple for path opening.
 pub fn handle_path_response(
@@ -1073,8 +1085,7 @@ pub fn handle_path_response(
         Client => {
             let max_opens: u64 = int.widen(s.config.max_pending_path_opens)
             enqueue_pending_path_open_back(mut s.paths_to_be_opened, max_opens, src, now_ns)?
-            let _ = list.remove(mut s.sent_challenges, idx)
-            remove_pending_probe(mut s.pending_probes, expected_remote)
+            complete_probe(mut s, expected_remote)
             let canonical_remote = canonicalize_addr(src.remote)
             let mut matched_advertised = false
             for i in 0u64 .. list.len(s.client_remotes) {
@@ -1093,8 +1104,7 @@ pub fn handle_path_response(
             ))
         },
         Server => {
-            let _ = list.remove(mut s.sent_challenges, idx)
-            remove_pending_probe(mut s.pending_probes, expected_remote)
+            complete_probe(mut s, expected_remote)
             let mut matched_advertised = false
             for i in 0u64 .. list.len(s.server_remotes) {
                 if s.server_remotes[i].addr == src.remote {
