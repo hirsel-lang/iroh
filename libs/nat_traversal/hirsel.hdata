@@ -14,7 +14,7 @@ pkg_v1.Package(
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         (
             "multipath",
-            Published(package: "hirsel.ai/multipath", major: 1, root: "sha256:487e37708a435831792249fbb1b836d2884008f931009d8a61659007a004f6dd", locator: Store,
+            Published(package: "hirsel.ai/multipath", major: 1, root: "sha256:487e37708a435831792249fbb1b836d2884008f931009d8a61659007a004f6dd", locator: Git(url: "https://github.com/hirsel-lang/iroh", rev: "16efcc4fada89d256c11546853962d6f0edac189", reference: None, dir: Some("libs/multipath")),
                 authority: [],
             ),
         ),
