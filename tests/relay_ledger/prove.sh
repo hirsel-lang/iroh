@@ -4,7 +4,7 @@
 # the exact package used by the native service, including its private helpers.
 set -eu
 here=$(cd -- "$(dirname -- "$0")" && pwd)
-export HIRSEL_JOBS=2
+export HIRSEL_MAX_JOBS=2
 work=$(mktemp -d "${SCRATCH:?}/ledger-proof.XXXXXXXX")
 echo "$work"
 cd -- "$work" || exit 1

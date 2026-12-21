@@ -27,7 +27,7 @@ Use [relay](libs/relay/README.md) to sign in over a verified WebSocket. The [tra
 
 ## Tests and benchmarks
 
-Use a Hirsel 0.6 development kit with the standard library and workspace support. The [workspace manifest](hirsel.hdata) lists integrated members. To discover the available test definitions, run `hirsel test --workspace --list --frozen --package-store vendor`. Run a package with `hirsel test DIR --frozen --package-store vendor` or select a specific definition with `hirsel test --workspace --frozen --package-store vendor --exact DEFINITION`. A listing shows coverage available to run. Check executed test bodies and exit status separately.
+Use a Hirsel 0.6 development kit with the standard library and workspace support. The [workspace manifest](hirsel.hdata) lists integrated members. To discover the available test definitions, run `hirsel test . --all --workspace --list --frozen --package-store vendor`. Run a package with `hirsel test DIR --all --frozen --package-store vendor` or select a specific definition with `hirsel test . --all --workspace --frozen --package-store vendor --exact DEFINITION`. A listing shows coverage available to run. Check executed test bodies and exit status separately.
 
 See the [relay isolation checks](tests/relay_isolation/README.md) for the frozen client builds and the missing-import refusal.
 

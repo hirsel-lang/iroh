@@ -89,7 +89,7 @@ on the IPv4 and IPv6 loopback addresses. The size suffixes are binary, so `1M` m
 
 ```sh
 hirsel check bench --frozen
-hirsel test bench --frozen --rerun
+hirsel test bench --all --frozen --rerun
 hirsel run bench --frozen --package-store vendor -- --clients 2 --streams 8 --max-streams 4 --upload-size 1M --download-size 100M
 ```
 

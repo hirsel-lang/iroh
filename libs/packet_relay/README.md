@@ -54,7 +54,7 @@ service and recover. A missing balance requires operator intervention.
    each released attempt. Both count framed bytes on their respective leg.
    Record socket completion and application delivery independently.
 
-Run `hirsel test libs/packet_relay/service -j2` from the workspace. The
+Run `hirsel test libs/packet_relay/service --all -j2` from the workspace. The
 constraint laws use deterministic aliases, a synthetic owner grouping for
 the ASN case and a virtual clock. A rejected refresh keeps the old binding.
 At the exact deadline the entry expires. After cleanup a fresh deadline is
