@@ -238,7 +238,12 @@ fn serve(take job: Peer) -> Seen waits {
         }
     }
     let mut response: Bytes = list.new()
-    if o.status == 426 {
+    if o.status == 403 {
+        list.append(
+            mut response,
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )
+    } else if o.status == 426 {
         list.append(
             mut response,
             b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -504,6 +509,15 @@ fn signature_for_another_relay_url_is_denied(
 /// oracle: upstream handshake auth-negative test and ServerDeniesAuth's default reason.
 @test
 fn access_denial_reports_the_server_reason(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let mut forbidden = opening(b"iroh-relay-v3", challenge_frame())
+    forbidden.status = 403
+    let (upgrade, rejected) = attempt(n, c, tasks, take forbidden, "/", 5000)
+    match upgrade {
+        Some(Socket(HttpStatus(403))) => {},
+        _ => fail(named("lost forbidden WebSocket upgrade", upgrade)),
+    }
+    unsigned(rejected, "client sent frames after 403")
+    assert(!rejected.auth_header)
     let mut o = opening(b"iroh-relay-v3", challenge_frame())
     o.admit = false
     let (refusal, seen) = attempt(n, c, tasks, take o, "/", 5000)
