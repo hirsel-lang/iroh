@@ -238,9 +238,9 @@ fn stalled(dir: Dir, out: Stdout, shared: bool) waits {
 fn control_service_during_bulk_stall(dir: Dir, out: Stdout) -> Result[(), ()] waits {
     assert(!trips(2000000000) && trips(2000000001))
     for shared in [false, true] {
-        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
-        let d = result.unwrap(host.mkdtemp(dir, mut name))
+        let (d, take name) = pool_dir(dir)
         stalled(d, out, shared)
+        result.unwrap(std.dir.remove_all(dir, name))
     }
     Ok(())
 }

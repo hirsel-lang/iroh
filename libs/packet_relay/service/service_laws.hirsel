@@ -1,3 +1,9 @@
+fn pool_dir(parent: Dir) -> (Dir, String) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(std.dir.create_temp(parent, mut name))
+    (dir, take name)
+}
+
 fn start(dir: Dir, pool: Pool, units: u64, cap: Limits) -> Service waits {
     result.unwrap(fund(dir, pool, units))
     let (take service, _) = result.unwrap(recover(dir, pool, cap))
@@ -27,7 +33,8 @@ fn route(mut s: Service, id: u64, class: Class, now: u64) -> (Mapping, Session, 
 }
 
 @test
-fn public_slot_and_handle_never_grant_service(dir: Dir) -> Result[(), ()] waits {
+fn public_slot_and_handle_never_grant_service(parent: Dir) -> Result[(), ()] waits {
+    let (dir, take path) = pool_dir(parent)
     let mut s = start(dir, Transit(1), 1024, limits(4, 4, 4))
     let mut g = grant(1, 1, 1, 1, 200)
     g.class = Control
@@ -72,6 +79,8 @@ fn public_slot_and_handle_never_grant_service(dir: Dir) -> Result[(), ()] waits 
         sent.destination == 999 && result.unwrap(packet_relay.receive(c, sent.wire)) == [7u8, 8, 9],
     )
     assert(result.is_err(packet_relay.receive(c, wire)))
+    result.unwrap(close(take s))
+    result.unwrap(std.dir.remove_all(parent, path))
     Ok(())
 }
 
@@ -79,8 +88,7 @@ fn public_slot_and_handle_never_grant_service(dir: Dir) -> Result[(), ()] waits 
 fn last_credit_and_return_replay(dir: Dir) -> Result[(), ()] waits {
     // Enumerate both serializations at the single writer and refuse a second writer.
     for seed in 0u64 .. 2 {
-        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
-        let d = result.unwrap(host.mkdtemp(dir, mut name))
+        let (d, take name) = pool_dir(dir)
         let cap = limits(4, 4, 4)
         let mut s = start(d, Relay(7), 74, cap)
         assert(result.is_err(recover(d, Relay(7), cap)))
@@ -132,12 +140,14 @@ fn last_credit_and_return_replay(dir: Dir) -> Result[(), ()] waits {
                 ),
         )
         result.unwrap(close(take fresh))
+        result.unwrap(std.dir.remove_all(dir, name))
     }
     Ok(())
 }
 
 @test
-fn restart_strands_unknown_only_once(dir: Dir) -> Result[(), ()] waits {
+fn restart_strands_unknown_only_once(parent: Dir) -> Result[(), ()] waits {
+    let (dir, take path) = pool_dir(parent)
     let cap = limits(4, 4, 4)
     let mut s = start(dir, Transit(7), 148, cap)
     let (h, x, take wire) = route(mut s, 1, Bulk, 0)
@@ -174,11 +184,13 @@ fn restart_strands_unknown_only_once(dir: Dir) -> Result[(), ()] waits {
     let (take again, take next) = result.unwrap(recover(dir, Transit(7), cap))
     assert(next.balance == expected && list.len(next.deltas) == 0)
     result.unwrap(close(take again))
+    result.unwrap(std.dir.remove_all(parent, path))
     Ok(())
 }
 
 @test
-fn blocked_bulk_does_not_consume_control(dir: Dir) -> Result[(), ()] waits {
+fn blocked_bulk_does_not_consume_control(parent: Dir) -> Result[(), ()] waits {
+    let (dir, take path) = pool_dir(parent)
     let mut cap = limits(4, 4, 4)
     cap.rate = 148
     let mut s = start(dir, Transit(9), 2048, cap)
@@ -203,11 +215,14 @@ fn blocked_bulk_does_not_consume_control(dir: Dir) -> Result[(), ()] waits {
     let returned = option.unwrap(result.unwrap(expire(mut s, Bulk, 100)))
     assert(returned.units == 148 && returned.to_state == Available)
     assert(result.unwrap(expire(mut s, Bulk, 100)) == None)
+    result.unwrap(close(take s))
+    result.unwrap(std.dir.remove_all(parent, path))
     Ok(())
 }
 
 @test
-fn final_release_rechecks_deadline_and_withdrawal(dir: Dir) -> Result[(), ()] waits {
+fn final_release_rechecks_deadline_and_withdrawal(parent: Dir) -> Result[(), ()] waits {
+    let (dir, take path) = pool_dir(parent)
     let mut cap = limits(4, 4, 4)
     cap.idle = 10
     cap.queued = 128
@@ -226,13 +241,15 @@ fn final_release_rechecks_deadline_and_withdrawal(dir: Dir) -> Result[(), ()] wa
     assert(result.is_err(issue(mut s, Bulk, h.reservation_id, 12)))
     assert(result.unwrap(expire(mut s, Bulk, 12)) == None)
     assert(timer(s, Bulk) == None)
+    result.unwrap(close(take s))
+    result.unwrap(std.dir.remove_all(parent, path))
     Ok(())
 }
 
 @test
-fn mapping_is_scoped_to_its_pool(dir: Dir) -> Result[(), ()] waits {
-    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
-    let other = result.unwrap(host.mkdtemp(dir, mut name))
+fn mapping_is_scoped_to_its_pool(parent: Dir) -> Result[(), ()] waits {
+    let (dir, take path) = pool_dir(parent)
+    let (other, _) = pool_dir(dir)
     let cap = limits(4, 4, 4)
     let mut a = start(dir, Transit(7), 2048, cap)
     let mut b = start(other, Relay(7), 2048, cap)
@@ -241,6 +258,9 @@ fn mapping_is_scoped_to_its_pool(dir: Dir) -> Result[(), ()] waits {
     assert(enqueue(mut b, Some(x), h, left, 10, 0, 0) == Error(Stale))
     assert(enqueue(mut a, Some(x), h, right, 10, 0, 0) == Error(BadFrame))
     assert(result.is_err(withdraw(mut a, k)))
+    result.unwrap(close(take a))
+    result.unwrap(close(take b))
+    result.unwrap(std.dir.remove_all(parent, path))
     Ok(())
 }
 
@@ -316,7 +336,8 @@ fn cuts_preserve_debit_cancel_and_unknown(tasks: Tasks) -> Result[(), ()] waits 
 }
 
 @test
-fn blocked_bulk_cannot_take_funded_control_credit(dir: Dir) -> Result[(), ()] waits {
+fn blocked_bulk_cannot_take_funded_control_credit(parent: Dir) -> Result[(), ()] waits {
+    let (dir, take path) = pool_dir(parent)
     let mut cap = limits(4, 4, 4)
     cap.queued = 148
     cap.control_reserve = 74
@@ -328,11 +349,14 @@ fn blocked_bulk_cannot_take_funded_control_credit(dir: Dir) -> Result[(), ()] wa
     let d = result.unwrap(enqueue(mut s, Some(y), b, right, 100, 0, 1))
     let _ = result.unwrap(charge(mut s, Control, d.reservation_id, 2))
     let _ = result.unwrap(issue(mut s, Control, d.reservation_id, 3))
+    result.unwrap(close(take s))
+    result.unwrap(std.dir.remove_all(parent, path))
     Ok(())
 }
 
 @test
-fn losing_the_fence_cannot_refund_spent_bytes(dir: Dir) -> Result[(), ()] waits {
+fn losing_the_fence_cannot_refund_spent_bytes(parent: Dir) -> Result[(), ()] waits {
+    let (dir, take path) = pool_dir(parent)
     let cap = limits(4, 4, 4)
     let mut s = start(dir, Transit(1), 74, cap)
     let (a, x, take left) = route(mut s, 1, Bulk, 0)
@@ -344,6 +368,7 @@ fn losing_the_fence_cannot_refund_spent_bytes(dir: Dir) -> Result[(), ()] waits 
     let (take service, take r) = result.unwrap(recover(dir, Transit(1), cap))
     assert(r.balance.spent == 74 && r.balance.available == 0)
     result.unwrap(close(take service))
+    result.unwrap(std.dir.remove_all(parent, path))
     Ok(())
 }
 
