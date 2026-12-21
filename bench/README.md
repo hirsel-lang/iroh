@@ -61,7 +61,7 @@ the largest sample, so it prints as `unresolved, needs <n> samples`. P50 needs 2
 10, P95 20 and P99 100.
 
 ```sh
-hirsel run bench -- --small-requests 300 --download-size 256M
+hirsel run bench --frozen --package-store vendor -- --small-requests 300 --download-size 256M
 ```
 
 These numbers describe one loopback run. They are not a qualified comparison.
@@ -90,7 +90,7 @@ on the IPv4 and IPv6 loopback addresses. The size suffixes are binary, so `1M` m
 ```sh
 hirsel check bench --frozen
 hirsel test bench --frozen --rerun
-hirsel run bench -- --clients 2 --streams 8 --max-streams 4 --upload-size 1M --download-size 100M
+hirsel run bench --frozen --package-store vendor -- --clients 2 --streams 8 --max-streams 4 --upload-size 1M --download-size 100M
 ```
 
 The [exchange library](../libs/exchange/README.md) defines the byte checks and statistics.

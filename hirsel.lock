@@ -16,6 +16,14 @@ pkg_v1.Lock(
             ),
             edges: [],
         )),
+        ("hirsel.ai/cli@2", LockRow(
+            kind: Published(
+                version: "2.0.0",
+                root: "sha256:80cbe8e1d57439214553517bf6bb4a4114525865537c8cd86e81a4fd3bf22364",
+                source: Store,
+            ),
+            edges: ["hirsel.ai/markdown@1", "hirsel.ai/term@1", "std@1"],
+        )),
         ("hirsel.ai/exchange@1", LockRow(
             kind: Member(
                 version: "1.0.0",
@@ -29,6 +37,14 @@ pkg_v1.Lock(
                 dir: "iroh",
             ),
             edges: ["hirsel.ai/quic@1", "std@1"],
+        )),
+        ("hirsel.ai/markdown@1", LockRow(
+            kind: Published(
+                version: "1.0.3",
+                root: "sha256:ab1a6c8332755d7638394d46af1a54fa41439056b06632994f350fce4028f53a",
+                source: Via("hirsel.ai/cli@2"),
+            ),
+            edges: ["std@1"],
         )),
         ("hirsel.ai/multipath@1", LockRow(
             kind: Published(
@@ -110,12 +126,20 @@ pkg_v1.Lock(
             ),
             edges: ["std@1"],
         )),
+        ("hirsel.ai/term@1", LockRow(
+            kind: Published(
+                version: "1.1.0",
+                root: "sha256:a9c231cab7c9fa8901ed76da6bb04f003c1a8efb66c69b50c381febd56de2460",
+                source: Via("hirsel.ai/cli@2"),
+            ),
+            edges: ["std@1"],
+        )),
         ("local/iroh_bench@1", LockRow(
             kind: Member(
                 version: "1.0.0",
                 dir: "bench",
             ),
-            edges: ["hirsel.ai/exchange@1", "hirsel.ai/iroh@1", "hirsel.ai/quic@1", "std@1"],
+            edges: ["hirsel.ai/cli@2", "hirsel.ai/exchange@1", "hirsel.ai/iroh@1", "hirsel.ai/quic@1", "std@1"],
         )),
         ("local/iroh_direct@1", LockRow(
             kind: Member(

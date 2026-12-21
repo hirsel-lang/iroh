@@ -25,19 +25,19 @@ pub fn main(
     out: Stdout,
     err: Stderr,
 ) -> Result[(), Exit] waits {
-    let mut settings = config.new(None, a, 7)
-    let clients = config.u64_or(mut settings, "CLIENTS", 1)
-    let streams = config.u64_or(mut settings, "STREAMS", 1)
-    let max_streams = config.u64_or(mut settings, "MAX_STREAMS", 1)
-    let download_text = config.string_or(mut settings, "DOWNLOAD_SIZE", "1G")
-    let upload_text = config.string_or(mut settings, "UPLOAD_SIZE", "0")
-    let v6 = config.bool_or(mut settings, "USE_IPV6", false)
-    let max_mtu = config.u64_or(mut settings, "MAX_MTU", 1452)
-    let timeout_s = config.u64_or(mut settings, "TIMEOUT", bench.DEFAULT_LIMIT_NS / 1000000000)
-    let small_requests = config.u64_or(mut settings, "SMALL_REQUESTS", 0)
-    if let Error(errors) = config.finish(take settings) {
+    let mut settings = cli.config.new(None, a, 7)
+    let clients = cli.config.u64_or(mut settings, "CLIENTS", 1)
+    let streams = cli.config.u64_or(mut settings, "STREAMS", 1)
+    let max_streams = cli.config.u64_or(mut settings, "MAX_STREAMS", 1)
+    let download_text = cli.config.string_or(mut settings, "DOWNLOAD_SIZE", "1G")
+    let upload_text = cli.config.string_or(mut settings, "UPLOAD_SIZE", "0")
+    let v6 = cli.config.bool_or(mut settings, "USE_IPV6", false)
+    let max_mtu = cli.config.u64_or(mut settings, "MAX_MTU", 1452)
+    let timeout_s = cli.config.u64_or(mut settings, "TIMEOUT", bench.DEFAULT_LIMIT_NS / 1000000000)
+    let small_requests = cli.config.u64_or(mut settings, "SMALL_REQUESTS", 0)
+    if let Error(errors) = cli.config.finish(take settings) {
         let mut text = string.new()
-        config.push_errors(mut text, errors)
+        cli.config.push_errors(mut text, errors)
         return usage_error(err, text)
     }
     let Some(download) = exchange.parse_size(download_text) else {

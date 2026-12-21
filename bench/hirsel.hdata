@@ -6,10 +6,10 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [
         ("peers.hirsel", "bench"),
-        ("config.hirsel", "config"),
         ("main.hirsel", "main"),
     ],
     dependencies: [
+        ("cli", Published(package: "hirsel.ai/cli", major: 2, root: "sha256:80cbe8e1d57439214553517bf6bb4a4114525865537c8cd86e81a4fd3bf22364", locator: Store, authority: [Stdout, Stderr, Env, Args])),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         (
             "exchange",
