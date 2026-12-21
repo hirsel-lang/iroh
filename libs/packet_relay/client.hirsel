@@ -1,5 +1,10 @@
 pub type Refusal: key = BadFrame | UnsupportedVersion
 
+// Disjoint from the stock relay frame space even when a slot is a valid endpoint ID.
+const TO_SERVICE: u8 = 0x30
+
+pub const TO_ENDPOINT: u8 = 0x31
+
 pub opaque type Client {
     handle: Bytes,
     mtu: u64
@@ -13,6 +18,16 @@ pub fn installed(raw: Bytes, version: u8, mtu: u64) -> Result[Client, Refusal] {
     if list.len(raw) != 32 || mtu <= 34 || mtu > relay_wire.MAX_PACKET_SIZE {
         return Error(BadFrame)
     }
+    let pool: u64 = list.word_be(raw, 0)
+    if pool != 1 && pool != 2 {
+        return Error(BadFrame)
+    }
+    for offset in [8u64, 16, 24] {
+        let value: u64 = list.word_be(raw, offset)
+        if value == 0 {
+            return Error(BadFrame)
+        }
+    }
     Ok(Client(handle: clone(raw), mtu))
 }
 
@@ -24,19 +39,24 @@ pub fn frame(c: Client, packet: Bytes, ecn: u8) -> Result[Bytes, Refusal] {
     let mut wire: Bytes = list.new()
     let batch = relay_wire.Batch(ecn, segment: 0, at: 0, len: n)
     relay_wire.put_client_datagrams(mut wire, c.handle, batch, packet) ?=> |_| BadFrame
+    let _ = list.set(mut wire, 0, TO_SERVICE)
     Ok(take wire)
 }
 
-pub fn check_frame(h: Bytes, wire: Bytes, mtu: u64, kind: relay_wire.FrameType) -> bool {
+fn check_frame(h: Bytes, wire: Bytes, mtu: u64, tag: u8) -> bool {
     list.len(wire) > 34
         && list.len(wire) <= mtu
-        && wire[0] == relay_wire.frame_type_code(kind)
+        && wire[0] == tag
         && list.slice(wire, 1, 33) == h
         && wire[33] <= 3
 }
 
+pub fn check_request(h: Bytes, wire: Bytes, mtu: u64) -> bool {
+    check_frame(h, wire, mtu, TO_SERVICE)
+}
+
 pub fn receive(c: Client, wire: Bytes) -> Result[Bytes, Refusal] {
-    if !check_frame(c.handle, wire, c.mtu, RelayToClientDatagram) {
+    if !check_frame(c.handle, wire, c.mtu, TO_ENDPOINT) {
         return Error(BadFrame)
     }
     Ok(clone(list.slice(wire, 34, list.len(wire))))

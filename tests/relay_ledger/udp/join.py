@@ -60,7 +60,7 @@ def exercise(pool, outcome, worker_loss):
         leg(writer, 2, dst)
         expect(writer, "sent cancel=Stale")
         send(client, "R")
-        receive_bytes(client, bytes([6]) + slots[0] + bytes([3]) + request, "UDP received")
+        receive_bytes(client, bytes([0x31]) + slots[0] + bytes([3]) + request, "UDP received")
         verdict = expect(client, "BadFrame" if wrong else "Accepted")
         if not wrong:
             request = receive_bytes(client, request, "decoded node,place,worker")

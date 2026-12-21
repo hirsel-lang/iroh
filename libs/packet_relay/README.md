@@ -9,9 +9,10 @@ destination supplied by a packet.
 The client imports `hirsel.ai/packet_relay` with an empty authority list. Call
 `installed` with the provisioned 32-byte slot, negotiated version 3 and framed
 MTU. Use `frame` and `receive` over the authenticated carrier. This profile
-reuses the V3 single-datagram envelope from `relay_wire`. It interprets the ID
-slot as a mapping handle, so it cannot interoperate with stock iroh relays.
-Keep the iroh login and endpoint transports on their own protocol.
+uses tag `0x30` toward the service and `0x31` toward the endpoint, followed by
+four big-endian u64 words (pool kind 1 or 2, nonzero allocation, boot and grant
+ID), one ECN byte and one nonempty datagram. Both directions reject stock
+Iroh frames even if the mapping slot also encodes a valid endpoint ID.
 
 The service imports `hirsel.ai/packet_relay_service` from `service/` with
 `Dir`. Give each independently funded pool a private durable directory. The
@@ -40,12 +41,18 @@ service and recover. A missing balance requires operator intervention.
    admission is capped at 192 KiB even when the configured queue is larger.
 3. When a writer is ready call `charge`, then resample the clock and call
    `issue` synchronously at each send. `finish` discards any remaining retry
-   budget. Wake at `timer` or on invalidation and call `expire`. Only an
+   budget. Use zero retries for QUIC. Retry other traffic only when the prior
+   attempt definitely sent nothing. Wake at `timer` or on invalidation and call `expire`. Only an
    uncharged cell held by the service can be cancelled for credit. Attempts
    and rate allowance are conservatively consumed on admission.
 4. Record the returned pool deltas in order. Recovery returns its crash deltas
    before the reconciled balance. Unresolved holds become stranded and charged
    sends stay spent regardless of the eventual transport outcome.
+5. Snapshot `traffic(service, mapping, source)` separately for each permitted
+   sender before withdrawal, replacement or restart. Admission counts a
+   successful enqueue once, including later cancellations. Issue counts
+   each released attempt. Both count framed bytes on their respective leg.
+   Record socket completion and application delivery independently.
 
 Run `hirsel test libs/packet_relay/service -j2` from the workspace. The
 constraint laws use deterministic aliases, a synthetic owner grouping for

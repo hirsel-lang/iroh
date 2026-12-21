@@ -52,6 +52,45 @@ fn find(t: Table, h: Mapping) -> Result[u64, Refusal] {
     Error(Stale)
 }
 
+/// Live mapping totals by authenticated sender. Each issue counts one attempt,
+/// including retries. Neither a reservation nor an issue proves delivery.
+pub fn traffic(s: Service, h: Mapping, source: u64) -> Result[Traffic, Refusal] {
+    if s.failed {
+        return Error(Storage)
+    }
+    let i = find(s.routes, h)?
+    let entry = s.routes.entries[i]
+    if source == entry.grant.pair.left {
+        return Ok(entry.forward)
+    }
+    if entry.grant.reverse && source == entry.grant.pair.right {
+        return Ok(entry.reverse)
+    }
+    Error(Denied)
+}
+
+// The mapping's nonrenewable byte allowance covers both legs of every attempt.
+fn account(mut entry: Entry, dest: u64, size: u64, issued: bool) {
+    let forward = dest == entry.grant.pair.right
+    let mut total = if forward {
+        entry.forward
+    } else {
+        entry.reverse
+    }
+    if issued {
+        total.issued_datagrams += 1
+        total.issued_bytes += size
+    } else {
+        total.admitted_datagrams += 1
+        total.admitted_bytes += size
+    }
+    if forward {
+        entry.forward = total
+    } else {
+        entry.reverse = total
+    }
+}
+
 pub fn withdraw(mut s: Service, h: Mapping) -> Result[(), Refusal] {
     let i = find(s.routes, h)?
     let _ = list.remove(mut s.routes.entries, i)
@@ -110,12 +149,7 @@ pub fn enqueue(
     }
     let dest = destination(g, session)?
     let cap = s.routes.cap
-    if !packet_relay.check_frame(
-        slot(h),
-        wire,
-        order.min(g.mtu, cap.frame),
-        ClientToRelayDatagram,
-    ) {
+    if !packet_relay.check_request(slot(h), wire, order.min(g.mtu, cap.frame)) {
         return Error(BadFrame)
     }
     if deadline <= now || deadline > g.expires {
@@ -160,7 +194,7 @@ pub fn enqueue(
         return Error(Exhausted)
     }
     let mut out = clone(wire)
-    let _ = list.set(mut out, 0, relay_wire.frame_type_code(RelayToClientDatagram))
+    let _ = list.set(mut out, 0, packet_relay.TO_ENDPOINT)
     commit(mut s, j)?
     if g.class == Control {
         s.control += units
@@ -170,6 +204,7 @@ pub fn enqueue(
     s.routes.entries[i].remaining -= units
     s.routes.entries[i].attempts -= retries + 1
     s.routes.entries[i].last = now
+    account(mut s.routes.entries[i], dest, list.len(wire), false)
     list.push(
         mut s.queue,
         Packet(
@@ -208,15 +243,14 @@ pub fn cancel(mut s: Service, class: Class, id: u64) -> Result[PoolDelta, Refusa
     Ok(delta)
 }
 
-fn current(s: Service, i: u64) -> Result[(), Refusal] {
+fn current(s: Service, i: u64) -> Result[u64, Refusal] {
     if s.failed {
         return Error(Storage)
     }
     if s.routes.now >= s.queue[i].deadline {
         return Error(Expired)
     }
-    let _ = find(s.routes, s.queue[i].handle)?
-    Ok(())
+    find(s.routes, s.queue[i].handle)
 }
 
 // The caller may wait for a ready writer before charging. A crash or uncertain
@@ -224,7 +258,7 @@ fn current(s: Service, i: u64) -> Result[(), Refusal] {
 pub fn charge(mut s: Service, class: Class, id: u64, now: u64) -> Result[PoolDelta, Refusal] waits {
     advance(mut s.routes, now)?
     let i = queued(s, class, id)?
-    current(s, i)?
+    let _ = current(s, i)?
     let (j, delta) = settle(s.journal, class, id, Forward)?
     commit(mut s, j)?
     s.queue[i].charged = true
@@ -241,11 +275,12 @@ pub type Transmission {
 pub fn issue(mut s: Service, class: Class, id: u64, now: u64) -> Result[Transmission, Refusal] {
     advance(mut s.routes, now)?
     let i = queued(s, class, id)?
-    current(s, i)?
+    let route = current(s, i)?
     if !s.queue[i].charged {
         return Error(Denied)
     }
     let out = Transmission(destination: s.queue[i].destination, wire: clone(s.queue[i].wire))
+    account(mut s.routes.entries[route], out.destination, list.len(out.wire), true)
     s.queue[i].remaining -= 1
     if s.queue[i].remaining == 0 {
         let _ = list.remove(mut s.queue, i)

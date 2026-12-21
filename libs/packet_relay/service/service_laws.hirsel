@@ -33,6 +33,126 @@ fn route(mut s: Service, id: u64, class: Class, now: u64) -> (Mapping, Session, 
 }
 
 @test
+fn stock_datagrams_cannot_cross_a_live_mapping(parent: Dir) -> Result[(), ()] waits {
+    let (dir, take path) = pool_dir(parent)
+    let mut s = start(dir, Transit(1), 74, limits(4, 4, 4))
+    let mut endpoint = list.filled(32, 0x66u8)
+    let _ = list.set(mut endpoint, 0, 0x58u8)
+    assert(relay_wire.valid_endpoint_id(endpoint))
+    let Error(BadFrame) = packet_relay.installed(endpoint, 3, 96) else {
+        fail("stock endpoint accepted as a slot")
+    }
+    let mut tested = false
+    for id in 1u64 .. 33 {
+        let g = grant(id, 1, 1, 1, 200)
+        let h = result.unwrap(authorize(mut s, approved(g), 0))
+        let slot = provision(h)
+        if !relay_wire.valid_endpoint_id(slot) {
+            continue
+        }
+        let c = result.unwrap(packet_relay.installed(slot, 3, 96))
+        let data = b"abc"
+        let batch = relay_wire.Batch(ecn: 2, segment: 0, at: 0, len: 3)
+        let mut ids = relay_wire.id_cache(0)
+        let mut request: Bytes = list.new()
+        let mut reply: Bytes = list.new()
+        result.unwrap(relay_wire.put_client_datagrams(mut request, slot, batch, data))
+        result.unwrap(relay_wire.put_relay_datagrams(mut reply, slot, batch, data))
+        let _ = result.unwrap(relay_wire.decode_client(request, mut ids))
+        let _ = result.unwrap(relay_wire.decode_relay(reply, V3, mut ids))
+        assert(enqueue(mut s, Some(session(g)), h, request, 99, 0, 1) == Error(BadFrame))
+        assert(packet_relay.receive(c, reply) == Error(BadFrame))
+        assert(timer(s, Bulk) == None)
+        let wire = result.unwrap(packet_relay.frame(c, data, 2))
+        assert(relay_wire.decode_client(wire, mut ids) == Error(UnknownFrameType(48)))
+        let debit = result.unwrap(enqueue(mut s, Some(session(g)), h, wire, 99, 0, 1))
+        let _ = result.unwrap(charge(mut s, Bulk, debit.reservation_id, 2))
+        let tx = result.unwrap(issue(mut s, Bulk, debit.reservation_id, 3))
+        assert(relay_wire.decode_relay(tx.wire, V3, mut ids) == Error(UnknownFrameType(49)))
+        assert(tx.destination == 999 && packet_relay.receive(c, tx.wire) == Ok(data))
+        tested = true
+        break
+    }
+    assert(tested)
+    result.unwrap(close(take s))
+    result.unwrap(std.dir.remove_all(parent, path))
+    Ok(())
+}
+
+@test
+fn directional_traffic_tracks_admission_and_each_paid_attempt(parent: Dir) -> Result[(), ()] waits {
+    let (dir, take path) = pool_dir(parent)
+    let cap = limits(4, 4, 4)
+    let mut s = start(dir, Transit(1), 228, cap)
+    let mut g = grant(1, 1, 1, 1, 200)
+    g.reverse = true
+    g.mtu = 40
+    let h = result.unwrap(authorize(mut s, approved(g), 0))
+    let c = result.unwrap(packet_relay.installed(provision(h), 3, 96))
+    let left = session(g)
+    let mut right = left
+    right.endpoint = 999
+    right.peer = 1
+    let empty = Traffic(
+        admitted_datagrams: 0,
+        admitted_bytes: 0,
+        issued_datagrams: 0,
+        issued_bytes: 0,
+    )
+    let large = result.unwrap(packet_relay.frame(c, b"1234567", 0))
+    assert(enqueue(mut s, Some(left), h, large, 99, 0, 1) == Error(BadFrame))
+    assert(traffic(s, h, 2) == Error(Denied))
+    assert(traffic(s, h, 1) == Ok(empty))
+    let request = result.unwrap(packet_relay.frame(c, b"abc", 1))
+    let reply = result.unwrap(packet_relay.frame(c, b"123456", 2))
+    let a = result.unwrap(enqueue(mut s, Some(left), h, request, 99, 1, 2))
+    assert(a.units == 148)
+    assert(enqueue(mut s, Some(right), h, reply, 99, 0, 2) == Error(Backpressure))
+    let _ = result.unwrap(charge(mut s, Bulk, a.reservation_id, 3))
+    let mut before = empty
+    before.admitted_datagrams = 1
+    before.admitted_bytes = 37
+    assert(traffic(s, h, 1) == Ok(before) && traffic(s, h, 999) == Ok(empty))
+    for attempt in 1u64 .. 3 {
+        let tx = result.unwrap(issue(mut s, Bulk, a.reservation_id, 4))
+        assert(tx.destination == 999 && packet_relay.receive(c, tx.wire) == Ok(b"abc"))
+        before.issued_datagrams = attempt
+        before.issued_bytes = attempt * 37
+        assert(traffic(s, h, 1) == Ok(before))
+    }
+    let Error(Stale) = issue(mut s, Bulk, a.reservation_id, 5) else {
+        fail("retry exceeded prepaid attempts")
+    }
+    let b = result.unwrap(enqueue(mut s, Some(right), h, reply, 99, 0, 6))
+    let _ = result.unwrap(charge(mut s, Bulk, b.reservation_id, 7))
+    let tx = result.unwrap(issue(mut s, Bulk, b.reservation_id, 8))
+    assert(tx.destination == 1 && packet_relay.receive(c, tx.wire) == Ok(b"123456"))
+    let Error(Stale) = issue(mut s, Bulk, b.reservation_id, 9) else {
+        fail("ambiguous send was issued again")
+    }
+    assert(enqueue(mut s, Some(left), h, request, 99, 0, 10) == Error(Exhausted))
+    let back = Traffic(
+        admitted_datagrams: 1,
+        admitted_bytes: 40,
+        issued_datagrams: 1,
+        issued_bytes: 40,
+    )
+    assert(traffic(s, h, 1) == Ok(before) && traffic(s, h, 999) == Ok(back))
+    result.unwrap(withdraw(mut s, h))
+    assert(traffic(s, h, 1) == Error(Stale))
+    result.unwrap(close(take s))
+    let (take fresh, take r) = result.unwrap(recover(dir, Transit(1), cap))
+    let mut next = take fresh
+    assert(r.balance.spent == 228 && r.balance.available == 0)
+    let (new, _, _) = route(mut next, 1, Bulk, 0)
+    assert(traffic(next, h, 999) == Error(Stale))
+    assert(traffic(next, new, 1) == Ok(empty) && traffic(next, new, 999) == Error(Denied))
+    result.unwrap(close(take next))
+    result.unwrap(std.dir.remove_all(parent, path))
+    Ok(())
+}
+
+@test
 fn public_slot_and_handle_never_grant_service(parent: Dir) -> Result[(), ()] waits {
     let (dir, take path) = pool_dir(parent)
     let mut s = start(dir, Transit(1), 1024, limits(4, 4, 4))

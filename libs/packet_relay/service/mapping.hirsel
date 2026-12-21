@@ -50,12 +50,21 @@ pub opaque type Mapping: key {
     revision: u64
 }
 
+pub type Traffic: key {
+    admitted_datagrams: u64,
+    admitted_bytes: u64,
+    issued_datagrams: u64,
+    issued_bytes: u64,
+}
+
 type Entry {
     grant: Grant,
     handle: Mapping,
     last: u64,
     remaining: u64,
     attempts: u64,
+    forward: Traffic,
+    reverse: Traffic,
 }
 
 type Table {
@@ -150,9 +159,23 @@ fn bind(mut t: Table, a: Approval, now: u64) -> Result[Mapping, Refusal] {
     }
     let handle = Mapping(pool: t.pool, boot: t.boot, id: g.id, revision: g.revision)
     t.high = g.id
+    let empty = Traffic(
+        admitted_datagrams: 0,
+        admitted_bytes: 0,
+        issued_datagrams: 0,
+        issued_bytes: 0,
+    )
     list.push(
         mut t.entries,
-        Entry(grant: g, handle, last: now, remaining: g.bytes, attempts: g.attempts),
+        Entry(
+            grant: g,
+            handle,
+            last: now,
+            remaining: g.bytes,
+            attempts: g.attempts,
+            forward: empty,
+            reverse: empty,
+        ),
     )
     Ok(handle)
 }

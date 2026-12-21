@@ -54,7 +54,7 @@ def issue(writer, client, pool, scenario):
     send(writer, "I")
     expect(writer, "Forward id=1 units=148")
     expect(writer, "issue boot=1 id=1 destination=999 attempt=0 legs=37,37 cancel=Stale")
-    return receive_bytes(writer, b"\x06" + slots[0] + bytes([3, 7, 8, 9]), "issued")
+    return receive_bytes(writer, b"\x31" + slots[0] + bytes([3, 7, 8, 9]), "issued")
 
 
 def deliver(client, wire, scenario):
