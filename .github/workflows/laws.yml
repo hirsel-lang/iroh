@@ -261,6 +261,8 @@ jobs:
         local/iroh_direct@1/laws/self_dial_refused_before_any_packet
         local/iroh_direct@1/laws/unauthorized_peer_refused
         local/network_lab@1/laws/a_degraded_network_reaches_a_direct_route
+        local/network_lab@1/laws/a_direct_only_local_start_never_uses_the_relay
+        local/network_lab@1/laws/a_local_start_outlives_its_address_and_its_network
         local/network_lab@1/laws/a_noticed_uplink_switch_keeps_the_connection
         local/network_lab@1/laws/a_silent_uplink_switch_keeps_the_connection
         local/network_lab@1/laws/an_idle_route_takes_its_next_write

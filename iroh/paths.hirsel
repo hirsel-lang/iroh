@@ -41,8 +41,8 @@ pub fn open_path(
 }
 
 /// Abandon path `path` of admitted connection `c` with `code`. Its unacknowledged stream
-/// data moves to the route, which moves off `path` if it was there. Path 0 and the last open
-/// path refuse.
+/// data moves to the route, which moves off `path` if it was there. It refuses when no other
+/// open path could carry the data: path 0, or a validated path past it.
 pub fn close_path(
     mut e: Endpoint,
     c: quic.ConnectionHandle,

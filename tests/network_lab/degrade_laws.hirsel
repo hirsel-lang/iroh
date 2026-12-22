@@ -46,6 +46,58 @@ fn a_silent_uplink_switch_keeps_the_connection(r: Random) {
     }
 }
 
+/// bug: peers that meet without a relay lose each other when an address changes, never add
+/// the relay, or cannot leave the path their handshake used once the local network goes.
+/// oracle: the bytes echoed after each step, on a network where only that step's route works.
+@test
+fn a_local_start_outlives_its_address_and_its_network(r: Random) {
+    for detour in detours() {
+        for client in [true, false] {
+            for uplink in network_lab.uplinks() {
+                for noticed in [true, false] {
+                    for seed in 1u64 .. 4 {
+                        let t = network_lab.local_start(
+                            r,
+                            client,
+                            uplink,
+                            noticed,
+                            false,
+                            detour,
+                            seed,
+                            60 * network_lab.SECOND,
+                        )
+                        if t.outcome != "completed" {
+                            fail(
+                                "\(t.side) \(network_lab.uplink_name(uplink)) detour=\(detour) noticed=\(noticed) seed=\(seed): \(t.outcome)",
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// bug: a connection that began on a direct address reaches the relay its profile excludes.
+@test
+fn a_direct_only_local_start_never_uses_the_relay(r: Random) {
+    for client in [true, false] {
+        let t = network_lab.local_start(
+            r,
+            client,
+            V4Only,
+            true,
+            true,
+            0,
+            1,
+            60 * network_lab.SECOND,
+        )
+        if t.ping == None || t.relay != None || t.relay_bytes != 0 {
+            fail("\(t.side): \(t.outcome), \(t.relay_bytes) relay bytes")
+        }
+    }
+}
+
 /// The conditions upstream requires, on either side. very-bad-cellular still ends in an idle
 /// timeout on some seeds, so it stays in the table that `degrade` prints.
 @test

@@ -128,8 +128,11 @@ fn source(locals: List[Addr], to: Addr) -> Option[Addr] {
     None
 }
 
-/// The access link of one device. Relay and direct datagrams share both of its legs.
+/// The access link of one device. Relay and direct datagrams share both of its legs. On a
+/// local network no NAT stands between the hosts, and the relay is there only with internet.
 pub type Access {
+    local: bool,
+    internet: bool,
     condition: Condition,
     impaired_client: bool,
     detour: u64,
@@ -157,8 +160,11 @@ fn access(
     server: Uplink,
     detour: u64,
     seed: u64,
+    local: bool,
 ) -> Access {
     Access(
+        local,
+        internet: !local,
         condition: clone(condition),
         impaired_client,
         detour,
@@ -231,7 +237,9 @@ fn submit(
     take data: Bytes,
 ) {
     let relay = relayed(to)
-    let origin = if relay {
+    let origin = if relay && !net.internet {
+        None
+    } else if relay {
         Some(
             if client {
                 CLIENT
@@ -288,7 +296,7 @@ fn passes(mut net: Access, client: bool, from: Addr, to: Addr) -> bool {
         }
         (is_open(net.client_open, from), is_open(net.client_locals, to))
     }
-    if !admitted || !current {
+    if !(admitted || net.local) || !current {
         net.filtered += 1
         return false
     }
@@ -371,6 +379,8 @@ type Side {
     settled: u64,
     prime_at: u64,
     seen: u64,
+    /// Paths whose local address went, until QUIC can close them.
+    gone: List[u32],
 }
 
 fn side(take peer: Peer, now: u64) -> Side {
@@ -389,6 +399,7 @@ fn side(take peer: Peer, now: u64) -> Side {
         settled: 0,
         prime_at: now,
         seen: 0,
+        gone: list.new(),
     )
 }
 
@@ -435,12 +446,14 @@ pub type Lab {
     challenge: u64,
     adverts: List[multipath.ExtensionFrame],
     next_advert: u64,
+    withdrawn: u64,
     renew: bool,
     path: Option[u32],
     ping: Option[quic.StreamId],
     ping_got: Bytes,
     ping_echo: Bytes,
     last_arrival: u64,
+    relay_at: u64,
     trial: Trial,
 }
 
@@ -548,8 +561,7 @@ fn advertise_locals(mut lab: Lab) {
     }
 }
 
-/// Dial through the impaired link over the relay route. Either end's bound peer keeps the
-/// datagrams still in flight.
+/// Dial through the impaired link over the relay route.
 pub fn dial(
     r: Random,
     condition: Condition,
@@ -560,9 +572,45 @@ pub fn dial(
     seed: u64,
     limit: u64,
 ) -> Result[Lab, Trial] {
+    dial_to(
+        r,
+        SERVER,
+        Either,
+        condition,
+        impaired_client,
+        client_uplink,
+        server_uplink,
+        detour,
+        seed,
+        limit,
+    )
+}
+
+/// Dial the server at `first`. A direct address stands for a local network without
+/// internet. Either end's bound peer keeps the datagrams still in flight.
+fn dial_to(
+    r: Random,
+    first: Addr,
+    profile: path_driver.Profile,
+    condition: Condition,
+    impaired_client: bool,
+    client_uplink: Uplink,
+    server_uplink: Uplink,
+    detour: u64,
+    seed: u64,
+    limit: u64,
+) -> Result[Lab, Trial] {
     let began = SECOND
     let mut now = began
-    let mut net = access(condition, impaired_client, client_uplink, server_uplink, detour, seed)
+    let mut net = access(
+        condition,
+        impaired_client,
+        client_uplink,
+        server_uplink,
+        detour,
+        seed,
+        !relayed(first),
+    )
     let mut t = trial(condition, impaired_client, detour, seed, limit)
     let offer = Offer(protocol: PROTOCOL, paths: true, addresses: 4)
     let Dialing(
@@ -571,7 +619,7 @@ pub fn dial(
         handle: id,
         client_key: take client_key,
         server_key: take server_key,
-    ) = begin_dial(r, SERVER, offer, offer, 1, now)
+    ) = begin_dial(r, first, offer, offer, 1, now)
     let mut c = take dialer
     let mut s = take listener
     result.unwrap(quic.set_keep_alive(mut c, Some(5 * SECOND)))
@@ -621,9 +669,11 @@ pub fn dial(
     let expires = now + 4 * limit
     let mut a = approval(true, false, server_key, now)
     a.expires = expires
+    a.profile = profile
     also_v6(mut a, SERVER_ALT_V6, SERVER_NEW_V6)
     let mut b = approval(false, false, client_key, now)
     b.expires = expires
+    b.profile = profile
     also_v6(mut b, CLIENT_ALT_V6, CLIENT_NEW_V6)
     let mut client = peer(take c, take ce, take a, now, PROTOCOL)
     let server = peer(take s, take se, take b, now, PROTOCOL)
@@ -643,14 +693,22 @@ pub fn dial(
         challenge: 0,
         adverts: list.new(),
         next_advert: 0,
+        withdrawn: 0,
         renew: false,
         path: None,
         ping: None,
         ping_got: list.with_capacity(64),
         ping_echo: list.with_capacity(64),
         last_arrival: last,
+        relay_at: now,
         trial: take t,
     )
+    if on_direct(lab.client) {
+        lab.client.moved_at = Some(now)
+    }
+    if on_direct(lab.server) {
+        lab.server.moved_at = Some(now)
+    }
     advertise_locals(mut lab)
     Ok(take lab)
 }
@@ -771,7 +829,7 @@ fn next_challenge(mut lab: Lab) -> u64 {
 fn direct_path(s: Side, peers: List[Addr]) -> Option[quic.PathState] {
     let mut found: Option[quic.PathState] = None
     for p in quic.paths(s.peer.ep, s.peer.handle) {
-        if p.id != 0 && list.contains(peers, p.peer) && !p.closing {
+        if list.contains(peers, p.peer) && !p.closing {
             if p.validated {
                 return Some(p)
             }
@@ -848,6 +906,47 @@ fn traverse(mut lab: Lab) {
             break
         }
         submit(mut lab.net, now, false, to, 0, Challenge(n), list.filled(1200, 0))
+    }
+}
+
+/// On a local network the client opens a path to an approved address its peer now sends
+/// from, and tries the relay every ten seconds while it has no path there.
+fn extend_local(mut lab: Lab) {
+    if !lab.net.local {
+        return
+    }
+    let now = lab.now
+    if let Some(
+        c,
+    ) = path_driver.take_unmet_contact(mut lab.client.peer.driver, lab.client.peer.ep) {
+        let _ = path_driver.open(
+            mut lab.client.peer.driver,
+            mut lab.client.peer.ep,
+            c.addr,
+            now,
+            now,
+        )
+    }
+    if now < lab.relay_at || relay_path(lab.client) != None {
+        return
+    }
+    let _ = path_driver.open(mut lab.client.peer.driver, mut lab.client.peer.ep, SERVER, now, now)
+    lab.relay_at = now + 10 * SECOND
+}
+
+fn relay_path(s: Side) -> Option[quic.PathState] {
+    for p in quic.paths(s.peer.ep, s.peer.handle) {
+        if relayed(p.peer) && !p.closing {
+            return Some(p)
+        }
+    }
+    None
+}
+
+fn has_relay(s: Side) -> bool {
+    match relay_path(s) {
+        Some(p) => p.validated,
+        None => false,
     }
 }
 
@@ -1026,6 +1125,9 @@ pub fn advance_lab(mut lab: Lab) {
     watch(mut lab.server, now)
     applications(mut lab)
     traverse(mut lab)
+    extend_local(mut lab)
+    retire_gone(mut lab.client, now)
+    retire_gone(mut lab.server, now)
     if measure(mut lab.client, now, lab.net.server_locals) && lab.trial.validated == None {
         lab.trial.validated = Some(now - lab.began)
     }
@@ -1166,12 +1268,51 @@ pub fn departures(
     Some(count)
 }
 
+/// The local address of every direct path is gone. Each closes once another path can carry
+/// its data.
 fn leave_direct(mut s: Side, now: u64) {
     for p in quic.paths(s.peer.ep, s.peer.handle) {
         if !relayed(p.peer) && !p.closing {
-            result.unwrap(quic.close_path(mut s.peer.ep, s.peer.handle, p.id, 0, now))
+            list.push(mut s.gone, p.id)
         }
     }
+    retire_gone(mut s, now)
+}
+
+fn retire_gone(mut s: Side, now: u64) {
+    let mut i = list.len(s.gone)
+    while i > 0 {
+        i -= 1
+        match quic.close_path(mut s.peer.ep, s.peer.handle, s.gone[i], 0, now) {
+            Error(Path(LastPath)) => (),
+            _ => {
+                let _ = list.swap_remove(mut s.gone, i)
+            },
+        }
+    }
+}
+
+/// Write eight bytes on a fresh stream now and wait for their echo.
+fn ping_again(mut lab: Lab) {
+    lab.trial.ping = None
+    lab.ping_got = list.with_capacity(64)
+    lab.ping_echo = list.with_capacity(64)
+    let s = result.unwrap(quic.open(mut lab.client.peer.ep, lab.client.peer.handle, true))
+    let n = result
+        .unwrap(quic.write(mut lab.client.peer.ep, lab.client.peer.handle, s, b"pingpong", true))
+    assert(n == 8)
+    lab.ping = Some(s)
+    lab.trial.pinged = Some(lab.now - lab.began)
+}
+
+/// The server's uplink now gives it `locals`. It withdraws what it advertised before.
+fn move_server(mut lab: Lab, take locals: List[Addr]) {
+    for seq in lab.withdrawn .. lab.next_advert {
+        list.push(mut lab.adverts, multipath.RemoveAddress(seq_no: seq))
+    }
+    lab.withdrawn = lab.next_advert
+    lab.net.server_locals = take locals
+    advertise_locals(mut lab)
 }
 
 /// Times are nanoseconds after the switch. `selected` is when the side that stayed put
@@ -1273,26 +1414,12 @@ pub fn switched(
         lab.net.client_locals = addresses(after, CLIENT_NEW, CLIENT_NEW_V6)
         lab.renew = true
     } else {
-        for seq in 0u64 .. lab.next_advert {
-            list.push(mut lab.adverts, multipath.RemoveAddress(seq_no: seq))
-        }
-        lab.net.server_locals = addresses(after, SERVER_NEW, SERVER_NEW_V6)
-        advertise_locals(mut lab)
+        move_server(mut lab, addresses(after, SERVER_NEW, SERVER_NEW_V6))
     }
     lab.round_at = 0
     lab.client.moved_at = None
     lab.server.moved_at = None
-    lab.trial.ping = None
-    lab.trial.pinged = None
-    lab.ping = None
-    lab.ping_got = list.with_capacity(64)
-    lab.ping_echo = list.with_capacity(64)
-    let s = result.unwrap(quic.open(mut lab.client.peer.ep, lab.client.peer.handle, true))
-    let n = result
-        .unwrap(quic.write(mut lab.client.peer.ep, lab.client.peer.handle, s, b"pingpong", true))
-    assert(n == 8)
-    lab.ping = Some(s)
-    lab.trial.pinged = Some(at - lab.began)
+    ping_again(mut lab)
     end = at + limit
     while lab.now < end
         && (out.ping == None || out.selected == None)
@@ -1324,5 +1451,169 @@ pub fn switched(
     out.server_route = shown(lab.server.peer.driver)
     out.rounds = lab.trial.rounds - rounds
     out.gaps = lab.client.gaps + lab.server.gaps
+    take out
+}
+
+/// Each time is nanoseconds after the step it answers. `selected` and `ping` follow the
+/// address change, `relay` the return of internet access, and `away` the loss of the local
+/// network.
+pub type LocalStart: key {
+    side: String,
+    uplink: Uplink,
+    noticed: bool,
+    seed: u64,
+    detour: u64,
+    outcome: String,
+    connected: Option[u64],
+    selected: Option[u64],
+    ping: Option[u64],
+    relay: Option[u64],
+    away: Option[u64],
+    client_route: String,
+    server_route: String,
+    relay_bytes: u64,
+}
+
+fn local_alive(lab: Lab) -> bool {
+    !closed(lab.client) && !closed(lab.server)
+}
+
+/// Two peers meet on a local network with no internet. One of them, on either side, changes
+/// address. Then internet access returns, and last that peer leaves the local network, so
+/// only the relay is left. A device that notices closes the paths its old address carried.
+/// A client needs no such call for its new address: its server follows it.
+pub fn local_start(
+    r: Random,
+    client: bool,
+    uplink: Uplink,
+    noticed: bool,
+    direct_only: bool,
+    detour: u64,
+    seed: u64,
+    limit: u64,
+) -> LocalStart {
+    let mut out = LocalStart(
+        side: if client {
+            "client"
+        } else {
+            "server"
+        },
+        uplink,
+        noticed,
+        seed,
+        detour,
+        outcome: "no direct connection",
+        connected: None,
+        selected: None,
+        ping: None,
+        relay: None,
+        away: None,
+        client_route: "none",
+        server_route: "none",
+        relay_bytes: 0,
+    )
+    let lan = Condition(label: "lan", rate: 100000000, rtt: 4, jitter: 1, loss: 10, burst: 5)
+    let first = addresses(uplink, SERVER_ALT, SERVER_ALT_V6)[0]
+    let mut lab = match dial_to(
+        r,
+        first,
+        if direct_only {
+            DirectOnly
+        } else {
+            Either
+        },
+        lan,
+        client,
+        uplink,
+        uplink,
+        detour,
+        seed,
+        limit,
+    ) {
+        Ok(take l) => take l,
+        Error(_) => return take out,
+    }
+    out.connected = lab.trial.connected
+    let mut end = lab.now + 25 * SECOND
+    while lab.now < end && local_alive(lab) {
+        advance_lab(mut lab)
+    }
+    if lab.trial.ping == None || !local_alive(lab) {
+        return take out
+    }
+    out.outcome = "lost after the address change"
+    let mut at = lab.now
+    if client {
+        lab.net.client_locals = addresses(uplink, CLIENT_NEW, CLIENT_NEW_V6)
+    } else {
+        if noticed {
+            leave_direct(mut lab.server, at)
+        }
+        move_server(mut lab, addresses(uplink, SERVER_NEW, SERVER_NEW_V6))
+    }
+    ping_again(mut lab)
+    end = at + limit
+    while lab.now < end && (out.ping == None || out.selected == None) && local_alive(lab) {
+        advance_lab(mut lab)
+        out.ping = lab.trial.ping
+        let observer = if client {
+            path_driver.route(lab.server.peer.driver)
+        } else {
+            path_driver.route(lab.client.peer.driver)
+        }
+        if let Some(c) = observer {
+            if out.selected == None && is_new(c.addr) {
+                out.selected = Some(lab.now - at)
+            }
+        }
+    }
+    if out.ping != None && out.selected != None && local_alive(lab) {
+        out.outcome = "no relay path once internet access returned"
+        at = lab.now
+        lab.net.internet = true
+        end = at + limit
+        while lab.now < end
+            && !(has_relay(lab.client) && has_relay(lab.server))
+            && local_alive(lab) {
+            advance_lab(mut lab)
+        }
+        if has_relay(lab.client) && has_relay(lab.server) {
+            out.relay = Some(lab.now - at)
+            if !on_direct(lab.client) || !on_direct(lab.server) {
+                out.outcome = "the relay took the route from a live direct path"
+            } else {
+                out.outcome = "lost after the local network went"
+                at = lab.now
+                if client {
+                    lab.net.client_locals = list.new()
+                    if noticed {
+                        leave_direct(mut lab.client, at)
+                    }
+                } else {
+                    if noticed {
+                        leave_direct(mut lab.server, at)
+                    }
+                    move_server(mut lab, list.new())
+                }
+                ping_again(mut lab)
+                end = at + limit
+                while lab.now < end
+                    && (lab.trial.ping == None || on_direct(lab.client) || on_direct(lab.server))
+                    && local_alive(lab) {
+                    advance_lab(mut lab)
+                }
+                out.away = lab.trial.ping
+                if out.away != None && !on_direct(lab.client) && !on_direct(lab.server) {
+                    out.outcome = "completed"
+                }
+            }
+        }
+    }
+    if let Some(why) = close_cause(lab) {
+        out.outcome = why
+    }
+    out.client_route = shown(lab.client.peer.driver)
+    out.server_route = shown(lab.server.peer.driver)
+    out.relay_bytes = lab.net.relay_bytes
     take out
 }

@@ -1,6 +1,6 @@
 // Runs the degradation ladder and prints one JSON row per case. Arguments are the relay's
 // extra one-way delay in milliseconds, the first seed, the number of seeds, and 1 for only the
-// ladder or 2 for only the uplink switches.
+// ladder, 2 for only the uplink switches or 3 for only the local network starts.
 fn number(a: Args, i: u64, missing: u64) -> Option[u64] {
     if i >= args.len(a) {
         return Some(missing)
@@ -87,6 +87,31 @@ fn switch_row(t: network_lab.Switch) -> String {
     std.json.finish_builder(take b)
 }
 
+fn local_row(t: network_lab.LocalStart) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(
+        mut b,
+        "row", "lab-baseline/hirsel-network-lab/local-start-\(t.side)-moves-\(network_lab.uplink_name(t.uplink))",
+    )
+    std.json.builder_field_bool(mut b, "noticed", t.noticed)
+    std.json.builder_field_bool(mut b, "carrier_ordered", false)
+    std.json.builder_field_u64(mut b, "seed", t.seed)
+    std.json.builder_field_bool(mut b, "required", true)
+    std.json.builder_field_u64(mut b, "relay_detour_us", t.detour / 1000)
+    std.json.builder_field_str(mut b, "outcome", t.outcome)
+    std.json.builder_field_opt_u64(mut b, "connected_us", micros(t.connected))
+    std.json.builder_field_opt_u64(mut b, "selected_us", micros(t.selected))
+    std.json.builder_field_opt_u64(mut b, "ping_us", micros(t.ping))
+    std.json.builder_field_opt_u64(mut b, "relay_us", micros(t.relay))
+    std.json.builder_field_opt_u64(mut b, "away_us", micros(t.away))
+    std.json.builder_field_str(mut b, "client_route", t.client_route)
+    std.json.builder_field_str(mut b, "server_route", t.server_route)
+    std.json.builder_field_u64(mut b, "relay_bytes", t.relay_bytes)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
 fn ladder(r: Random, out: Stdout, detour: u64, first: u64, count: u64) waits {
     let conditions = network_lab.ladder()
     for i in 0u64 .. list.len(conditions) {
@@ -131,6 +156,28 @@ fn switches(r: Random, out: Stdout, detour: u64, first: u64, count: u64) waits {
     }
 }
 
+fn local_starts(r: Random, out: Stdout, detour: u64, first: u64, count: u64) waits {
+    for client in [true, false] {
+        for uplink in network_lab.uplinks() {
+            for noticed in [true, false] {
+                for seed in first .. first + count {
+                    let t = network_lab.local_start(
+                        r,
+                        client,
+                        uplink,
+                        noticed,
+                        false,
+                        detour,
+                        seed,
+                        60 * network_lab.SECOND,
+                    )
+                    let _ = stdout.write_line(out, local_row(t))
+                }
+            }
+        }
+    }
+}
+
 pub fn main(a: Args, r: Random, out: Stdout) -> Result[(), Exit] waits {
     let (
         Some(detour),
@@ -140,11 +187,14 @@ pub fn main(a: Args, r: Random, out: Stdout) -> Result[(), Exit] waits {
     ) = (number(a, 0, 0), number(a, 1, 1), number(a, 2, 1), number(a, 3, 0)) else {
         return Error(Exit(status: 2))
     }
-    if part != 2 {
+    if part == 0 || part == 1 {
         ladder(r, out, detour * network_lab.MS, first, count)
     }
-    if part != 1 {
+    if part == 0 || part == 2 {
         switches(r, out, detour * network_lab.MS, first, count)
+    }
+    if part == 0 || part == 3 {
+        local_starts(r, out, detour * network_lab.MS, first, count)
     }
     Ok(())
 }

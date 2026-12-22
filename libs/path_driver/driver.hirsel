@@ -102,6 +102,7 @@ pub opaque type Driver {
     samples: Option[Samples],
     monitoring: Monitoring,
     moved: Option[Event],
+    unmet: Option[TransportContact],
     left: Option[u32],
     last_input: Option[(u64, u64)],
     lost: Option[Reason],
@@ -201,6 +202,7 @@ pub fn bind(
                 samples: None,
                 monitoring: monitoring(),
                 moved: None,
+                unmet: None,
                 left: None,
                 last_input: None,
                 lost: None,
@@ -246,6 +248,8 @@ fn current(mut d: Driver, mut ep: quic.Endpoint, now: u64) -> Result[(), Reason]
     Ok(())
 }
 
+/// Open a path to any approved contact. A connection that began on a direct address adds
+/// its relay this way once the relay answers. `DirectOnly` still refuses transit.
 pub fn open(
     mut d: Driver,
     mut ep: quic.Endpoint,
@@ -254,10 +258,7 @@ pub fn open(
     mono: u64,
 ) -> Result[u32, Reason] {
     current(mut d, mut ep, boot)?
-    let Some(c) = approved(d.approval, to) else {
-        return Error(Unauthorized)
-    }
-    if c.carrier != Direct {
+    if approved(d.approval, to) == None {
         return Error(Unauthorized)
     }
     if !quic.multipath_negotiated(ep, d.handle) {
@@ -470,8 +471,9 @@ fn consider(
     Error(Unvalidated)
 }
 
-/// QUIC leaves a path that fell silent or that either end closed. Take up the route it
-/// chose. The deadline for progress starts again there, since data in flight moves with it.
+/// QUIC leaves a path that fell silent or that either end closed, and a server follows its
+/// client to a new address on the same path. Take up the route it chose. The deadline for
+/// progress starts again there, since data in flight moves with it.
 fn follow_route(mut d: Driver, ep: quic.Endpoint, now: u64) {
     let mut watching = false
     let mut route: Option[quic.PathState] = None
@@ -494,7 +496,7 @@ fn follow_route(mut d: Driver, ep: quic.Endpoint, now: u64) {
     let Some(p) = route else {
         return
     }
-    if p.id == d.path {
+    if p.id == d.path && p.peer == d.contact.addr {
         return
     }
     let Some(c) = approved(d.approval, p.peer) else {
@@ -516,6 +518,33 @@ fn follow_route(mut d: Driver, ep: quic.Endpoint, now: u64) {
         path_id: d.path,
         path_gen: d.path_gen,
     ))
+}
+
+/// Keep the approved sender of a datagram that no path leads to.
+fn note_sender(mut d: Driver, ep: quic.Endpoint, c: TransportContact) {
+    if c.addr != d.contact.addr && !leads_to(d, ep, c.addr) {
+        d.unmet = Some(c)
+    }
+}
+
+fn leads_to(d: Driver, ep: quic.Endpoint, to: Addr) -> bool {
+    for p in quic.paths(ep, d.handle) {
+        if p.peer == to {
+            return true
+        }
+    }
+    false
+}
+
+/// The last approved contact that sent a datagram while no path led to it, returned once.
+/// A server that changes address cannot open a path, so this is how its client learns to
+/// `open` one. The datagram proves nothing: the path must still validate.
+pub fn take_unmet_contact(mut d: Driver, ep: quic.Endpoint) -> Option[TransportContact] {
+    let c = replace(mut d.unmet, None)?
+    if leads_to(d, ep, c.addr) {
+        return None
+    }
+    Some(c)
 }
 
 pub fn route(d: Driver) -> Option[TransportContact] {
@@ -708,6 +737,7 @@ pub fn receive(
             map.insert(mut d.traffic, from, count)
             changed(mut d, c, false)
             quic.receive_datagram(mut ep, mut events, mono, from, ecn, mut data, at, len)
+            note_sender(mut d, ep, c)
         },
     }
     d.last_input = Some((boot, mono))

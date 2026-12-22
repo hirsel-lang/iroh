@@ -375,10 +375,10 @@ fn one_stream_moves_between_explicit_routes(r: Random) {
     d.net.cut_alt = false
     result.unwrap(iroh.select_route(mut d.client, c, 1))
     result.unwrap(iroh.select_route(mut d.server, s, 1))
-    if !path_refused(iroh.close_path(mut d.client, c, 0, 0, d.now), PathZero) {
-        fail("path 0 was abandoned")
-    }
     result.unwrap(iroh.close_path(mut d.client, c, 1, 0, d.now))
+    if !path_refused(iroh.close_path(mut d.client, c, 0, 0, d.now), LastPath) {
+        fail("the last usable path was abandoned")
+    }
     if iroh.route(d.client, c) != Some(S_MAIN) {
         fail("abandoning the routed path left the route on it")
     }
