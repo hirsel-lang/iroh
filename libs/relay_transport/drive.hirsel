@@ -97,7 +97,9 @@ pub fn drive(
 /// posted and later drives finish it beside the socket; until then relay-bound datagrams are
 /// counted as `relay_down`, and once it is `write_ms` old the relay faults. Appends admitted
 /// events only. A relay fault fails the drive it happens in once; later drives carry on over
-/// UDP and hold relay-bound datagrams for up to 3 s.
+/// UDP and hold relay-bound datagrams for up to 3 s. A datagram whose address the socket cannot
+/// send to is dropped, counted as `Unsendable` and left to QUIC's loss recovery. Any other
+/// socket error fails the drive with `Net`.
 pub fn drive_udp(
     mut t: Transport,
     mut e: iroh.Endpoint,
@@ -523,18 +525,61 @@ fn settle(mut t: Transport, clock: Clock, until: u64) -> bool waits {
     }
 }
 
-/// Hand `t.udp` to the socket. Returns the datagrams it took and why it stopped short.
+const EPERM: u32 = 1
+
+/// Whether a send failed because of where the datagram was going. A Linux firewall that drops
+/// it answers EPERM.
+fn refuses_address(err: NetError) -> bool noalloc {
+    match err {
+        Denied | Unreachable => true,
+        Other(code) => code == EPERM,
+        _ => false,
+    }
+}
+
+/// Hand `t.udp` to the socket. Returns the datagrams gone, sent or dropped for their address,
+/// and why it stopped short.
 fn flush_udp(
     mut t: Transport,
     mut sock: UdpSocket,
     clock: Clock,
     deadline: u64,
 ) -> (u64, Option[NetError]) waits {
+    let all = list.len(t.udp)
+    let mut gone = 0u64
     match host.udp_send(mut sock, t.out, t.udp, At(clock, deadline)) {
-        Ok(k) => (k, None),
-        Error(TimedOut) => (0, None),
-        Error(err) => (0, Some(err)),
+        Ok(k) => {
+            gone = k
+        },
+        Error(TimedOut) => return (0, None),
+        Error(err) => {
+            if !refuses_address(err) {
+                return (0, Some(err))
+            }
+        },
     }
+    if gone == all {
+        return (gone, None)
+    }
+    // One bad address can refuse the whole list, or end it early without a reason. Only a
+    // send of its own tells which datagram it was.
+    let mut one: List[UdpTx] = list.with_capacity(1)
+    while gone < all {
+        list.clear(mut one)
+        list.push(mut one, t.udp[gone])
+        match host.udp_send(mut sock, t.out, one, At(clock, deadline)) {
+            Ok(_) => {},
+            Error(TimedOut) => return (gone, None),
+            Error(err) => {
+                if !refuses_address(err) {
+                    return (gone, Some(err))
+                }
+                t.counts.unsendable += 1
+            },
+        }
+        gone += 1
+    }
+    (gone, None)
 }
 
 /// When the keepalive next acts: when a Ping has gone unanswered, or when one is owed.

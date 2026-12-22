@@ -211,6 +211,8 @@ jobs:
         hirsel.ai/relay@1/laws/upstream_canonical_forms
         hirsel.ai/relay@1/laws/v3_login_binds_the_canonical_url_and_keeps_later_frames
         hirsel.ai/relay@1/laws/version_refusals_come_before_signing
+        hirsel.ai/relay_transport@1/laws/a_new_login_sends_what_the_outage_held
+        hirsel.ai/relay_transport@1/laws/a_refused_address_costs_only_its_own_datagrams
         hirsel.ai/relay_transport@1/laws/another_endpoint_cannot_use_the_login
         hirsel.ai/relay_transport@1/laws/blocked_relay_drive_returns_and_faults_at_the_write_deadline
         hirsel.ai/relay_transport@1/laws/blocked_relay_write_faults_once_beside_a_direct_stream
@@ -218,6 +220,7 @@ jobs:
         hirsel.ai/relay_transport@1/laws/dead_relay_leaves_direct_udp_working
         hirsel.ai/relay_transport@1/laws/keepalive_notices_a_silent_relay
         hirsel.ai/relay_transport@1/laws/one_stream_moves_between_relay_and_direct_paths
+        hirsel.ai/relay_transport@1/laws/one_stream_survives_a_move_to_ipv6_and_back
         hirsel.ai/relay_transport@1/laws/relabeled_datagrams_are_refused
         hirsel.ai/relay_transport@1/laws/relay_control_frames_take_effect
         hirsel.ai/relay_transport@1/laws/relay_frames_are_served_while_udp_stays_busy

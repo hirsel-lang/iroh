@@ -52,6 +52,9 @@ pub type Drop: key =
     | Unrouted
     /// Bound for a direct address in a drive without a UDP socket.
     | NoUdp
+    /// Bound for a direct address the UDP socket cannot send to: unreachable, not permitted
+    /// or of the other address family.
+    | Unsendable
     /// Relayed from a peer that has no route and no inbound grant.
     | Unbound
     /// Relayed from a granted peer while every route slot was bound.
@@ -147,6 +150,7 @@ type Counts {
     relay_down: u64,
     unrouted: u64,
     no_udp: u64,
+    unsendable: u64,
     unbound: u64,
     routes_full: u64,
     spoofed: u64,
@@ -168,6 +172,7 @@ fn counts() -> Counts {
         relay_down: 0,
         unrouted: 0,
         no_udp: 0,
+        unsendable: 0,
         unbound: 0,
         routes_full: 0,
         spoofed: 0,
@@ -363,6 +368,7 @@ pub fn drops(t: Transport, d: Drop) -> u64 {
         RelayDown => c.relay_down,
         Unrouted => c.unrouted,
         NoUdp => c.no_udp,
+        Unsendable => c.unsendable,
         Unbound => c.unbound,
         RoutesFull => c.routes_full,
         Spoofed => c.spoofed,

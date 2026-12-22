@@ -92,6 +92,8 @@ pkg_v1.Package(
             Net(Tls("127.0.0.1 0-65535 Roots=sha256:53906a94010232965ca60d2a9d442f91dd1e70eab302bc5099f527e0db425d85")),
             Net(UdpBind(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535)),
             Net(UdpSend(cidr: "127.0.0.1/32", first_port: 1024, last_port: 65535)),
+            Net(UdpBind(cidr: "::1/128", first_port: 1024, last_port: 65535)),
+            Net(UdpSend(cidr: "::1/128", first_port: 1024, last_port: 65535)),
         ],
         runs: [],
     )),

@@ -29,7 +29,9 @@ type Held: send {
 type Shorting: send {
     real: Net,
     clock: Clock,
-    port: Served[NetOp]
+    port: Served[NetOp],
+    /// Take every datagram but those to this address, which fail with this error.
+    refuse: Option[(Addr, NetError)]
 }
 
 /// The datagrams the `i`th non-empty send takes out of `offered`: all, half, then none.
@@ -70,6 +72,21 @@ fn tx_at(raw: Bytes, i: u64) -> UdpTx {
     )
 }
 
+/// What a socket takes of `txs` when it cannot send to `bad`: nothing if the error is one it
+/// finds before sending, otherwise what precedes the first datagram for `bad`.
+fn sendable(txs: List[UdpTx], bad: Addr, err: NetError) -> u64 {
+    for i in 0 .. list.len(txs) {
+        let UdpTx(to: to, ..) = txs[i]
+        if to == bad {
+            return match err {
+                Denied => 0,
+                _ => i,
+            }
+        }
+    }
+    list.len(txs)
+}
+
 /// Send the scripted prefix of one `UdpSend` on the real socket and report what left.
 fn send(
     mut ledger: Ledger,
@@ -77,6 +94,7 @@ fn send(
     clock: Clock,
     count: u64,
     data_len: u64,
+    refuse: Option[(Addr, NetError)],
     mut port: Served[NetOp],
     take call: Call[NetOp],
 ) waits {
@@ -89,7 +107,16 @@ fn send(
         let _ = answer(mut port, take c, Count(0))
         return
     }
-    let k = taken(ledger.sends, count)
+    let mut k = taken(ledger.sends, count)
+    let mut why: NetError = TimedOut
+    if let Some((bad, err)) = refuse {
+        let mut offered: List[UdpTx] = list.with_capacity(count)
+        for i in 0 .. count {
+            list.push(mut offered, tx_at(raw, i))
+        }
+        k = sendable(offered, bad, err)
+        why = err
+    }
     ledger.sends += 1
     let mut sent = 0u64
     if k > 0 {
@@ -104,7 +131,7 @@ fn send(
     }
     if sent == 0 {
         ledger.refused += 1
-        let _ = answer(mut port, take c, Failed(TimedOut))
+        let _ = answer(mut port, take c, Failed(why))
         return
     }
     if sent < count {
@@ -201,7 +228,7 @@ fn receive(
 /// Serve one UDP socket until it is released. A waiting receive that finds nothing within
 /// 5 ms ends as a receive deadline does, with TimedOut.
 fn shorting(take p: Shorting) -> Ledger waits {
-    let Shorting(real, clock, port: take served) = take p
+    let Shorting(real, clock, port: take served, refuse) = take p
     let mut port = take served
     let mut ledger = Ledger(sends: 0, accepted: 0, short: 0, refused: 0, withdrawn: 0)
     let mut sock: Option[UdpSocket] = None
@@ -236,7 +263,7 @@ fn shorting(take p: Shorting) -> Ledger waits {
             },
             UdpSend(socket: _, data: data_len, pkts: count) => {
                 if let Some(mut s) = sock {
-                    send(mut ledger, mut s, clock, count, data_len, mut port, take call)
+                    send(mut ledger, mut s, clock, count, data_len, refuse, mut port, take call)
                 } else {
                     let _ = answer(mut port, take call, Failed(Reset))
                 }
@@ -425,7 +452,7 @@ fn short_udp_sends_commit_exactly_what_left(n: Net, c: Clock, r: Random, tasks: 
     let proxy = task.spawn(
         tasks,
         bytes 8388608,
-        Shorting(real: n, clock: c, port: take served),
+        Shorting(real: n, clock: c, port: take served, refuse: None),
         shorting,
     )
     let (
@@ -501,6 +528,109 @@ fn short_udp_sends_commit_exactly_what_left(n: Net, c: Clock, r: Random, tasks: 
     assert(committed == ledger.accepted + seen[0].datagrams)
 }
 
+/// Documentation address no socket here can reach.
+const NOWHERE: Addr = Addr(ip: V4(203, 0, 113, 9), port: 4433)
+
+/// Upload to a relayed and a direct peer while a third connection dials `NOWHERE`, whose
+/// datagrams the socket refuses with `err`. Returns the first error a drive gave.
+fn beside_nowhere(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    err: NetError,
+) -> Option[NetError] waits {
+    let hub = start_relay(n, c, tasks, 2, 40000)
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    let (refusing, take served) = provide.net(bytes 4194304)
+    let proxy = task.spawn(
+        tasks,
+        bytes 8388608,
+        Shorting(real: n, clock: c, port: take served, refuse: Some((NOWHERE, err))),
+        shorting,
+    )
+    let (take a_sock, _) = bound(refusing)
+    let mut a_udp = take a_sock
+    let (take d_sock, d_addr) = bound(n)
+    let mut d_udp = take d_sock
+    let mut d = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+    let mut d_events: List[quic.Event] = list.new()
+    result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
+    result.unwrap(iroh.allow(mut d, iroh.id(a.e)))
+    let absent = iroh.id(result.unwrap(iroh.create(r, iroh.ECHO_ALPN)))
+    let _ = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), NOWHERE, absent))
+    let b_conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(b.e)) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let d_conn = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), d_addr, iroh.id(d)))
+    let mut to_b = upload(b_conn, 0x0b0b0b0b, BYTES)
+    let mut to_d = upload(d_conn, 0x0d0d0d0d, BYTES)
+    let mut at_b = download()
+    let mut at_d = download()
+    let mut failed: Option[NetError] = None
+    let deadline = host.mono_ns(c) + 10 * SECOND
+    while host.mono_ns(c) < deadline && option.is_none(failed) && !(at_b.fin && at_d.fin) {
+        match turn(
+            mut a,
+            mut a_udp,
+            mut b,
+            mut d,
+            mut d_udp,
+            mut d_events,
+            c,
+            mut to_b,
+            mut to_d,
+            mut at_b,
+            mut at_d,
+        ) {
+            Ok(()) => {},
+            Error(Net(e)) => {
+                failed = Some(e)
+            },
+            Error(_) => fail("the relay failed beside a refused address"),
+        }
+    }
+    let committed = relay_transport.committed(a.t)
+    let (_, relayed, _) = relay_transport.carried(a.t)
+    let dropped = relay_transport.drops(a.t, Unsendable)
+    drop(take a_udp)
+    let ledger = joined(take proxy)
+    let _ = stop_relay(take hub)
+    assert(ledger.withdrawn == 0 && committed == ledger.accepted + relayed + dropped)
+    if option.is_none(failed) {
+        if !(at_b.fin && at_d.fin) {
+            fail("a stream did not reach FIN beside a refused address")
+        }
+        assert(at_b.got == to_b.data && at_d.got == to_d.data && dropped > 0)
+    } else {
+        assert(dropped == 0)
+    }
+    failed
+}
+
+/// bug: One direct address the kernel will not send to is staged first again by every drive,
+/// so nothing else leaves the endpoint, its relay goes unread and unanswered, and every
+/// connection dies; or the datagrams beside the refused one are dropped with it; or a socket
+/// that broke is taken for a bad address and its failure hidden.
+/// oracle: RFC 9002 6: a datagram that did not arrive is lost, and its path alone suffers. The
+/// socket's count of what left, the relay's and the drops must add up to what was committed,
+/// and both receivers read exactly the bytes written, through FIN.
+@test
+fn a_refused_address_costs_only_its_own_datagrams(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let refusals: List[NetError] = [Denied, Unreachable, Other(1)]
+    for err in refusals {
+        if let Some(_) = beside_nowhere(n, c, r, tasks, err) {
+            fail("a refused address failed a combined drive")
+        }
+    }
+    match beside_nowhere(n, c, r, tasks, Other(5)) {
+        Some(Other(5)) => {},
+        _ => fail("an unknown socket error did not reach the caller"),
+    }
+}
+
 /// bug: A relay that stops answering mid-stream stalls the endpoint's direct traffic, fails
 /// every later drive, or loses or miscounts the datagrams bound for it while UDP sends stop
 /// short.
@@ -520,7 +650,7 @@ fn stalled_relay_leaves_a_direct_stream_flowing(n: Net, c: Clock, r: Random, tas
     let proxy = task.spawn(
         tasks,
         bytes 8388608,
-        Shorting(real: n, clock: c, port: take served),
+        Shorting(real: n, clock: c, port: take served, refuse: None),
         shorting,
     )
     let (

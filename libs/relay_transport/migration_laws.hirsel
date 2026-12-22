@@ -48,13 +48,38 @@ type Tap {
     truncated: u64
 }
 
-fn loopback_udp(n: Net) -> (UdpSocket, Addr) waits {
+fn loopback_udp(n: Net, v6: bool) -> (UdpSocket, Addr) waits {
+    let at = if v6 {
+        std.net.localhost_v6(0)
+    } else {
+        std.net.localhost(0)
+    }
     result
-        .unwrap(host.udp_bind(
-        n,
-        std.net.localhost(0),
-        iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu),
-    ))
+        .unwrap(host.udp_bind(n, at, iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu)))
+}
+
+/// New sockets for the dialer and the listener, and a tap between them.
+fn wired(n: Net, v6: bool) -> (UdpSocket, UdpSocket, Tap) waits {
+    let (take a_udp, a_addr) = loopback_udp(n, v6)
+    let (take b_udp, b_addr) = loopback_udp(n, v6)
+    let (take near, near_addr) = loopback_udp(n, v6)
+    let (take far, far_addr) = loopback_udp(n, v6)
+    let tap = Tap(
+        near: take near,
+        far: take far,
+        near_addr: near_addr,
+        far_addr: far_addr,
+        a: a_addr,
+        b: b_addr,
+        cut: false,
+        forward: 0,
+        back: 0,
+        loaded: 0,
+        dropped: 0,
+        stray: 0,
+        truncated: 0,
+    )
+    (take a_udp, take b_udp, take tap)
 }
 
 /// Forward what one side of the tap has queued to the other end, until it has nothing.
@@ -175,10 +200,7 @@ fn protocol_duet(n: Net, c: Clock, r: Random, hub: Fixture, alpn: String) -> Due
     result.unwrap(iroh.set_multipath(mut a.e, PATHS))
     result.unwrap(iroh.set_multipath(mut b.e, PATHS))
     result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
-    let (take a_udp, a_addr) = loopback_udp(n)
-    let (take b_udp, b_addr) = loopback_udp(n)
-    let (take near, near_addr) = loopback_udp(n)
-    let (take far, far_addr) = loopback_udp(n)
+    let (take a_udp, take b_udp, take tap) = wired(n, false)
     let conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(b.e)) {
         Ok(h) => h,
         Error(_) => fail("the relayed dial was refused"),
@@ -196,21 +218,7 @@ fn protocol_duet(n: Net, c: Clock, r: Random, hub: Fixture, alpn: String) -> Due
         b: take b,
         a_udp: take a_udp,
         b_udp: take b_udp,
-        tap: Tap(
-            near: take near,
-            far: take far,
-            near_addr: near_addr,
-            far_addr: far_addr,
-            a: a_addr,
-            b: b_addr,
-            cut: false,
-            forward: 0,
-            back: 0,
-            loaded: 0,
-            dropped: 0,
-            stray: 0,
-            truncated: 0,
-        ),
+        tap: take tap,
         conn: conn,
         accepted: None,
         connected_a: 0,
@@ -654,6 +662,66 @@ fn one_stream_moves_between_relay_and_direct_paths(
             && seen[1].forwarded <= seen[1].datagrams
             && seen[1].datagrams <= b_out,
     )
+}
+
+fn part_loaded(d: Duet) -> bool {
+    d.tap.loaded >= LEG / 4
+}
+
+/// Move both ends to new sockets of a family with part of a leg on the selected direct path.
+/// The relay must finish the leg once the application closes that path, and a direct path of
+/// the new family must then open.
+fn change_family(mut d: Duet, n: Net, c: Clock, v6: bool) waits {
+    let old = d.path
+    d.want += LEG
+    if !until_done(mut d, c, 10000, part_loaded) {
+        fail("the direct path did not start its leg")
+    }
+    let before = relay_transport.drops(d.a.t, Unsendable)
+    let (take a_udp, take b_udp, take tap) = wired(n, v6)
+    d.a_udp = take a_udp
+    d.b_udp = take b_udp
+    d.tap = take tap
+    let deadline = host.mono_ns(c) + 5000 * MS
+    while relay_transport.drops(d.a.t, Unsendable) == before {
+        if host.mono_ns(c) >= deadline {
+            fail("nothing was sent to the address of the other family")
+        }
+        beat(mut d, c)
+    }
+    result.unwrap(iroh.close_path(mut d.a.e, d.conn, old, 0, host.mono_ns(c)))
+    if !until_done(mut d, c, 20000, routed_back) {
+        fail("the relay did not finish the leg after the move")
+    }
+    if !until_done(mut d, c, 20000, path_drained) {
+        fail("the abandoned direct path outlived its drain")
+    }
+    open_direct(mut d, c)
+    select_direct(mut d)
+}
+
+/// bug: After a device moves between an IPv4 and an IPv6 network, the path it left still has
+/// datagrams for an address its new socket cannot send to, and they block the relay and the
+/// new path, so the connection dies although both work.
+/// oracle: The kernel's own refusal of the other family; the word-index content written; the
+/// new family's tap counts the last leg; one connection and one stream throughout.
+@test
+fn one_stream_survives_a_move_to_ipv6_and_back(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 2, 120000)
+    let mut d = duet(n, c, r, hub, Either)
+    connect_duet(mut d, c)
+    let m1 = carry_leg(mut d, c, leg_in)
+    check(leg_breach(d, OverRelay, m1))
+    open_direct(mut d, c)
+    select_direct(mut d)
+    change_family(mut d, n, c, true)
+    change_family(mut d, n, c, false)
+    let m4 = carry_leg(mut d, c, leg_in)
+    check(leg_breach(d, OverDirect, m4))
+    assert(d.fin && list.len(d.got) == LEGS * LEG)
+    check(continuity_breach(d))
+    assert(clean(d.a.t) && clean(d.b.t))
+    let _ = stop_relay(take hub)
 }
 
 /// bug: The checks above pass a run that only looks continuous: a leg that fell back to

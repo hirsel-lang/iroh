@@ -37,7 +37,7 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
     let proxy = task.spawn(
         tasks,
         bytes 8388608,
-        Shorting(real: n, clock: c, port: take served),
+        Shorting(real: n, clock: c, port: take served, refuse: None),
         shorting,
     )
     let (
