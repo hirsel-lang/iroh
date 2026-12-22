@@ -45,7 +45,9 @@ type Fresh {
     s: quic.StreamId,
     head: Bytes,
     readable: bool,
-    fin: bool
+    fin: bool,
+    /// The peer has asked for nothing more on it.
+    stopped: bool
 }
 
 pub type Acted: cross {
@@ -430,6 +432,19 @@ fn wake(mut waiting: List[Fresh], c: quic.ConnectionHandle, s: quic.StreamId) {
     }
 }
 
+/// Forgets a stream the peer took back before saying what it was for.
+fn withdrawn(mut p: Peer, c: quic.ConnectionHandle, s: quic.StreamId) {
+    for i in 0u64 .. list.len(p.fresh) {
+        if p.fresh[i].conn == c && p.fresh[i].s == s {
+            let _ = list.swap_remove(mut p.fresh, i)
+            break
+        }
+    }
+    let _ = map.remove(mut p.roles, (c, s))
+    // A stop from the peer may already have reset this half.
+    let _ = iroh.reset(mut p.e, c, s, 0)
+}
+
 /// Reads the empty other half of a stream this peer sends on.
 fn reverse(mut p: Peer, c: quic.ConnectionHandle, s: quic.StreamId) -> Result[(), String] {
     list.clear(mut p.scratch)
@@ -466,6 +481,7 @@ fn heard(mut p: Peer, now: u64, mut events: List[quic.Event]) -> Result[bool, St
                     head: list.with_capacity(room),
                     readable: true,
                     fin: false,
+                    stopped: false,
                 )
                 if alone {
                     list.push(mut p.notes, take f)
@@ -511,6 +527,13 @@ fn heard(mut p: Peer, now: u64, mut events: List[quic.Event]) -> Result[bool, St
                     p.serving[i].done = true
                 },
                 Some(Calls(n)) => gone(mut p, n, Refused),
+                Some(Unnamed) => {
+                    for i in 0u64 .. list.len(p.fresh) {
+                        if p.fresh[i].conn == c && p.fresh[i].s == s {
+                            p.fresh[i].stopped = true
+                        }
+                    }
+                },
                 _ => (),
             },
             Reset(c: c, s: s, ..) => match role(p, c, s) {
@@ -519,10 +542,12 @@ fn heard(mut p: Peer, now: u64, mut events: List[quic.Event]) -> Result[bool, St
                 },
                 Some(Serves(i)) => {
                     if !p.serving[i].done {
-                        iroh.reset(mut p.e, c, s, 0) ?=> |e| bench.label(e)
+                        // A stop from the peer may already have reset this half.
+                        let _ = iroh.reset(mut p.e, c, s, 0)
                         p.serving[i].done = true
                     }
                 },
+                Some(Unnamed) => withdrawn(mut p, c, s),
                 Some(Calls(n)) => {
                     let how = if p.calls[n].got == 0 {
                         Refused
@@ -725,7 +750,7 @@ fn arrivals(mut p: Peer, now: u64) -> Result[(), String] {
                     asked: false,
                     readable: true,
                     writable: true,
-                    done: false,
+                    done: one.stopped,
                 ),
             )
             continue
@@ -964,7 +989,8 @@ fn ask(
     Ok(true)
 }
 
-/// Makes the calls that are due, in order, and gives up those whose time has run out.
+/// Makes the calls that are due, in order, and gives up those whose time has run out, even
+/// if their reply is waiting to be read.
 fn call(
     mut p: Peer,
     c: quic.ConnectionHandle,
@@ -998,12 +1024,13 @@ fn call(
     let open = replace(mut p.open_calls, list.new())
     for n in open {
         let asked = p.calls[n].id != None
-        if p.calls[n].outcome == Pending && (room || asked) {
+        let expired = t >= p.calls[n].due + calls.timeout_ms * MS
+        if p.calls[n].outcome == Pending && !expired && (room || asked) {
             let went = ask(mut p, c, t, calls, n)?
             room = room && went
         }
         if p.calls[n].outcome == Pending {
-            if t < p.calls[n].due + calls.timeout_ms * MS {
+            if !expired {
                 list.push(mut still, n)
                 continue
             }
@@ -1098,6 +1125,10 @@ fn next_look(p: Peer, now: u64) -> u64 {
         let due = next_call(p, calls)
         if p.client && due != NEVER {
             at = std.order.min(at, zero + due)
+        }
+        if !list.is_empty(p.open_calls) {
+            let first = p.calls[p.open_calls[0]].due
+            at = std.order.min(at, zero + first + calls.timeout_ms * MS)
         }
     }
     for r in p.receives {
