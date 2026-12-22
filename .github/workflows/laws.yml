@@ -323,6 +323,7 @@ jobs:
         local/network_lab@1/laws/silent_drop_then_connection_loss
         local/network_lab@1/laws/sticky_direct_survives_outage
         local/network_lab@1/laws/strict_mapping_and_fixed_path
+        local/network_lab@1/laws/the_relay_delivers_in_order_and_pays_for_loss
         local/network_lab@1/laws/traffic_counts_only_the_accepted_prefix
         local/network_lab@1/laws/traversal_needs_both_handshake_offers
         local/network_lab@1/laws/witness_history_gap_or_expiry_survives_recovery

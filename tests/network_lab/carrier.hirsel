@@ -1,0 +1,672 @@
+/// The relay session of the impaired device: one TCP connection across its access link. A lost
+/// segment holds back everything behind it until TCP repairs it, and a new address ends the
+/// connection. The other device's relay leg is clean.
+type Session {
+    epoch: u64,
+    state: SessionState,
+    /// The device's address went, so nothing on this connection arrives any more.
+    severed: bool,
+    up: Flow,
+    down: Flow,
+    heard: u64,
+    ping: Option[u64],
+    full: Option[u64],
+}
+
+type SessionState: key =
+/// Dial at this time, or only when told to.
+    Down(Option[u64])
+    | Dialing(u64)
+    | Up
+
+type Segment {
+    seq: u64,
+    parcel: Parcel,
+    sent: Option[u64],
+    missing: bool,
+    held: bool,
+}
+
+type Early {
+    seq: u64,
+    parcel: Parcel,
+}
+
+/// One direction of the connection: RFC 6298 timeouts, RFC 8985 loss detection and tail
+/// probes, and a window that grows and shrinks as CUBIC's does at these sizes.
+type Flow {
+    queue: List[Segment],
+    next: u64,
+    window: u64,
+    threshold: u64,
+    grown: u64,
+    recover: u64,
+    smooth: u64,
+    spread: u64,
+    quickest: u64,
+    recent: u64,
+    newest: u64,
+    backoff: u64,
+    probed: bool,
+    armed: u64,
+    expected: u64,
+    early: List[Early],
+}
+
+type Alarm: key = Reorder | Probe | Expire
+
+const FIRST_WINDOW: u64 = 10
+
+const RELAY_QUEUE: u64 = 512
+
+const PING_AFTER: u64 = 15 * SECOND
+
+const PONG_WITHIN: u64 = 5 * SECOND
+
+const WRITE_WITHIN: u64 = 5 * SECOND
+
+const DIAL_WITHIN: u64 = 10 * SECOND
+
+const REDIAL_AFTER: u64 = SECOND
+
+/// TCP, TLS, WebSocket and relay headers beyond the UDP ones that every parcel is charged.
+const CARRIER_OVERHEAD: u64 = 88
+
+const ACK_BYTES: u64 = 24
+
+/// TCP, TLS, the WebSocket upgrade and the relay's login each take one round trip.
+const LAST_HELLO: u64 = 7
+
+fn flow(rtt: u64) -> Flow {
+    Flow(
+        queue: list.new(),
+        next: 0,
+        window: FIRST_WINDOW,
+        threshold: 1 << 32,
+        grown: 0,
+        recover: 0,
+        smooth: rtt,
+        spread: rtt / 2,
+        quickest: rtt,
+        recent: rtt,
+        newest: 0,
+        backoff: 0,
+        probed: false,
+        armed: 0,
+        expected: 0,
+        early: list.new(),
+    )
+}
+
+/// A session that is up, with its round trip known from the login, or one never dialled.
+fn session(internet: bool, rtt: u64, now: u64) -> Session {
+    Session(
+        epoch: 0,
+        state: if internet {
+            Up
+        } else {
+            Down(None)
+        },
+        severed: false,
+        up: flow(rtt),
+        down: flow(rtt),
+        heard: now,
+        ping: None,
+        full: None,
+    )
+}
+
+fn outstanding(f: Flow) -> u64 {
+    let mut n = 0u64
+    for s in f.queue {
+        if s.sent != None && !s.missing && !s.held {
+            n += 1
+        }
+    }
+    n
+}
+
+/// When this direction next acts without hearing from its peer.
+fn alarm(f: Flow) -> Option[(u64, Alarm)] {
+    let count = outstanding(f)
+    if count == 0 {
+        return None
+    }
+    let mut first: Option[u64] = None
+    for s in f.queue {
+        if let Some(at) = s.sent {
+            if !s.missing && !s.held && at < f.newest {
+                first = earliest(first, Some(at + f.recent + f.quickest / 4))
+            }
+        }
+    }
+    if let Some(at) = first {
+        return Some((at, Reorder))
+    }
+    if f.quickest == 0 {
+        return Some((f.armed + (SECOND << order.min(f.backoff, 6)), Expire))
+    }
+    let base = f.smooth + order.max(4 * f.spread, 200 * MS)
+    let expire = f.armed + (base << order.min(f.backoff, 6))
+    if !f.probed && f.backoff == 0 {
+        let probe = f.armed
+            + 2 * f.smooth
+            + if count == 1 {
+                200 * MS
+            } else {
+                4 * MS
+            }
+        if probe < expire {
+            return Some((probe, Probe))
+        }
+    }
+    Some((expire, Expire))
+}
+
+fn shrink(mut f: Flow, window: u64) {
+    f.threshold = order.max(2, f.window * 7 / 10)
+    f.window = window
+    f.grown = 0
+    f.recover = f.next
+}
+
+/// Mark what later deliveries prove lost, and shrink the window once per round trip.
+fn detect(mut f: Flow, now: u64) {
+    let mut fresh = false
+    for i in 0u64 .. list.len(f.queue) {
+        if let Some(at) = f.queue[i].sent {
+            if !f.queue[i].missing
+                && !f.queue[i].held
+                && at < f.newest
+                && now >= at + f.recent + f.quickest / 4 {
+                f.queue[i].missing = true
+                fresh = fresh || f.queue[i].seq >= f.recover
+            }
+        }
+    }
+    if fresh {
+        let window = order.max(2, f.window * 7 / 10)
+        shrink(mut f, window)
+    }
+}
+
+/// Take in an acknowledgement of everything below `upto` and of each segment in `above`.
+fn acknowledged(mut f: Flow, now: u64, upto: u64, above: List[u64], echo: u64) {
+    let rtt = now - echo
+    if f.quickest == 0 {
+        f.smooth = rtt
+        f.spread = rtt / 2
+        f.quickest = rtt
+    } else {
+        let gap = order.max(rtt, f.smooth) - order.min(rtt, f.smooth)
+        f.spread = (3 * f.spread + gap) / 4
+        f.smooth = (7 * f.smooth + rtt) / 8
+        f.quickest = order.min(f.quickest, rtt)
+    }
+    let mut fresh = 0u64
+    let mut i = 0u64
+    while i < list.len(f.queue) {
+        let seq = f.queue[i].seq
+        if seq < upto || list.contains(above, seq) {
+            if !f.queue[i].held {
+                fresh += 1
+                f.queue[i].held = true
+            }
+        }
+        if seq < upto {
+            let _ = list.remove(mut f.queue, i)
+        } else {
+            i += 1
+        }
+    }
+    if echo > f.newest {
+        f.newest = echo
+        f.recent = rtt
+    }
+    if fresh > 0 {
+        f.backoff = 0
+        f.probed = false
+        f.armed = now
+        if upto >= f.recover {
+            if f.window < f.threshold {
+                f.window += fresh
+            } else {
+                f.grown += fresh
+                if f.grown >= f.window {
+                    f.grown = 0
+                    f.window += 1
+                }
+            }
+        }
+    }
+    detect(mut f, now)
+}
+
+/// Send segment `i` again, or for the first time.
+fn resend(mut f: Flow, i: u64, now: u64, epoch: u64) -> Parcel {
+    f.queue[i].sent = Some(now)
+    f.queue[i].missing = false
+    f.armed = now
+    let mut p = clone(f.queue[i].parcel)
+    p.tcp = Data(epoch, f.queue[i].seq, now)
+    take p
+}
+
+fn sendable(f: Flow) -> Option[u64] {
+    let mut unsent: Option[u64] = None
+    for i in 0u64 .. list.len(f.queue) {
+        if f.queue[i].missing {
+            return Some(i)
+        }
+        if unsent == None && f.queue[i].sent == None {
+            unsent = Some(i)
+        }
+    }
+    unsent
+}
+
+/// Everything the window lets go now.
+fn pump(mut f: Flow, now: u64, epoch: u64) -> List[Parcel] {
+    let mut out: List[Parcel] = list.new()
+    let mut n = outstanding(f)
+    while n < f.window {
+        let Some(i) = sendable(f) else {
+            break
+        }
+        list.push(mut out, resend(mut f, i, now, epoch))
+        n += 1
+    }
+    take out
+}
+
+/// Act on an alarm. Returns a tail probe, which may pass the window.
+fn expired(mut f: Flow, now: u64, epoch: u64, why: Alarm) -> Option[Parcel] {
+    match why {
+        Reorder => {
+            detect(mut f, now)
+            None
+        },
+        Probe => {
+            f.probed = true
+            let mut last: Option[u64] = None
+            for i in 0u64 .. list.len(f.queue) {
+                if f.queue[i].sent != None && !f.queue[i].held {
+                    last = Some(i)
+                }
+            }
+            let i = last?
+            Some(resend(mut f, i, now, epoch))
+        },
+        Expire => {
+            for i in 0u64 .. list.len(f.queue) {
+                if f.queue[i].sent != None && !f.queue[i].held {
+                    f.queue[i].missing = true
+                }
+            }
+            if f.backoff == 0 {
+                shrink(mut f, 1)
+            }
+            f.window = 1
+            f.backoff += 1
+            f.armed = now
+            None
+        },
+    }
+}
+
+/// Cross the impaired link in one direction.
+fn cross(mut net: Access, outbound: bool, at: u64, take p: Parcel) {
+    let c = clone(net.condition)
+    if net.session.severed && !is_plain(p.tcp) {
+        net.filtered += 1
+        return
+    }
+    let mut due = at
+    if outbound {
+        if !survives(mut net.up, c) {
+            net.lost += 1
+            return
+        }
+        due += delay(mut net.up, c)
+    } else {
+        if !survives(mut net.down, c) {
+            net.lost += 1
+            return
+        }
+        due += delay(mut net.down, c)
+    }
+    p.at = due
+    p.stage = Shape
+    p.outbound = outbound
+    schedule(mut net, take p)
+}
+
+fn schedule(mut net: Access, take p: Parcel) {
+    net.serial += 1
+    p.serial = net.serial
+    list.push(mut net.parcels, take p)
+}
+
+fn push_out(mut net: Access, outbound: bool, now: u64) {
+    let epoch = net.session.epoch
+    let ready = if outbound {
+        pump(mut net.session.up, now, epoch)
+    } else {
+        pump(mut net.session.down, now, epoch)
+    }
+    for p in ready {
+        cross(mut net, outbound, now, clone(p))
+    }
+}
+
+fn offer_segment(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
+    if outbound {
+        let seq = net.session.up.next
+        net.session.up.next += 1
+        list.push(
+            mut net.session.up.queue,
+            Segment(seq, parcel: take p, sent: None, missing: false, held: false),
+        )
+    } else {
+        let seq = net.session.down.next
+        net.session.down.next += 1
+        list.push(
+            mut net.session.down.queue,
+            Segment(seq, parcel: take p, sent: None, missing: false, held: false),
+        )
+    }
+    push_out(mut net, outbound, now)
+}
+
+/// The kernel queues twice the window. The relay queues more before it drops.
+fn carry(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
+    if net.session.state != Up {
+        net.relay_down += 1
+        return
+    }
+    let (queued, window) = if outbound {
+        (list.len(net.session.up.queue), net.session.up.window)
+    } else {
+        (list.len(net.session.down.queue), net.session.down.window)
+    }
+    let room = 2 * order.max(window, FIRST_WINDOW)
+    if queued
+        >= room
+            + if outbound {
+                0
+            } else {
+                RELAY_QUEUE
+            } {
+        net.relay_full += 1
+        if outbound && net.session.full == None {
+            net.session.full = Some(now)
+        }
+        return
+    }
+    offer_segment(mut net, outbound, now, take p)
+}
+
+fn is_plain(t: Tcp) -> bool {
+    match t {
+        Plain => true,
+        _ => false,
+    }
+}
+
+fn control(net: Access, body: Body) -> Parcel {
+    Parcel(
+        at: 0,
+        serial: 0,
+        stage: Shape,
+        outbound: true,
+        client: net.impaired_client,
+        from: CLIENT,
+        to: CLIENT,
+        ecn: 0,
+        body,
+        data: list.filled(64, 0),
+        tcp: Plain,
+    )
+}
+
+/// The device opens a fresh connection to the relay, which replaces the one before.
+fn redial(mut net: Access, now: u64) {
+    if !net.internet {
+        net.session.state = Down(None)
+        return
+    }
+    net.session.epoch += 1
+    net.session.severed = false
+    net.session.up = flow(0)
+    net.session.down = flow(0)
+    net.session.ping = None
+    net.session.full = None
+    net.session.state = Dialing(now)
+    let hello = control(net, Hello(0))
+    offer_segment(mut net, true, now, take hello)
+}
+
+/// The device's address changed. It dials at once if it noticed, or else finds out from an
+/// unanswered Ping or a write that never finishes.
+fn sever(mut net: Access, now: u64, noticed: bool) {
+    net.session.severed = true
+    if noticed {
+        redial(mut net, now)
+    }
+}
+
+/// The next time the session acts, and the direction whose alarm it is.
+fn session_alarm(net: Access) -> Option[(u64, Option[(bool, Alarm)])] {
+    let own = match net.session.state {
+        Down(at) => at,
+        Dialing(since) => Some(since + DIAL_WITHIN),
+        Up => earliest(
+            match net.session.ping {
+                Some(at) => Some(at + PONG_WITHIN),
+                None => Some(net.session.heard + PING_AFTER),
+            },
+            match net.session.full {
+                Some(at) => Some(at + WRITE_WITHIN),
+                None => None,
+            },
+        ),
+    }
+    let mut best: Option[(u64, Option[(bool, Alarm)])] = match own {
+        Some(at) => Some((at, None)),
+        None => None,
+    }
+    if let Down(_) = net.session.state {
+        return best
+    }
+    for outbound in [true, false] {
+        let next = if outbound {
+            alarm(net.session.up)
+        } else {
+            alarm(net.session.down)
+        }
+        if let Some((at, why)) = next {
+            let sooner = match best {
+                Some((b, _)) => at < b,
+                None => true,
+            }
+            if sooner {
+                best = Some((at, Some((outbound, why))))
+            }
+        }
+    }
+    best
+}
+
+fn fault(mut net: Access, now: u64) {
+    net.relay_faults += 1
+    redial(mut net, now)
+}
+
+fn overdue(since: Option[u64], within: u64, now: u64) -> bool {
+    match since {
+        Some(at) => now >= at + within,
+        None => false,
+    }
+}
+
+fn ring(mut net: Access, now: u64, what: Option[(bool, Alarm)]) {
+    if let Some((outbound, why)) = what {
+        let epoch = net.session.epoch
+        let probe = if outbound {
+            expired(mut net.session.up, now, epoch, why)
+        } else {
+            expired(mut net.session.down, now, epoch, why)
+        }
+        if let Some(p) = probe {
+            cross(mut net, outbound, now, clone(p))
+        }
+        push_out(mut net, outbound, now)
+        return
+    }
+    match net.session.state {
+        Down(_) => redial(mut net, now),
+        Dialing(_) => {
+            net.session.state = Down(Some(now + REDIAL_AFTER))
+        },
+        Up => {
+            if overdue(net.session.ping, PONG_WITHIN, now)
+                || overdue(net.session.full, WRITE_WITHIN, now) {
+                fault(mut net, now)
+            } else {
+                net.session.ping = Some(now)
+                let ping = control(net, Ping)
+                offer_segment(mut net, true, now, take ping)
+            }
+        },
+    }
+}
+
+/// Take in a segment. Returns what is now in order, and the acknowledgement's contents.
+fn sequenced(mut f: Flow, seq: u64, take p: Parcel) -> (List[Parcel], u64, List[u64]) {
+    let mut known = seq < f.expected
+    for e in f.early {
+        known = known || e.seq == seq
+    }
+    if !known {
+        list.push(mut f.early, Early(seq, parcel: take p))
+    }
+    let mut out: List[Parcel] = list.new()
+    let mut i = 0u64
+    while i < list.len(f.early) {
+        if f.early[i].seq == f.expected {
+            let e = list.swap_remove(mut f.early, i)
+            list.push(mut out, clone(e.parcel))
+            f.expected += 1
+            i = 0
+        } else {
+            i += 1
+        }
+    }
+    let mut above: List[u64] = list.new()
+    for e in f.early {
+        list.push(mut above, e.seq)
+    }
+    (take out, f.expected, take above)
+}
+
+/// A segment or an acknowledgement reached the far end of the link.
+fn crossed(mut net: Access, now: u64, take p: Parcel) {
+    let outbound = p.outbound
+    match clone(p.tcp) {
+        Plain => (),
+        Ack(epoch, upto, above, echo) => {
+            if epoch != net.session.epoch {
+                return
+            }
+            if outbound {
+                acknowledged(mut net.session.down, now, upto, above, echo)
+            } else {
+                acknowledged(mut net.session.up, now, upto, above, echo)
+                let room = 2 * order.max(net.session.up.window, FIRST_WINDOW)
+                if list.len(net.session.up.queue) < room {
+                    net.session.full = None
+                }
+            }
+            push_out(mut net, !outbound, now)
+        },
+        Data(epoch, seq, sent) => {
+            if epoch != net.session.epoch {
+                return
+            }
+            let (ready, upto, above) = if outbound {
+                sequenced(mut net.session.up, seq, take p)
+            } else {
+                sequenced(mut net.session.down, seq, take p)
+            }
+            let mut ack = control(net, Ping)
+            ack.data = list.filled(ACK_BYTES, 0)
+            ack.tcp = Ack(epoch, upto, above, sent)
+            cross(mut net, !outbound, now, take ack)
+            for q in ready {
+                handed(mut net, outbound, now, clone(q))
+            }
+        },
+    }
+}
+
+/// The next message of the session, in order, at the relay or at the device.
+fn handed(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
+    if !outbound {
+        net.session.heard = now
+    }
+    match p.body {
+        Hello(n) => {
+            if n == LAST_HELLO {
+                net.session.state = Up
+            } else {
+                let next = control(net, Hello(n + 1))
+                offer_segment(mut net, !outbound, now, take next)
+            }
+        },
+        Ping => {
+            let pong = control(net, Pong)
+            offer_segment(mut net, false, now, take pong)
+        },
+        Pong => {
+            net.session.ping = None
+        },
+        _ => {
+            p.tcp = Plain
+            p.stage = Handed
+            p.at = now
+                + if outbound {
+                    net.detour
+                } else {
+                    0
+                }
+            schedule(mut net, take p)
+        },
+    }
+}
+
+/// Offer `count` datagrams, one each `gap`, to the impaired device's relay session. Returns
+/// each arrival at the relay as its number and its delay, in arrival order.
+pub fn relay_deliveries(condition: Condition, seed: u64, count: u64, gap: u64) -> List[(u64, u64)] {
+    let mut net = access(condition, true, V4Only, V4Only, 0, seed, false)
+    let mut out: List[(u64, u64)] = list.new()
+    let mut now = SECOND
+    let end = SECOND + count * gap + 120 * SECOND
+    let mut next = 0u64
+    while now < end && list.len(out) < count {
+        while let Some(p) = collect(mut net, now) {
+            if let Challenge(n) = p.body {
+                list.push(mut out, (n, now - SECOND - n * gap))
+            }
+        }
+        if next < count && now >= SECOND + next * gap {
+            submit(mut net, now, true, SERVER, 0, Challenge(next), list.filled(1200, 0))
+            next += 1
+        }
+        let mut wake = end
+        if next < count {
+            wake = SECOND + next * gap
+        }
+        now = later(now, next_due(net), wake)
+    }
+    take out
+}

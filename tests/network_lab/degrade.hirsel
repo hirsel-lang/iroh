@@ -63,20 +63,29 @@ type Leg {
     finish: u64,
 }
 
-type Body: key = Quic | Challenge(u64) | Answer(u64)
+type Body: key = Quic | Challenge(u64) | Answer(u64) | Hello(u64) | Ping | Pong
 
-type Stage: key = Shape | Arrive
+/// A parcel is shaped by the impaired link and then arrives. One for the impaired device also
+/// waits at the relay first. A relayed one is handed over once it is in order.
+type Stage: key = Shape | Arrive | Relay | Handed
+
+/// What TCP adds: connection, sequence number and send time, or for an acknowledgement the
+/// next segment wanted, the later ones held and the send time it answers.
+type Tcp = Plain | Data(u64, u64, u64) | Ack(u64, u64, List[u64], u64)
 
 type Parcel {
     at: u64,
     serial: u64,
     stage: Stage,
+    /// Leaves the impaired device.
+    outbound: bool,
     client: bool,
     from: Addr,
     to: Addr,
     ecn: u8,
     body: Body,
     data: Bytes,
+    tcp: Tcp,
 }
 
 /// The address families an uplink gives its device.
@@ -138,6 +147,7 @@ pub type Access {
     detour: u64,
     up: Leg,
     down: Leg,
+    session: Session,
     parcels: List[Parcel],
     serial: u64,
     client_locals: List[Addr],
@@ -147,6 +157,9 @@ pub type Access {
     lost: u64,
     overflowed: u64,
     filtered: u64,
+    relay_down: u64,
+    relay_full: u64,
+    relay_faults: u64,
     relay_bytes: u64,
     direct_bytes: u64,
     relay_mtu: u64,
@@ -170,6 +183,7 @@ fn access(
         detour,
         up: Leg(rng: std.rand.new(seed, 1), bad: false, finish: 0),
         down: Leg(rng: std.rand.new(seed, 2), bad: false, finish: 0),
+        session: session(!local, condition.rtt * MS, SECOND),
         parcels: list.new(),
         serial: 0,
         client_locals: addresses(client, CLIENT_ALT, CLIENT_ALT_V6),
@@ -179,6 +193,9 @@ fn access(
         lost: 0,
         overflowed: 0,
         filtered: 0,
+        relay_down: 0,
+        relay_full: 0,
+        relay_faults: 0,
         relay_bytes: 0,
         direct_bytes: 0,
         relay_mtu: 0,
@@ -256,32 +273,31 @@ fn submit(
         net.filtered += 1
         return
     }
-    net.serial += 1
-    let c = clone(net.condition)
-    let mut at = now
-    if client != net.impaired_client {
-        if !relay && !passes(mut net, client, from, to) {
-            return
-        }
-        if relay {
-            at += net.detour
-        }
-        if !survives(mut net.down, c) {
-            net.lost += 1
-            return
-        }
-        at += delay(mut net.down, c)
-    } else {
-        if !survives(mut net.up, c) {
-            net.lost += 1
-            return
-        }
-        at += delay(mut net.up, c)
-    }
-    list.push(
-        mut net.parcels,
-        Parcel(at, serial: net.serial, stage: Shape, client, from, to, ecn, body, data: take data),
+    let outbound = client == net.impaired_client
+    let mut p = Parcel(
+        at: now,
+        serial: 0,
+        stage: Shape,
+        outbound,
+        client,
+        from,
+        to,
+        ecn,
+        body,
+        data: take data,
+        tcp: Plain,
     )
+    if !relay {
+        if outbound || passes(mut net, client, from, to) {
+            cross(mut net, outbound, now, take p)
+        }
+    } else if outbound {
+        carry(mut net, true, now, take p)
+    } else {
+        p.stage = Relay
+        p.at = now + net.detour
+        schedule(mut net, take p)
+    }
 }
 
 fn passes(mut net: Access, client: bool, from: Addr, to: Addr) -> bool {
@@ -319,38 +335,70 @@ fn next_parcel(net: Access) -> Option[u64] {
     best
 }
 
+/// When the network next does anything.
+fn next_due(net: Access) -> Option[u64] {
+    let parcel = match next_parcel(net) {
+        Some(i) => Some(net.parcels[i].at),
+        None => None,
+    }
+    match session_alarm(net) {
+        Some((at, _)) => earliest(parcel, Some(at)),
+        None => parcel,
+    }
+}
+
 /// The next datagram to reach a host at or before `now`.
 fn collect(mut net: Access, now: u64) -> Option[Parcel] {
     loop {
-        let i = next_parcel(net)?
-        if net.parcels[i].at > now {
+        let due = next_due(net)?
+        if due > now {
             return None
         }
-        let mut p = list.swap_remove(mut net.parcels, i)
-        let relay = relayed(p.to)
-        let outbound = p.client == net.impaired_client
-        if p.stage == Shape {
-            let c = clone(net.condition)
-            let len = list.len(p.data)
-            let due = if outbound {
-                shaped(mut net.up, c, p.at, len)
-            } else {
-                shaped(mut net.down, c, p.at, len)
-            }
-            let Some(at) = due else {
-                net.overflowed += 1
+        if let Some((at, what)) = session_alarm(net) {
+            if at == due {
+                ring(mut net, at, what)
                 continue
             }
-            p.at = at
-            p.stage = Arrive
-            if outbound && relay {
-                p.at += net.detour
-            }
-            list.push(mut net.parcels, take p)
-            continue
         }
-        if outbound && !relay && !passes(mut net, p.client, p.from, p.to) {
-            continue
+        let i = next_parcel(net)?
+        let mut p = list.swap_remove(mut net.parcels, i)
+        let relay = relayed(p.to)
+        match p.stage {
+            Shape => {
+                let c = clone(net.condition)
+                let len = list.len(p.data)
+                    + match p.tcp {
+                        Data(..) => CARRIER_OVERHEAD,
+                        _ => 0,
+                    }
+                let slot = if p.outbound {
+                    shaped(mut net.up, c, p.at, len)
+                } else {
+                    shaped(mut net.down, c, p.at, len)
+                }
+                let Some(at) = slot else {
+                    net.overflowed += 1
+                    continue
+                }
+                p.at = at
+                p.stage = Arrive
+                list.push(mut net.parcels, take p)
+                continue
+            },
+            Relay => {
+                carry(mut net, false, due, take p)
+                continue
+            },
+            Arrive => {
+                if !is_plain(p.tcp) {
+                    crossed(mut net, due, take p)
+                    continue
+                }
+                if p.outbound && !passes(mut net, p.client, p.from, p.to) {
+                    continue
+                }
+            },
+            Handed => (),
         }
         let len = list.len(p.data)
         if relay {
@@ -427,6 +475,9 @@ pub type Trial: key {
     lost: u64,
     overflowed: u64,
     filtered: u64,
+    relay_down: u64,
+    relay_full: u64,
+    relay_faults: u64,
     relay_bytes: u64,
     direct_bytes: u64,
     relay_mtu: u64,
@@ -530,6 +581,9 @@ fn trial(c: Condition, impaired_client: bool, detour: u64, seed: u64, limit: u64
         lost: 0,
         overflowed: 0,
         filtered: 0,
+        relay_down: 0,
+        relay_full: 0,
+        relay_faults: 0,
         relay_bytes: 0,
         direct_bytes: 0,
         relay_mtu: 0,
@@ -541,6 +595,9 @@ fn settle(mut t: Trial, net: Access) {
     t.lost = net.lost
     t.overflowed = net.overflowed
     t.filtered = net.filtered
+    t.relay_down = net.relay_down
+    t.relay_full = net.relay_full
+    t.relay_faults = net.relay_faults
     t.relay_bytes = net.relay_bytes
     t.direct_bytes = net.direct_bytes
     t.relay_mtu = net.relay_mtu
@@ -651,9 +708,7 @@ fn dial_to(
             raw_flight(mut c, mut net, true, now),
             raw_flight(mut s, mut net, false, now),
         )
-        if let Some(i) = next_parcel(net) {
-            wake = earliest(wake, Some(net.parcels[i].at))
-        }
+        wake = earliest(wake, next_due(net))
         let Some(at) = wake else {
             break
         }
@@ -817,6 +872,7 @@ fn deliver(mut lab: Lab, take p: Parcel) {
                 }
             }
         },
+        _ => (),
     }
 }
 
@@ -1138,9 +1194,7 @@ pub fn advance_lab(mut lab: Lab) {
     next = later(now, lab.server.wake, next)
     next = later(now, path_driver.traversal_timer(lab.client.peer.driver), next)
     next = later(now, path_driver.traversal_timer(lab.server.peer.driver), next)
-    if let Some(i) = next_parcel(lab.net) {
-        next = later(now, Some(lab.net.parcels[i].at), next)
-    }
+    next = later(now, next_due(lab.net), next)
     lab.now = next
 }
 
@@ -1416,6 +1470,7 @@ pub fn switched(
     } else {
         move_server(mut lab, addresses(after, SERVER_NEW, SERVER_NEW_V6))
     }
+    sever(mut lab.net, at, noticed)
     lab.round_at = 0
     lab.client.moved_at = None
     lab.server.moved_at = None
@@ -1571,6 +1626,7 @@ pub fn local_start(
         out.outcome = "no relay path once internet access returned"
         at = lab.now
         lab.net.internet = true
+        redial(mut lab.net, at)
         end = at + limit
         while lab.now < end
             && !(has_relay(lab.client) && has_relay(lab.server))
@@ -1595,6 +1651,7 @@ pub fn local_start(
                     }
                     move_server(mut lab, list.new())
                 }
+                sever(mut lab.net, at, noticed)
                 ping_again(mut lab)
                 end = at + limit
                 while lab.now < end

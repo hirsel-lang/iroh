@@ -9,6 +9,7 @@ pkg_v1.Package(
         ("lab.hirsel", "network_lab"),
         ("peers.hirsel", "network_lab"),
         ("degrade.hirsel", "network_lab"),
+        ("carrier.hirsel", "network_lab"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),

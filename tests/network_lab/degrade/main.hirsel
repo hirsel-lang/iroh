@@ -35,7 +35,7 @@ fn row(t: network_lab.Trial) -> String {
         mut b,
         "row", "lab-baseline/hirsel-network-lab/degrade-\(t.label)-\(t.impaired)",
     )
-    std.json.builder_field_bool(mut b, "carrier_ordered", false)
+    std.json.builder_field_bool(mut b, "carrier_ordered", true)
     std.json.builder_field_u64(mut b, "seed", t.seed)
     std.json.builder_field_bool(mut b, "required", required(t))
     std.json.builder_field_u64(mut b, "relay_detour_us", t.detour / 1000)
@@ -56,6 +56,9 @@ fn row(t: network_lab.Trial) -> String {
     std.json.builder_field_u64(mut b, "lost", t.lost)
     std.json.builder_field_u64(mut b, "overflowed", t.overflowed)
     std.json.builder_field_u64(mut b, "filtered", t.filtered)
+    std.json.builder_field_u64(mut b, "relay_down", t.relay_down)
+    std.json.builder_field_u64(mut b, "relay_full", t.relay_full)
+    std.json.builder_field_u64(mut b, "relay_faults", t.relay_faults)
     std.json.builder_field_u64(mut b, "relay_bytes", t.relay_bytes)
     std.json.builder_field_u64(mut b, "direct_bytes", t.direct_bytes)
     std.json.builder_field_u64(mut b, "relay_mtu", t.relay_mtu)
@@ -72,7 +75,7 @@ fn switch_row(t: network_lab.Switch) -> String {
         "row", "lab-baseline/hirsel-network-lab/switch-uplink-\(t.side)-\(network_lab.uplink_name(t.before))-to-\(network_lab.uplink_name(t.after))",
     )
     std.json.builder_field_bool(mut b, "noticed", t.noticed)
-    std.json.builder_field_bool(mut b, "carrier_ordered", false)
+    std.json.builder_field_bool(mut b, "carrier_ordered", true)
     std.json.builder_field_u64(mut b, "seed", t.seed)
     std.json.builder_field_bool(mut b, "required", true)
     std.json.builder_field_u64(mut b, "relay_detour_us", t.detour / 1000)
@@ -95,7 +98,7 @@ fn local_row(t: network_lab.LocalStart) -> String {
         "row", "lab-baseline/hirsel-network-lab/local-start-\(t.side)-moves-\(network_lab.uplink_name(t.uplink))",
     )
     std.json.builder_field_bool(mut b, "noticed", t.noticed)
-    std.json.builder_field_bool(mut b, "carrier_ordered", false)
+    std.json.builder_field_bool(mut b, "carrier_ordered", true)
     std.json.builder_field_u64(mut b, "seed", t.seed)
     std.json.builder_field_bool(mut b, "required", true)
     std.json.builder_field_u64(mut b, "relay_detour_us", t.detour / 1000)
