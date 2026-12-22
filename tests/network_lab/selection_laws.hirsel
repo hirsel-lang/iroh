@@ -115,7 +115,12 @@ fn selection_spike_and_same_tier_margin(r: Random) {
     ] {
         hold_route(mut pair, id, t + offset * ms, rtt)
     }
-    switched(observe_route(mut pair, id, network_lab.SERVER_ALT, t + 4000 * ms, 14 * ms), id, 2)
+    // An incumbent back within the margin ends the run too.
+    assert(observe_route(mut pair, 0, network_lab.SERVER, t + 3600 * ms, 18 * ms) == None)
+    assert(observe_route(mut pair, 0, network_lab.SERVER, t + 3700 * ms, 20 * ms) == None)
+    hold_route(mut pair, id, t + 4000 * ms, 14 * ms)
+    hold_route(mut pair, id, t + 4500 * ms, 14 * ms)
+    switched(observe_route(mut pair, id, network_lab.SERVER_ALT, t + 5000 * ms, 14 * ms), id, 2)
     selected(pair, id, network_lab.SERVER_ALT)
     network_lab.echo(mut pair, block(1))
     network_lab.check_session(pair)
@@ -123,21 +128,18 @@ fn selection_spike_and_same_tier_margin(r: Random) {
 }
 
 @test
-fn selection_cost_tie_and_mandatory_demotion(r: Random) {
+fn selection_direct_preference_and_mandatory_demotion(r: Random) {
     let mut pair = network_lab.connect(r, network_lab.router(1402, false, false), true)
     let id = validated(mut pair, network_lab.SERVER_ALT)
     let t = pair.now
     let ms = network_lab.MS
     assert(observe_route(mut pair, 0, network_lab.SERVER, t, 20 * ms) == None)
-    for i in 0u64 .. 3 {
-        hold_route(mut pair, id, t + i * 500 * ms, 19 * ms)
-    }
-    // A strict one-nanosecond advantage crosses tiers without a 5 ms margin.
-    hold_route(mut pair, id, t + 1500 * ms, 19 * ms - 1)
-    hold_route(mut pair, id, t + 2000 * ms, 19 * ms - 1)
-    hold_route(mut pair, id, t + 2500 * ms - 1, 19 * ms - 1)
-    let start = t + 2500 * ms
-    switched(observe_route(mut pair, id, network_lab.SERVER_ALT, start, 19 * ms - 1), id, 2)
+    // Heavy loss makes a direct path clearly worse than the relay. A longer round trip does not.
+    assert(loss_interval(mut pair, id, t, 100000, 0) == None)
+    assert(loss_interval(mut pair, id, t + 500 * ms, 0, 5) == None)
+    selected(pair, 0, network_lab.SERVER)
+    let start = t + 1000 * ms
+    switched(observe_route(mut pair, id, network_lab.SERVER_ALT, start, 60 * ms), id, 2)
     selected(pair, id, network_lab.SERVER_ALT)
     network_lab.echo(mut pair, block(1))
     assert(accepted(pair, network_lab.SERVER_ALT, Direct) > 4096)
@@ -291,7 +293,7 @@ fn selection_loss_thresholds_and_idle_gap(r: Random) {
 }
 
 @test
-fn selection_failed_start_and_incumbent_recovery(r: Random) {
+fn selection_failed_start_then_direct(r: Random) {
     let mut pair = network_lab.connect(r, network_lab.router(1406, false, false), true)
     network_lab.advertise(mut pair, 0, network_lab.SERVER_ALT)
     let t = pair.now
@@ -365,14 +367,7 @@ fn selection_failed_start_and_incumbent_recovery(r: Random) {
     let id = validated(mut pair, network_lab.SERVER_ALT)
     let start = pair.now
     assert(observe_route(mut pair, 0, network_lab.SERVER, start, 20 * ms) == None)
-    hold_route(mut pair, id, start, 10 * ms)
-    hold_route(mut pair, id, start + 500 * ms, 10 * ms)
-    assert(observe_route(mut pair, 0, network_lab.SERVER, start + 600 * ms, 9 * ms) == None)
-    assert(observe_route(mut pair, 0, network_lab.SERVER, start + 700 * ms, 20 * ms) == None)
-    hold_route(mut pair, id, start + 1000 * ms, 10 * ms)
-    assert(observe_route(mut pair, 0, network_lab.SERVER, start + 1500 * ms, 20 * ms) == None)
-    hold_route(mut pair, id, start + 2000 * ms, 10 * ms)
-    switched(observe_route(mut pair, id, network_lab.SERVER_ALT, start + 2500 * ms, 10 * ms), id, 2)
+    switched(observe_route(mut pair, id, network_lab.SERVER_ALT, start, 10 * ms), id, 2)
     selected(pair, id, network_lab.SERVER_ALT)
     network_lab.echo(mut pair, block(6))
     assert(quic.received(pair.client.ep, pair.client.handle, pair.stream) == 8192)

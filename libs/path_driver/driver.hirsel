@@ -101,6 +101,7 @@ pub opaque type Driver {
     samples: Option[Samples],
     monitoring: Monitoring,
     moved: Option[Event],
+    left: Option[u32],
     last_input: Option[(u64, u64)],
     lost: Option[Reason],
     staged: List[Staged],
@@ -198,6 +199,7 @@ pub fn bind(
                 samples: None,
                 monitoring: monitoring(),
                 moved: None,
+                left: None,
                 last_input: None,
                 lost: None,
                 staged: list.new(),
@@ -294,6 +296,11 @@ pub type Progress: key {
     consecutive_losses: u32,
 }
 
+/// A direct path is worth more than any relay, however fast.
+fn promotes(d: Driver, c: TransportContact) -> bool noalloc {
+    d.contact.carrier != Direct && c.carrier == Direct
+}
+
 fn improves(
     old: paths.SelectionCandidate,
     switch_cost: u64,
@@ -303,7 +310,8 @@ fn improves(
     let policy = paths.default_policy()
     let cost = int.saturating_add(sample.rtt, switch_cost)
     let next = ranked(c, cost, sample.loss_rate_ppm, sample.consecutive_losses)
-    paths.lower_cost(policy, next, old)
+    let promoted = c.carrier == Direct && old.path == paths.relay_path("")
+    (promoted || paths.lower_cost(policy, next, old))
         && paths.select_best(policy, Some(clone(old.path)), [clone(old), clone(next)])
             == Some(clone(next.path))
 }
@@ -346,7 +354,9 @@ fn sustained(
         history.count = 0
     }
     let elapsed = at - history.start
-    let ready = history.count >= 3 && elapsed >= paths.SEC_NS && sample.rtt <= elapsed / 2
+    let steady = history.count >= 3 && elapsed >= paths.SEC_NS && sample.rtt <= elapsed / 2
+    let first = history.count > 0 && promotes(d, c) && d.left != Some(sample.path_id)
+    let ready = steady || first
     d.samples = Some(take history)
     if !qualified {
         return Error(NoProgress)
@@ -407,12 +417,13 @@ fn consider(
             }
             return Ok(None)
         }
-        // A probe can establish a gain but cannot rescue stalled data.
-        if expired && profile_probe {
+        let promoted = promotes(d, c)
+        // A probe can establish a gain but cannot rescue stalled data, except off a relay.
+        if expired && profile_probe && !promoted {
             d.samples = None
             return Error(NoProgress)
         }
-        if !sustained(mut d, c, sample, now, profile_probe)? && !expired {
+        if !sustained(mut d, c, sample, now, profile_probe)? && (!expired || profile_probe) {
             return Ok(None)
         }
         if list.len(d.staged) > 0 {
@@ -428,6 +439,9 @@ fn consider(
                 return Error(Transport)
             }
         }
+        if d.contact.carrier == Direct && c.carrier != Direct {
+            d.left = Some(d.path)
+        }
         d.selected_at = now
         d.path = p.id
         d.contact = c
@@ -435,6 +449,9 @@ fn consider(
         changed(mut d, c, true)
         if profile_probe {
             d.metrics = ranked(c, sample.rtt, sample.loss_rate_ppm, sample.consecutive_losses)
+            if promoted {
+                d.progress = at
+            }
         } else {
             record_progress(mut d, sample)
         }

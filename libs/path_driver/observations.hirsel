@@ -10,11 +10,22 @@ type Monitoring {
     alternative: Option[WatchedPath],
     delivered_at: Option[u64],
     attempts: u8,
+    attempted_at: u64,
     requested: bool,
 }
 
+/// The wait between measurements of one candidate once the first attempts are spent.
+const MEASUREMENT_INTERVAL_NS: u64 = 5000000000
+
 fn monitoring() -> Monitoring {
-    Monitoring(primary: None, alternative: None, delivered_at: None, attempts: 0, requested: false)
+    Monitoring(
+        primary: None,
+        alternative: None,
+        delivered_at: None,
+        attempts: 0,
+        attempted_at: 0,
+        requested: false,
+    )
 }
 
 /// Observe one selected path and at most one candidate in this selection
@@ -88,7 +99,9 @@ pub fn measurement_remaining(a: MeasurementAllowance) -> (u64, u64) {
 
 /// Reserve one profile packet before queueing. Only a synchronous QUIC
 /// refusal returns the reservation. Neither settlement nor a new selection
-/// generation can replenish the shared allowance.
+/// generation can replenish the shared allowance. Moving off a relay needs no recent
+/// delivery on it. After DEFAULT_MAX_PROBE_ATTEMPTS a candidate gets one more attempt
+/// every five seconds. Busy means ask again later.
 pub fn request_measurement(
     mut d: Driver,
     mut ep: quic.Endpoint,
@@ -103,11 +116,15 @@ pub fn request_measurement(
     if candidate.id != id || id == d.path {
         return Error(Stale)
     }
-    if !live_delivery(d, ep, boot) {
+    let Some(c) = approved(d.approval, candidate.peer) else {
+        return Error(Unauthorized)
+    }
+    if !promotes(d, c) && !live_delivery(d, ep, boot) {
         return Error(NoProgress)
     }
-    if d.monitoring.attempts >= nat_traversal.DEFAULT_MAX_PROBE_ATTEMPTS {
-        return Error(Exhausted)
+    if d.monitoring.attempts >= nat_traversal.DEFAULT_MAX_PROBE_ATTEMPTS
+        && boot - d.monitoring.attempted_at < MEASUREMENT_INTERVAL_NS {
+        return Error(Busy)
     }
     if list.len(d.staged) != 0 || d.monitoring.requested {
         return Error(Busy)
@@ -125,7 +142,8 @@ pub fn request_measurement(
                 allowance.bytes += size
                 return Error(Transport)
             }
-            d.monitoring.attempts += 1
+            d.monitoring.attempts = int.saturating_add(d.monitoring.attempts, 1)
+            d.monitoring.attempted_at = boot
             d.monitoring.requested = true
             return Ok(())
         }
@@ -335,7 +353,8 @@ fn apply_observations(
     }
     let mut moved: Option[Event] = None
     if let Some(row) = alternative {
-        if row.profile && row.lost == 0 && row.rtt_ns != None && live_delivery(d, ep, boot) {
+        let live = d.contact.carrier != Direct || live_delivery(d, ep, boot)
+        if row.profile && row.lost == 0 && row.rtt_ns != None && live {
             let sample = to_sample(d, row, option.unwrap(row.rtt_ns))
             moved = consider(mut d, mut ep, sample, boot, mono, true)?
         } else {

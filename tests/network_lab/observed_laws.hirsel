@@ -410,10 +410,19 @@ fn observed_probes_never_extend_delivery(r: Random) {
         assert(measure_route(mut pair, mut allowance, id, 9 * network_lab.MS).moved == None)
         selected(pair, 0, network_lab.SERVER)
     }
-    let Error(Exhausted) = request_candidate(mut pair, mut allowance, id) else {
-        fail("probe budget exceeded")
+    for at in [
+        base + 9 * network_lab.SECOND + 20 * network_lab.MS,
+        base + 14 * network_lab.SECOND - 1,
+    ] {
+        pair.now = at
+        let Error(Busy) = request_candidate(mut pair, mut allowance, id) else {
+            fail("probe rate exceeded")
+        }
     }
     assert(path_driver.measurement_remaining(allowance) == (1, 1200))
+    pair.now = base + 14 * network_lab.SECOND
+    assert(measure_route(mut pair, mut allowance, id, 9 * network_lab.MS).moved == None)
+    assert(path_driver.measurement_remaining(allowance) == (0, 0))
     // A caller-owned endpoint can send a PING without a driver request.
     // Its settlement cannot buy an extra sample.
     result.unwrap(quic.request_path_probe(mut pair.client.ep, pair.client.handle, id, 1, 1200))
