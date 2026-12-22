@@ -287,11 +287,7 @@ fn ceiling(t: Transport, next: Option[u64], until: u64) -> u64 {
         limit = order.min(limit, at)
     }
     if let Some(_) = t.session {
-        let keep = match t.ping {
-            Some(p) => p.sent + int.widen(t.s.pong_ms) * MS,
-            None => t.last_rx + int.widen(t.s.ping_ms) * MS,
-        }
-        limit = order.min(limit, keep)
+        limit = order.min(limit, keepalive_at(t))
     }
     limit
 }
@@ -390,6 +386,9 @@ fn close_message(mut t: Transport, clock: Clock, mut budget: u64) -> u64 waits {
     if write(mut t, clock, mut budget) {
         t.counts.messages_out += 1
         t.counts.datagrams_out += n
+        if t.unheard == None {
+            t.unheard = Some(host.mono_ns(clock))
+        }
     } else {
         t.counts.relay_down += n
     }
@@ -431,19 +430,38 @@ fn flush_udp(
     }
 }
 
-/// Fault an unanswered Ping, or ping a relay that has been silent for `ping_ms`.
+/// When the keepalive next acts: when a Ping has gone unanswered, or when one is owed.
+fn keepalive_at(t: Transport) -> u64 {
+    if let Some(p) = t.ping {
+        let most = p.sent + int.widen(t.s.pong_ms) * MS
+        return match t.round_trip {
+            Some(
+                rtt,
+            ) if t.last_rx <= p.sent => order.min(most, p.sent + order.max(PONG_AT_LEAST, 5 * rtt)),
+            _ => most,
+        }
+    }
+    let idle = t.last_rx + int.widen(t.s.ping_ms) * MS
+    let Some(at) = t.unheard else {
+        return idle
+    }
+    if t.round_trip == None {
+        return at
+    }
+    order.min(idle, at + int.widen(order.min(DOUBT_MS, t.s.ping_ms)) * MS)
+}
+
+/// Fault an unanswered Ping, or send the one that is owed.
 fn keepalive(mut t: Transport, clock: Clock, mut budget: u64) waits {
     if !is_up(t) {
         return
     }
     let now = host.mono_ns(clock)
-    if let Some(p) = t.ping {
-        if now >= p.sent + int.widen(t.s.pong_ms) * MS {
-            retire(mut t, Unanswered)
-        }
+    if now < keepalive_at(t) {
         return
     }
-    if now < t.last_rx + int.widen(t.s.ping_ms) * MS {
+    if let Some(_) = t.ping {
+        retire(mut t, Unanswered)
         return
     }
     let mut draw: Bytes = list.with_capacity(8)
@@ -482,6 +500,7 @@ fn receive_relay(
             Ok(Binary(take m)) => {
                 let mut msg = take m
                 t.last_rx = host.mono_ns(clock)
+                t.unheard = None
                 on_message(mut t, mut e, clock, mut msg, mut events, mut budget)
             },
             Ok(Pong(_)) => {},
@@ -570,6 +589,7 @@ fn on_message(
         Pong(data) => {
             if let Some(p) = t.ping {
                 if p.data == data {
+                    t.round_trip = Some(t.last_rx - p.sent)
                     t.ping = None
                 }
             }

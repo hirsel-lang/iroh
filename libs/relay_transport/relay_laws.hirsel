@@ -426,19 +426,36 @@ fn faulted(t: relay_transport.Transport) -> bool {
 }
 
 /// bug: The client never pings an idle relay, or keeps a session whose Ping went
-/// unanswered, so a dead relay path is never noticed.
-/// oracle: iroh-relay keepalive: an unanswered Ping ends the session.
+/// unanswered, so a dead relay path is never noticed; or datagrams sent into a dead session
+/// wait out the idle Ping.
+/// oracle: iroh-relay keepalive: an unanswered Ping ends the session. While sending, a Ping
+/// after 1 s and 3 s for its answer, against 20 s idle.
 @test
 fn keepalive_notices_a_silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    for sending in [false, true] {
+        silent_relay(n, c, r, tasks, sending)
+    }
+}
+
+fn silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks, sending: bool) waits {
     let hub = start_relay(n, c, tasks, 1, 20000)
     let mut s = relay_transport.defaults()
-    s.ping_ms = 40
-    s.pong_ms = 80
+    if !sending {
+        s.ping_ms = 40
+        s.pong_ms = 80
+    }
     let mut a = node(n, c, r, hub, take s)
+    if sending {
+        let absent = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+        match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(absent)) {
+            Ok(_) => {},
+            Error(_) => fail("the relayed dial was refused"),
+        }
+    }
     settle(mut a, c, 300, faulted)
     assert(!faulted(a.t))
     command(hub, Mute(0))
-    let deadline = host.mono_ns(c) + 3 * SECOND
+    let deadline = host.mono_ns(c) + 10 * SECOND
     let mut failed: Option[relay_transport.Error] = None
     while host.mono_ns(c) < deadline {
         if let Error(
@@ -453,7 +470,12 @@ fn keepalive_notices_a_silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks) w
         _ => fail("a muted relay did not fault the session as unanswered"),
     }
     let seen = stop_relay(take hub)
-    assert(seen[0].pings >= 2 && seen[0].trouble == None)
+    let owed = if sending {
+        1u64
+    } else {
+        2
+    }
+    assert(seen[0].pings >= owed && seen[0].trouble == None)
 }
 
 /// bug: A dead relay stalls or fails the endpoint's direct UDP traffic, a relayed address

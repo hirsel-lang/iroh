@@ -9,7 +9,10 @@ type Session {
     up: Flow,
     down: Flow,
     heard: u64,
+    /// The first message sent since the relay was last heard.
+    unheard: Option[u64],
     ping: Option[u64],
+    round_trip: Option[u64],
     full: Option[u64],
 }
 
@@ -63,6 +66,12 @@ const PING_AFTER: u64 = 15 * SECOND
 
 const PONG_WITHIN: u64 = 5 * SECOND
 
+const DOUBT_AFTER: u64 = 1000 * MS
+
+const PONG_AT_LEAST: u64 = 3000 * MS
+
+const PONG_TRIPS: u64 = 5
+
 const WRITE_WITHIN: u64 = 5 * SECOND
 
 const DIAL_WITHIN: u64 = 10 * SECOND
@@ -111,7 +120,9 @@ fn session(internet: bool, rtt: u64, now: u64) -> Session {
         up: flow(rtt),
         down: flow(rtt),
         heard: now,
+        unheard: None,
         ping: None,
+        round_trip: None,
         full: None,
     )
 }
@@ -403,6 +414,9 @@ fn carry(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
         }
         return
     }
+    if outbound && net.session.unheard == None {
+        net.session.unheard = Some(now)
+    }
     offer_segment(mut net, outbound, now, take p)
 }
 
@@ -440,6 +454,8 @@ fn redial(mut net: Access, now: u64) {
     net.session.up = flow(0)
     net.session.down = flow(0)
     net.session.ping = None
+    net.session.unheard = None
+    net.session.round_trip = None
     net.session.full = None
     net.session.state = Dialing(now)
     let hello = control(net, Hello(0))
@@ -455,6 +471,17 @@ fn sever(mut net: Access, now: u64, noticed: bool) {
     }
 }
 
+/// When a Ping sent at `at` has gone unanswered: sooner if the relay was not heard since.
+fn pong_due(s: Session, at: u64) -> u64 {
+    if s.heard > at {
+        return at + PONG_WITHIN
+    }
+    match s.round_trip {
+        Some(rtt) => at + order.min(PONG_WITHIN, order.max(PONG_AT_LEAST, PONG_TRIPS * rtt)),
+        None => at + PONG_WITHIN,
+    }
+}
+
 /// The next time the session acts, and the direction whose alarm it is.
 fn session_alarm(net: Access) -> Option[(u64, Option[(bool, Alarm)])] {
     let own = match net.session.state {
@@ -462,8 +489,21 @@ fn session_alarm(net: Access) -> Option[(u64, Option[(bool, Alarm)])] {
         Dialing(since) => Some(since + DIAL_WITHIN),
         Up => earliest(
             match net.session.ping {
-                Some(at) => Some(at + PONG_WITHIN),
-                None => Some(net.session.heard + PING_AFTER),
+                Some(at) => Some(pong_due(net.session, at)),
+                None => earliest(
+                    Some(net.session.heard + PING_AFTER),
+                    match net.session.unheard {
+                        Some(at) => Some(
+                            at
+                                + if net.session.round_trip == None {
+                                    0
+                                } else {
+                                    DOUBT_AFTER
+                                },
+                        ),
+                        None => None,
+                    },
+                ),
             },
             match net.session.full {
                 Some(at) => Some(at + WRITE_WITHIN),
@@ -529,8 +569,11 @@ fn ring(mut net: Access, now: u64, what: Option[(bool, Alarm)]) {
             net.session.state = Down(Some(now + REDIAL_AFTER))
         },
         Up => {
-            if overdue(net.session.ping, PONG_WITHIN, now)
-                || overdue(net.session.full, WRITE_WITHIN, now) {
+            let unanswered = match net.session.ping {
+                Some(at) => now >= pong_due(net.session, at),
+                None => false,
+            }
+            if unanswered || overdue(net.session.full, WRITE_WITHIN, now) {
                 fault(mut net, now)
             } else {
                 net.session.ping = Some(now)
@@ -613,6 +656,7 @@ fn crossed(mut net: Access, now: u64, take p: Parcel) {
 fn handed(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
     if !outbound {
         net.session.heard = now
+        net.session.unheard = None
     }
     match p.body {
         Hello(n) => {
@@ -628,6 +672,9 @@ fn handed(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
             offer_segment(mut net, false, now, take pong)
         },
         Pong => {
+            if let Some(at) = net.session.ping {
+                net.session.round_trip = Some(now - at)
+            }
             net.session.ping = None
         },
         _ => {

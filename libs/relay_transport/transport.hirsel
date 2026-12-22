@@ -75,9 +75,11 @@ pub type Settings {
     /// and Pong replies). Once spent, any further relay write in the same drive times out
     /// immediately and faults the session.
     write_ms: u32,
-    /// Silence after which the client pings the relay.
+    /// Silence after which the client pings the relay. It also pings with a session's first
+    /// datagrams, and later a second after sending any if the relay was not heard since.
     ping_ms: u32,
-    /// Time a Ping has to be answered before the session is faulted.
+    /// Time a Ping has to be answered before the session is faulted. A relay not heard at
+    /// all since the Ping has five round trips, at least three seconds and at most this long.
     pong_ms: u32,
     /// In a drive with a UDP socket, the longest wait to read from the relay before UDP is
     /// read again. Relay writes are bounded by `write_ms` instead. Either drive that finds
@@ -106,6 +108,10 @@ pub fn defaults() -> Settings {
 const MS: u64 = 1000000
 
 const US: u64 = 1000
+
+const DOUBT_MS: u32 = 1000
+
+const PONG_AT_LEAST: u64 = 3000 * MS
 
 type Probe {
     data: u64,
@@ -184,6 +190,9 @@ pub opaque type Transport {
     ping: Option[Probe],
     pings: u64,
     last_rx: u64,
+    /// The first datagram batch sent since the relay was last heard.
+    unheard: Option[u64],
+    round_trip: Option[u64],
     /// When a drive last let a relay read wait the full poll window.
     polled: u64,
     restart: Option[Restart],
@@ -236,6 +245,8 @@ pub fn attach(
         ping: None,
         pings: 0,
         last_rx: now,
+        unheard: None,
+        round_trip: None,
         polled: now,
         restart: None,
         rate_limited: false,
@@ -266,6 +277,8 @@ pub fn reattach(mut t: Transport, take c: relay.Relay, now: u64) -> Result[(), E
     t.fault = None
     t.reported = false
     t.ping = None
+    t.unheard = None
+    t.round_trip = None
     t.last_rx = now
     t.polled = now
     t.restart = None

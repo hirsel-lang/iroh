@@ -391,6 +391,7 @@ fn selection_direct_and_relay_do_not_flap(r: Random) {
         selected(pair, id, network_lab.SERVER_ALT)
     }
     network_lab.echo(mut pair, block(7))
+    network_lab.run_for(mut pair, 50 * ms)
     t = pair.now
     for i in 0u64 .. 3 {
         t += 500 * ms
@@ -415,6 +416,7 @@ fn selection_direct_and_relay_do_not_flap(r: Random) {
         selected(pair, 0, network_lab.SERVER)
     }
     network_lab.echo(mut pair, block(8))
+    network_lab.run_for(mut pair, 50 * ms)
     t = pair.now
     for i in 0u64 .. 3 {
         t += 500 * ms

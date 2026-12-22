@@ -881,15 +881,13 @@ fn next_challenge(mut lab: Lab) -> u64 {
     lab.challenge
 }
 
-/// A path to any of these addresses, a validated one first.
+/// A path to any of these addresses: the newest validated one, since an unnoticed move leaves
+/// the older ones dead, or else the first.
 fn direct_path(s: Side, peers: List[Addr]) -> Option[quic.PathState] {
     let mut found: Option[quic.PathState] = None
     for p in quic.paths(s.peer.ep, s.peer.handle) {
         if list.contains(peers, p.peer) && !p.closing {
-            if p.validated {
-                return Some(p)
-            }
-            if found == None {
+            if p.validated || found == None {
                 found = Some(p)
             }
         }
