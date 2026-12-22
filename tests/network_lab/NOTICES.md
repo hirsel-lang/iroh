@@ -2,6 +2,8 @@
 
 The relay and sticky direct schedules adapt [iroh patchbay](https://github.com/n0-computer/iroh/tree/395220b7901c9457534049d3f16dc75652155199/iroh/tests/patchbay) relay.rs and stream-affinity.rs under the [MIT license](../../licenses/iroh-MIT). The timeout and pong tables adapt [Tailscale endpoint_test.go](https://github.com/tailscale/tailscale/blob/0d1977ca509a6d73b792a5a083b427fe9c505369/wgengine/magicsock/endpoint_test.go) under the [BSD 3-Clause license](LICENSE-tailscale).
 
+The degradation ladder and uplink switch in `degrade.hirsel` adapt patchbay [degrade.rs](https://github.com/n0-computer/iroh/blob/0d25f5fe0a96610c57eec01111424a20b246fd9c/iroh/tests/patchbay/degrade.rs) (SHA-256 `2cab36b36257fe63c883334e718ebfd1467fde950d26903921b2b2d9b241351e`) and [switch-uplink.rs](https://github.com/n0-computer/iroh/blob/0d25f5fe0a96610c57eec01111424a20b246fd9c/iroh/tests/patchbay/switch-uplink.rs) (SHA-256 `0a959893e41bed6895f6b2ab40b9e481deab10a3b253ed0312b33a53df6e723d`) under the same [MIT license](../../licenses/iroh-MIT). Their link model follows patchbay 0.8.0, MIT or Apache-2.0.
+
 ## Pinned fixtures
 
 | Source | SHA-256 | Native selectors under local/network_lab@1/laws |
@@ -15,3 +17,7 @@ The relay cases replace patchbay devices and real timers with a seeded virtual r
 The sticky case runs a dedicated direct-only connection beside an unrestricted control connection. The native transport chooses affinity per connection. The migration law separately drives a single connection through transit, direct, silent loss, restoration and address change. Carrier checks count actual QUIC transmissions independently of route selection.
 
 Discovery tests translate the six timeout and six pong rows into monotonic nanoseconds with explicit transaction and address matching. The relay pong models the discovery service and cannot change direct preference. The tests cover the published vectors without a discovery wire implementation.
+
+The program in `degrade/` prints one JSON row per ladder level, impaired side and seed, then the uplink switch rows. It has no laws. `required` marks the cases upstream runs. The others are ones upstream ignores. Arguments are the relay's extra one-way delay in milliseconds, the first seed and the number of seeds. The same arguments print the same rows.
+
+Loss is Gilbert-Elliott per datagram and rate is a token bucket, both applied in each direction of one access link. The simulated relay neither orders nor resends datagrams, unlike upstream's TCP relay. Peers are given their addresses, probes stand in for off-path challenges and each side writes 4 KiB a second so the driver has delivery to measure. Measurement is requested every 500 ms. Times are virtual and cannot be compared with upstream's wall times. The uplink switch covers IPv4 to IPv4 only.

@@ -239,6 +239,48 @@ pub type Unbound {
     now: u64,
 }
 
+type Dialing {
+    client: quic.Endpoint,
+    server: quic.Endpoint,
+    handle: quic.ConnectionHandle,
+    client_key: Bytes,
+    server_key: Bytes,
+}
+
+fn begin_dial(
+    r: Random,
+    server_addr: Addr,
+    dial: Offer,
+    listen: Offer,
+    client_capacity: u32,
+    now: u64,
+) -> Dialing {
+    let mut c = endpoint(r, false, dial, client_capacity)
+    let mut s = endpoint(r, true, listen, 1)
+    let mut server_key: Bytes = list.with_capacity(32)
+    let mut client_key: Bytes = list.with_capacity(32)
+    let sk = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut server_key))
+    let ck = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut client_key))
+    result.unwrap(quic.listen_raw(mut s, listen.protocol, server_key, take sk))
+    let handle = result
+        .unwrap(quic.connect_raw(
+        mut c,
+        now,
+        server_addr,
+        server_key,
+        client_key,
+        ck,
+        transport(dial.protocol),
+    ))
+    Dialing(
+        client: take c,
+        server: take s,
+        handle,
+        client_key: take client_key,
+        server_key: take server_key,
+    )
+}
+
 pub fn negotiate(
     r: Random,
     take net: FirewallRouter,
@@ -250,24 +292,16 @@ pub fn negotiate(
     client_capacity: u32,
 ) -> Result[Pair, Unbound] {
     let mut router = take net
-    let mut c = endpoint(r, false, dial, client_capacity)
-    let mut s = endpoint(r, true, listen, 1)
-    let mut server_key: Bytes = list.with_capacity(32)
-    let mut client_key: Bytes = list.with_capacity(32)
-    let sk = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut server_key))
-    let ck = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut client_key))
-    result.unwrap(quic.listen_raw(mut s, listen.protocol, server_key, take sk))
     let mut now = SECOND
-    let id = result
-        .unwrap(quic.connect_raw(
-        mut c,
-        now,
-        server_addr,
-        server_key,
-        client_key,
-        ck,
-        transport(dial.protocol),
-    ))
+    let Dialing(
+        client: take dialer,
+        server: take listener,
+        handle: id,
+        client_key: take client_key,
+        server_key: take server_key,
+    ) = begin_dial(r, server_addr, dial, listen, client_capacity, now)
+    let mut c = take dialer
+    let mut s = take listener
     let mut ce: List[quic.Event] = list.new()
     let mut se: List[quic.Event] = list.new()
     for _ in 0u64 .. 20 {

@@ -36,6 +36,7 @@ jobs:
         libs/relay_wire
         tests/direct
         tests/network_lab
+        tests/network_lab/degrade
         tests/relay_ledger/udp
         libs/multipath
         libs/path_keys

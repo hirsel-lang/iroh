@@ -169,6 +169,13 @@ pkg_v1.Lock(
             ),
             edges: ["hirsel.ai/multipath@1", "hirsel.ai/path_driver@1", "hirsel.ai/quic@1", "std@1"],
         )),
+        ("local/network_lab_degrade@1", LockRow(
+            kind: Member(
+                version: "1.0.0",
+                dir: "tests/network_lab/degrade",
+            ),
+            edges: ["local/network_lab@1", "std@1"],
+        )),
         ("local/relay_ledger@1", LockRow(
             kind: Member(
                 version: "1.0.0",

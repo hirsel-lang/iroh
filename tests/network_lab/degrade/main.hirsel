@@ -1,0 +1,125 @@
+// Runs the degradation ladder and prints one JSON row per case. Arguments are the relay's
+// extra one-way delay in milliseconds, the first seed and the number of seeds.
+fn number(a: Args, i: u64, missing: u64) -> Option[u64] {
+    if i >= args.len(a) {
+        return Some(missing)
+    }
+    let parsed: Result[u64, core.ParseError] = int.parse(option.unwrap(args.get(a, i)))
+    match parsed {
+        Ok(value) => Some(value),
+        Error(_) => None,
+    }
+}
+
+fn micros(value: Option[u64]) -> Option[u64] {
+    match value {
+        Some(ns) => Some(ns / 1000),
+        None => None,
+    }
+}
+
+/// Conditions upstream still ignores are diagnostic. The rest are its required passes.
+fn required(t: network_lab.Trial) -> bool {
+    match t.label {
+        "barely-usable" | "absurd" => false,
+        "congested-cellular" | "very-bad-cellular" => t.impaired == "client",
+        _ => true,
+    }
+}
+
+fn row(t: network_lab.Trial) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(
+        mut b,
+        "row", "lab-baseline/hirsel-network-lab/degrade-\(t.label)-\(t.impaired)",
+    )
+    std.json.builder_field_bool(mut b, "carrier_ordered", false)
+    std.json.builder_field_u64(mut b, "seed", t.seed)
+    std.json.builder_field_bool(mut b, "required", required(t))
+    std.json.builder_field_u64(mut b, "relay_detour_us", t.detour / 1000)
+    std.json.builder_field_u64(mut b, "limit_us", t.limit / 1000)
+    std.json.builder_field_str(mut b, "outcome", t.outcome)
+    std.json.builder_field_opt_u64(mut b, "connected_us", micros(t.connected))
+    std.json.builder_field_opt_u64(mut b, "advertised_us", micros(t.advertised))
+    std.json.builder_field_opt_u64(mut b, "validated_us", micros(t.validated))
+    std.json.builder_field_opt_u64(mut b, "client_direct_us", micros(t.client_direct))
+    std.json.builder_field_opt_u64(mut b, "server_direct_us", micros(t.server_direct))
+    std.json.builder_field_opt_u64(mut b, "ping_us", micros(t.ping))
+    std.json.builder_field_str(mut b, "route", t.ping_route)
+    std.json.builder_field_u64(mut b, "longest_silence_us", t.stall / 1000)
+    std.json.builder_field_u64(mut b, "rounds", t.rounds)
+    std.json.builder_field_u64(mut b, "client_measurements", t.client_measurements)
+    std.json.builder_field_u64(mut b, "server_measurements", t.server_measurements)
+    std.json.builder_field_u64(mut b, "observation_gaps", t.gaps)
+    std.json.builder_field_u64(mut b, "lost", t.lost)
+    std.json.builder_field_u64(mut b, "overflowed", t.overflowed)
+    std.json.builder_field_u64(mut b, "filtered", t.filtered)
+    std.json.builder_field_u64(mut b, "relay_bytes", t.relay_bytes)
+    std.json.builder_field_u64(mut b, "direct_bytes", t.direct_bytes)
+    std.json.builder_field_u64(mut b, "relay_mtu", t.relay_mtu)
+    std.json.builder_field_u64(mut b, "direct_mtu", t.direct_mtu)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn switch_row(t: network_lab.Switch) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(
+        mut b,
+        "row", "lab-baseline/hirsel-network-lab/switch-uplink-\(t.side)-v4-to-v4",
+    )
+    std.json.builder_field_bool(mut b, "carrier_ordered", false)
+    std.json.builder_field_u64(mut b, "seed", t.seed)
+    std.json.builder_field_bool(mut b, "required", true)
+    std.json.builder_field_u64(mut b, "relay_detour_us", t.detour / 1000)
+    std.json.builder_field_str(mut b, "outcome", t.outcome)
+    std.json.builder_field_opt_u64(mut b, "selected_us", micros(t.selected))
+    std.json.builder_field_opt_u64(mut b, "ping_us", micros(t.ping))
+    std.json.builder_field_str(mut b, "client_route", t.client_route)
+    std.json.builder_field_str(mut b, "server_route", t.server_route)
+    std.json.builder_field_u64(mut b, "rounds", t.rounds)
+    std.json.builder_field_u64(mut b, "observation_gaps", t.gaps)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+pub fn main(a: Args, r: Random, out: Stdout) -> Result[(), Exit] waits {
+    let (
+        Some(detour),
+        Some(first),
+        Some(count),
+    ) = (number(a, 0, 0), number(a, 1, 1), number(a, 2, 1)) else {
+        return Error(Exit(status: 2))
+    }
+    let conditions = network_lab.ladder()
+    for i in 0u64 .. list.len(conditions) {
+        for client in [true, false] {
+            for seed in first .. first + count {
+                let t = network_lab.degraded(
+                    r,
+                    conditions[i],
+                    client,
+                    detour * network_lab.MS,
+                    seed,
+                    (20 + 10 * i) * network_lab.SECOND,
+                )
+                let _ = stdout.write_line(out, row(t))
+            }
+        }
+    }
+    for client in [true, false] {
+        for seed in first .. first + count {
+            let t = network_lab.switched(
+                r,
+                client,
+                detour * network_lab.MS,
+                seed,
+                30 * network_lab.SECOND,
+            )
+            let _ = stdout.write_line(out, switch_row(t))
+        }
+    }
+    Ok(())
+}

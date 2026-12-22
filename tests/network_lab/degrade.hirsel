@@ -1,0 +1,1115 @@
+/// One direction of an impaired access link: rate in bit/s, round trip and jitter in
+/// milliseconds, loss in parts per ten thousand and the mean loss burst in packets.
+pub type Condition: key {
+    label: String,
+    rate: u64,
+    rtt: u64,
+    jitter: u64,
+    loss: u64,
+    burst: u64,
+}
+
+pub fn ladder() -> List[Condition] {
+    [
+        Condition(label: "good-wifi", rate: 100000000, rtt: 16, jitter: 0, loss: 10, burst: 5),
+        Condition(
+            label: "congested-wifi",
+            rate: 25000000,
+            rtt: 40,
+            jitter: 12,
+            loss: 100,
+            burst: 6,
+        ),
+        Condition(label: "weak-4g", rate: 8000000, rtt: 90, jitter: 15, loss: 200, burst: 8),
+        Condition(label: "slow-3g", rate: 3000000, rtt: 200, jitter: 30, loss: 300, burst: 10),
+        Condition(
+            label: "congested-cellular",
+            rate: 1500000,
+            rtt: 300,
+            jitter: 40,
+            loss: 500,
+            burst: 12,
+        ),
+        Condition(
+            label: "very-bad-cellular",
+            rate: 800000,
+            rtt: 450,
+            jitter: 60,
+            loss: 800,
+            burst: 20,
+        ),
+        Condition(label: "satellite", rate: 25000000, rtt: 600, jitter: 40, loss: 150, burst: 6),
+        Condition(
+            label: "barely-usable",
+            rate: 500000,
+            rtt: 450,
+            jitter: 80,
+            loss: 1200,
+            burst: 25,
+        ),
+        Condition(label: "absurd", rate: 256000, rtt: 800, jitter: 150, loss: 2500, burst: 40),
+    ]
+}
+
+const WIRE_OVERHEAD: u64 = 42
+
+const BUCKET: u64 = 4000
+
+const DRAWS: u64 = 1000000000
+
+type Leg {
+    rng: std.rand.Pcg,
+    bad: bool,
+    finish: u64,
+}
+
+type Body: key = Quic | Challenge(u64) | Answer(u64)
+
+type Stage: key = Shape | Arrive
+
+type Parcel {
+    at: u64,
+    serial: u64,
+    stage: Stage,
+    client: bool,
+    from: Addr,
+    to: Addr,
+    ecn: u8,
+    body: Body,
+    data: Bytes,
+}
+
+/// The access link of one device. Relay and direct datagrams share both of its legs.
+pub type Access {
+    condition: Condition,
+    impaired_client: bool,
+    detour: u64,
+    up: Leg,
+    down: Leg,
+    parcels: List[Parcel],
+    serial: u64,
+    client_local: Addr,
+    server_local: Addr,
+    client_open: List[Addr],
+    server_open: List[Addr],
+    lost: u64,
+    overflowed: u64,
+    filtered: u64,
+    relay_bytes: u64,
+    direct_bytes: u64,
+    relay_mtu: u64,
+    direct_mtu: u64,
+}
+
+fn access(condition: Condition, impaired_client: bool, detour: u64, seed: u64) -> Access {
+    Access(
+        condition: clone(condition),
+        impaired_client,
+        detour,
+        up: Leg(rng: std.rand.new(seed, 1), bad: false, finish: 0),
+        down: Leg(rng: std.rand.new(seed, 2), bad: false, finish: 0),
+        parcels: list.new(),
+        serial: 0,
+        client_local: CLIENT_ALT,
+        server_local: SERVER_ALT,
+        client_open: list.new(),
+        server_open: list.new(),
+        lost: 0,
+        overflowed: 0,
+        filtered: 0,
+        relay_bytes: 0,
+        direct_bytes: 0,
+        relay_mtu: 0,
+        direct_mtu: 0,
+    )
+}
+
+fn survives(mut leg: Leg, c: Condition) -> bool {
+    let bad = leg.bad
+    if bad {
+        leg.bad = std.rand.below(mut leg.rng, DRAWS) >= DRAWS / c.burst
+    } else {
+        let enter = DRAWS / c.burst * c.loss / (10000 - c.loss)
+        leg.bad = std.rand.below(mut leg.rng, DRAWS) < enter
+    }
+    !bad
+}
+
+fn delay(mut leg: Leg, c: Condition) -> u64 {
+    let mean = c.rtt * MS / 2
+    let spread = c.jitter * MS
+    if spread == 0 {
+        return mean
+    }
+    mean - spread + std.rand.below(mut leg.rng, 2 * spread + 1)
+}
+
+/// Token bucket departure, or None when the backlog would wait past one round trip.
+fn shaped(mut leg: Leg, c: Condition, at: u64, len: u64) -> Option[u64] {
+    let size = len + WIRE_OVERHEAD
+    let waiting = leg.finish - order.min(leg.finish, at)
+    if waiting + size * 8 * SECOND / c.rate > c.rtt * MS + BUCKET * 8 * SECOND / c.rate {
+        return None
+    }
+    let idle = at - order.min(at, BUCKET * 8 * SECOND / c.rate)
+    leg.finish = order.max(leg.finish, idle) + size * 8 * SECOND / c.rate
+    Some(order.max(at, leg.finish))
+}
+
+fn relayed(to: Addr) -> bool {
+    to == CLIENT || to == SERVER
+}
+
+fn is_open(known: List[Addr], addr: Addr) -> bool {
+    list.contains(known, addr)
+}
+
+/// Address-stable NATs on both sides. Each admits only peers its own host has sent to.
+fn submit(
+    mut net: Access,
+    now: u64,
+    client: bool,
+    to: Addr,
+    ecn: u8,
+    body: Body,
+    take data: Bytes,
+) {
+    let relay = relayed(to)
+    let from = if client {
+        if relay {
+            CLIENT
+        } else {
+            net.client_local
+        }
+    } else {
+        if relay {
+            SERVER
+        } else {
+            net.server_local
+        }
+    }
+    net.serial += 1
+    let c = clone(net.condition)
+    let mut at = now
+    if client != net.impaired_client {
+        if !relay && !passes(mut net, client, from, to) {
+            return
+        }
+        if relay {
+            at += net.detour
+        }
+        if !survives(mut net.down, c) {
+            net.lost += 1
+            return
+        }
+        at += delay(mut net.down, c)
+    } else {
+        if !survives(mut net.up, c) {
+            net.lost += 1
+            return
+        }
+        at += delay(mut net.up, c)
+    }
+    list.push(
+        mut net.parcels,
+        Parcel(at, serial: net.serial, stage: Shape, client, from, to, ecn, body, data: take data),
+    )
+}
+
+fn passes(mut net: Access, client: bool, from: Addr, to: Addr) -> bool {
+    let (admitted, current) = if client {
+        if !is_open(net.client_open, to) {
+            list.push(mut net.client_open, to)
+        }
+        (is_open(net.server_open, from), to == net.server_local)
+    } else {
+        if !is_open(net.server_open, to) {
+            list.push(mut net.server_open, to)
+        }
+        (is_open(net.client_open, from), to == net.client_local)
+    }
+    if !admitted || !current {
+        net.filtered += 1
+        return false
+    }
+    true
+}
+
+fn next_parcel(net: Access) -> Option[u64] {
+    let mut best: Option[u64] = None
+    for i in 0u64 .. list.len(net.parcels) {
+        let p = net.parcels[i]
+        if let Some(b) = best {
+            let q = net.parcels[b]
+            if p.at < q.at || (p.at == q.at && p.serial < q.serial) {
+                best = Some(i)
+            }
+        } else {
+            best = Some(i)
+        }
+    }
+    best
+}
+
+/// The next datagram to reach a host at or before `now`.
+fn collect(mut net: Access, now: u64) -> Option[Parcel] {
+    loop {
+        let i = next_parcel(net)?
+        if net.parcels[i].at > now {
+            return None
+        }
+        let mut p = list.swap_remove(mut net.parcels, i)
+        let relay = relayed(p.to)
+        let outbound = p.client == net.impaired_client
+        if p.stage == Shape {
+            let c = clone(net.condition)
+            let len = list.len(p.data)
+            let due = if outbound {
+                shaped(mut net.up, c, p.at, len)
+            } else {
+                shaped(mut net.down, c, p.at, len)
+            }
+            let Some(at) = due else {
+                net.overflowed += 1
+                continue
+            }
+            p.at = at
+            p.stage = Arrive
+            if outbound && relay {
+                p.at += net.detour
+            }
+            list.push(mut net.parcels, take p)
+            continue
+        }
+        if outbound && !relay && !passes(mut net, p.client, p.from, p.to) {
+            continue
+        }
+        let len = list.len(p.data)
+        if relay {
+            net.relay_bytes += len
+            net.relay_mtu = order.max(net.relay_mtu, len)
+        } else {
+            net.direct_bytes += len
+            net.direct_mtu = order.max(net.direct_mtu, len)
+        }
+        return Some(take p)
+    }
+}
+
+type Side {
+    peer: Peer,
+    watched: bool,
+    wake: Option[u64],
+    allowance: path_driver.MeasurementAllowance,
+    alternative: Option[u32],
+    measure_at: u64,
+    measured: u64,
+    gaps: u64,
+    exhausted_at: Option[u64],
+    moved_at: Option[u64],
+    written: u64,
+    settled: u64,
+    prime_at: u64,
+    seen: u64,
+}
+
+fn side(take peer: Peer, now: u64) -> Side {
+    Side(
+        peer: take peer,
+        watched: false,
+        wake: Some(now),
+        allowance: path_driver.measurement_allowance(64, 64 * 1200),
+        alternative: None,
+        measure_at: now,
+        measured: 0,
+        gaps: 0,
+        exhausted_at: None,
+        moved_at: None,
+        written: 0,
+        settled: 0,
+        prime_at: now,
+        seen: 0,
+    )
+}
+
+/// Times are nanoseconds after the first packet of the dial.
+pub type Trial: key {
+    label: String,
+    impaired: String,
+    seed: u64,
+    detour: u64,
+    limit: u64,
+    outcome: String,
+    connected: Option[u64],
+    advertised: Option[u64],
+    validated: Option[u64],
+    client_direct: Option[u64],
+    server_direct: Option[u64],
+    pinged: Option[u64],
+    ping: Option[u64],
+    ping_route: String,
+    stall: u64,
+    rounds: u64,
+    client_measurements: u64,
+    server_measurements: u64,
+    gaps: u64,
+    lost: u64,
+    overflowed: u64,
+    filtered: u64,
+    relay_bytes: u64,
+    direct_bytes: u64,
+    relay_mtu: u64,
+    direct_mtu: u64,
+}
+
+pub type Lab {
+    client: Side,
+    server: Side,
+    net: Access,
+    now: u64,
+    began: u64,
+    stream: quic.StreamId,
+    server_stream: Option[quic.StreamId],
+    round: Option[path_driver.Round],
+    round_at: u64,
+    challenge: u64,
+    advertised: bool,
+    advert: u64,
+    renew: bool,
+    path: Option[u32],
+    ping: Option[quic.StreamId],
+    ping_got: Bytes,
+    ping_echo: Bytes,
+    last_arrival: u64,
+    trial: Trial,
+}
+
+const PRIME: u64 = 4096
+
+fn earliest(a: Option[u64], b: Option[u64]) -> Option[u64] {
+    match a {
+        None => b,
+        Some(x) => match b {
+            None => a,
+            Some(y) => Some(order.min(x, y)),
+        },
+    }
+}
+
+fn raw_flight(mut ep: quic.Endpoint, mut net: Access, client: bool, now: u64) -> Option[u64] {
+    let mut data: Bytes = list.with_capacity(64 * 1452)
+    let mut tx: List[quic.Output] = list.with_capacity(65)
+    let mut wake = quic.poll(mut ep, mut data, mut tx, now)
+    let mut n = 0u64
+    for packet in tx {
+        if let Transmit(to: to, at: at, len: len, ecn: ecn, send_at: send_at) = packet {
+            if send_at > now {
+                wake = earliest(wake, Some(send_at))
+                break
+            }
+            n += 1
+            let mut wire: Bytes = list.with_capacity(len)
+            list.append(mut wire, list.slice(data, at, at + len))
+            submit(mut net, now, client, to, ecn, Quic, take wire)
+        }
+    }
+    quic.committed(mut ep, now, n)
+    if n > 0 {
+        return Some(now)
+    }
+    wake
+}
+
+fn is_connected(events: List[quic.Event]) -> bool {
+    for e in events {
+        if let Connected(..) = e {
+            return true
+        }
+    }
+    false
+}
+
+fn trial(c: Condition, impaired_client: bool, detour: u64, seed: u64, limit: u64) -> Trial {
+    Trial(
+        label: clone(c.label),
+        impaired: if impaired_client {
+            "client"
+        } else {
+            "server"
+        },
+        seed,
+        detour,
+        limit,
+        outcome: "handshake timeout",
+        connected: None,
+        advertised: None,
+        validated: None,
+        client_direct: None,
+        server_direct: None,
+        pinged: None,
+        ping: None,
+        ping_route: "none",
+        stall: 0,
+        rounds: 0,
+        client_measurements: 0,
+        server_measurements: 0,
+        gaps: 0,
+        lost: 0,
+        overflowed: 0,
+        filtered: 0,
+        relay_bytes: 0,
+        direct_bytes: 0,
+        relay_mtu: 0,
+        direct_mtu: 0,
+    )
+}
+
+fn settle(mut t: Trial, net: Access) {
+    t.lost = net.lost
+    t.overflowed = net.overflowed
+    t.filtered = net.filtered
+    t.relay_bytes = net.relay_bytes
+    t.direct_bytes = net.direct_bytes
+    t.relay_mtu = net.relay_mtu
+    t.direct_mtu = net.direct_mtu
+}
+
+/// Dial through the impaired link over the relay route. Either end's bound peer keeps the
+/// datagrams still in flight.
+pub fn dial(
+    r: Random,
+    condition: Condition,
+    impaired_client: bool,
+    detour: u64,
+    seed: u64,
+    limit: u64,
+) -> Result[Lab, Trial] {
+    let began = SECOND
+    let mut now = began
+    let mut net = access(condition, impaired_client, detour, seed)
+    let mut t = trial(condition, impaired_client, detour, seed, limit)
+    let offer = Offer(protocol: PROTOCOL, paths: true, addresses: 4)
+    let Dialing(
+        client: take dialer,
+        server: take listener,
+        handle: id,
+        client_key: take client_key,
+        server_key: take server_key,
+    ) = begin_dial(r, SERVER, offer, offer, 1, now)
+    let mut c = take dialer
+    let mut s = take listener
+    let mut ce: List[quic.Event] = list.new()
+    let mut se: List[quic.Event] = list.new()
+    let mut last = now
+    for _ in 0u64 .. 100000 {
+        while let Some(p) = collect(mut net, now) {
+            let mut data = clone(p.data)
+            let len = list.len(data)
+            if p.client {
+                quic.receive_datagram(mut s, mut se, now, p.from, p.ecn, mut data, 0, len)
+            } else {
+                t.stall = order.max(t.stall, now - last)
+                last = now
+                quic.receive_datagram(mut c, mut ce, now, p.from, p.ecn, mut data, 0, len)
+            }
+        }
+        quic.timeout(mut c, mut ce, now)
+        quic.timeout(mut s, mut se, now)
+        if t.connected == None && is_connected(ce) {
+            t.connected = Some(now - began)
+        }
+        if is_connected(ce) && is_connected(se) {
+            break
+        }
+        let mut wake = earliest(
+            raw_flight(mut c, mut net, true, now),
+            raw_flight(mut s, mut net, false, now),
+        )
+        if let Some(i) = next_parcel(net) {
+            wake = earliest(wake, Some(net.parcels[i].at))
+        }
+        let Some(at) = wake else {
+            break
+        }
+        now = order.max(at, now + 1)
+        if now - began >= limit {
+            break
+        }
+    }
+    if !is_connected(ce) || !is_connected(se) {
+        settle(mut t, net)
+        return Error(take t)
+    }
+    let expires = now + 4 * limit
+    let mut a = approval(true, false, server_key, now)
+    a.expires = expires
+    let mut b = approval(false, false, client_key, now)
+    b.expires = expires
+    let mut client = peer(take c, take ce, take a, now, PROTOCOL)
+    let server = peer(take s, take se, take b, now, PROTOCOL)
+    assert(client.handle == id)
+    let stream = result.unwrap(quic.open(mut client.ep, id, true))
+    t.outcome = "no direct route"
+    Ok(Lab(
+        client: side(take client, now),
+        server: side(take server, now),
+        net: take net,
+        now,
+        began,
+        stream,
+        server_stream: None,
+        round: None,
+        round_at: 0,
+        challenge: 0,
+        advertised: false,
+        advert: 0,
+        renew: false,
+        path: None,
+        ping: None,
+        ping_got: list.with_capacity(64),
+        ping_echo: list.with_capacity(64),
+        last_arrival: last,
+        trial: take t,
+    ))
+}
+
+fn observe(mut s: Side, now: u64) {
+    match path_driver.take_observations(mut s.peer.driver, mut s.peer.ep, now, now) {
+        Ok(report) => {
+            if report.moved != None {
+                s.moved_at = Some(now)
+                s.alternative = None
+                s.watched = false
+            }
+        },
+        Error(_) => {
+            s.gaps += 1
+        },
+    }
+}
+
+fn watch(mut s: Side, now: u64) {
+    if s.watched {
+        return
+    }
+    for p in quic.paths(s.peer.ep, s.peer.handle) {
+        if p.route {
+            s
+                .watched = path_driver.observe_path(mut s.peer.driver, mut s.peer.ep, p.id, now)
+                == Ok(())
+        }
+    }
+}
+
+fn accept(mut s: Side, now: u64, take input: path_driver.Input, mut data: Bytes) -> bool {
+    if let Error(
+        _,
+    ) = path_driver.receive(
+        mut s.peer.driver,
+        mut s.peer.ep,
+        now,
+        now,
+        take input,
+        mut data,
+        mut s.peer.events,
+    ) {
+        return false
+    }
+    observe(mut s, now)
+    true
+}
+
+fn deliver(mut lab: Lab, take p: Parcel) {
+    let now = lab.now
+    if !p.client {
+        lab.trial.stall = order.max(lab.trial.stall, now - lab.last_arrival)
+        lab.last_arrival = now
+    }
+    match p.body {
+        Quic => {
+            let mut data = clone(p.data)
+            let input = path_driver.Packet(from: p.from, ecn: p.ecn, at: 0, len: list.len(data))
+            if p.client {
+                let _ = accept(mut lab.server, now, input, mut data)
+            } else {
+                let _ = accept(mut lab.client, now, input, mut data)
+            }
+        },
+        Challenge(n) => {
+            submit(mut lab.net, now, !p.client, p.from, 0, Answer(n), list.filled(1200, 0))
+        },
+        Answer(n) => {
+            if p.client {
+                let _ = path_driver.reach_response(
+                    mut lab.server.peer.driver,
+                    mut lab.server.peer.ep,
+                    now,
+                    false,
+                    p.from,
+                    n,
+                )
+            } else if let Some(round) = lab.round {
+                if let Ok(
+                    id,
+                ) = path_driver.response(
+                    mut lab.client.peer.driver,
+                    mut lab.client.peer.ep,
+                    round,
+                    now,
+                    now,
+                    p.from,
+                    n,
+                ) {
+                    lab.path = Some(id)
+                    lab.renew = false
+                }
+            }
+        },
+    }
+}
+
+fn next_challenge(mut lab: Lab) -> u64 {
+    lab.challenge += 1
+    lab.challenge
+}
+
+fn direct_path(s: Side, peer: Addr) -> Option[quic.PathState] {
+    for p in quic.paths(s.peer.ep, s.peer.handle) {
+        if p.id != 0 && p.peer == peer && !p.closing {
+            return Some(p)
+        }
+    }
+    None
+}
+
+/// One advertisement, then rounds from the client until a path is open.
+fn traverse(mut lab: Lab) {
+    let now = lab.now
+    if !lab.advertised {
+        let frame = multipath.AddAddress(seq_no: lab.advert, addr: lab.net.server_local)
+        if let Ok(()) = quic.send_nat_frame(mut lab.server.peer.ep, lab.server.peer.handle, frame) {
+            lab.advertised = true
+        }
+    }
+    let open = !lab.renew && direct_path(lab.client, lab.net.server_local) != None
+    if !open && (lab.round_at == 0 || now - lab.round_at >= 10 * SECOND) {
+        if let Ok(
+            (take round, frames),
+        ) = path_driver.begin_round(
+            mut lab.client.peer.driver,
+            mut lab.client.peer.ep,
+            now,
+            lab.net.client_local,
+        ) {
+            if lab.trial.advertised == None {
+                lab.trial.advertised = Some(now - lab.began)
+            }
+            for frame in frames.reach_out_frames {
+                let _ = quic.send_nat_frame(mut lab.client.peer.ep, lab.client.peer.handle, frame)
+            }
+            lab.round = Some(take round)
+            lab.round_at = now
+            lab.trial.rounds += 1
+        }
+    }
+    if let Some(round) = lab.round {
+        if !open {
+            let n = next_challenge(mut lab)
+            if let Ok(
+                Some(to),
+            ) = path_driver.probe(
+                mut lab.client.peer.driver,
+                mut lab.client.peer.ep,
+                round,
+                now,
+                n,
+            ) {
+                submit(mut lab.net, now, true, to, 0, Challenge(n), list.filled(1200, 0))
+            }
+        }
+    }
+    let n = next_challenge(mut lab)
+    if let Ok(
+        Some(to),
+    ) = path_driver.reach_probe(mut lab.server.peer.driver, mut lab.server.peer.ep, now, false, n) {
+        submit(mut lab.net, now, false, to, 0, Challenge(n), list.filled(1200, 0))
+    }
+}
+
+/// Ask for a direct measurement every half second once the path has validated.
+fn measure(mut s: Side, now: u64, target: Addr) -> bool {
+    let Some(p) = direct_path(s, target) else {
+        return false
+    }
+    if !p.validated {
+        return false
+    }
+    if s.moved_at != None {
+        return true
+    }
+    if s.alternative == None {
+        if let Ok(()) = path_driver.observe_path(mut s.peer.driver, mut s.peer.ep, p.id, now) {
+            s.alternative = Some(p.id)
+        }
+    }
+    if s.alternative == None || s.exhausted_at != None || now < s.measure_at {
+        return true
+    }
+    match path_driver.request_measurement(
+        mut s.peer.driver,
+        mut s.peer.ep,
+        mut s.allowance,
+        p.id,
+        now,
+    ) {
+        Ok(()) => {
+            s.measured += 1
+            s.measure_at = now + SECOND / 2
+        },
+        Error(Exhausted) => {
+            s.exhausted_at = Some(now)
+        },
+        Error(_) => {
+            s.measure_at = now + 20 * MS
+        },
+    }
+    true
+}
+
+/// Keep at most one 4 KiB write a second in flight on the selected route.
+fn prime(mut s: Side, stream: quic.StreamId, now: u64) {
+    if !s.watched || now < s.prime_at || s.settled < s.written {
+        return
+    }
+    if let Ok(
+        n,
+    ) = path_driver.write(mut s.peer.driver, mut s.peer.ep, now, stream, list.filled(PRIME, 7)) {
+        s.written += n
+    }
+    s.prime_at = now + SECOND
+}
+
+fn drain(mut s: Side, stream: quic.StreamId) -> u64 {
+    let mut sink: Bytes = list.with_capacity(65536)
+    let _ = quic.read(mut s.peer.ep, s.peer.handle, stream, mut sink)
+    list.len(sink)
+}
+
+fn applications(mut lab: Lab) {
+    let now = lab.now
+    for i in lab.server.seen .. list.len(lab.server.peer.events) {
+        if let Opened(s: s, ..) = lab.server.peer.events[i] {
+            if s == lab.stream {
+                lab.server_stream = Some(s)
+            }
+        }
+    }
+    lab.server.seen = list.len(lab.server.peer.events)
+    prime(mut lab.client, lab.stream, now)
+    lab.server.settled += drain(mut lab.client, lab.stream)
+    if let Some(s) = lab.server_stream {
+        lab.client.settled += drain(mut lab.server, s)
+        prime(mut lab.server, s, now)
+    }
+    let Some(ping) = lab.ping else {
+        if lab.client.moved_at != None {
+            let s = result.unwrap(quic.open(mut lab.client.peer.ep, lab.client.peer.handle, true))
+            let n = result
+                .unwrap(quic.write(
+                mut lab.client.peer.ep,
+                lab.client.peer.handle,
+                s,
+                b"pingpong",
+                true,
+            ))
+            assert(n == 8)
+            lab.ping = Some(s)
+            lab.trial.pinged = Some(now - lab.began)
+        }
+        return
+    }
+    if let Ok(
+        true,
+    ) = quic.read(mut lab.server.peer.ep, lab.server.peer.handle, ping, mut lab.ping_echo) {
+        let _ = quic.write(
+            mut lab.server.peer.ep,
+            lab.server.peer.handle,
+            ping,
+            lab.ping_echo,
+            true,
+        )
+    }
+    if lab.trial.ping == None {
+        if let Ok(
+            true,
+        ) = quic.read(mut lab.client.peer.ep, lab.client.peer.handle, ping, mut lab.ping_got) {
+            assert(lab.ping_got == b"pingpong")
+            lab.trial.ping = Some(now - lab.began - option.unwrap(lab.trial.pinged))
+        }
+    }
+}
+
+fn emit(mut s: Side, mut net: Access, client: bool, now: u64) {
+    s.wake = None
+    loop {
+        let Ok(batch) = path_driver.poll(mut s.peer.driver, mut s.peer.ep, now, now) else {
+            return
+        }
+        let mut n = 0u64
+        s.wake = batch.next_mono
+        for packet in batch.packets {
+            if let Transmit(to: to, at: at, len: len, ecn: ecn, send_at: send_at) = packet {
+                if send_at > now {
+                    s.wake = earliest(s.wake, Some(send_at))
+                    break
+                }
+                n += 1
+                let mut wire: Bytes = list.with_capacity(len)
+                list.append(mut wire, list.slice(batch.data, at, at + len))
+                submit(mut net, now, client, to, ecn, Quic, take wire)
+            }
+        }
+        result.unwrap(path_driver.committed(mut s.peer.driver, mut s.peer.ep, now, now, n))
+        if n == 0 {
+            return
+        }
+    }
+}
+
+fn later(now: u64, due: Option[u64], next: u64) -> u64 {
+    match due {
+        Some(at) => order.min(next, order.max(at, now + 1)),
+        None => next,
+    }
+}
+
+pub fn advance_lab(mut lab: Lab) {
+    let now = lab.now
+    while let Some(p) = collect(mut lab.net, now) {
+        deliver(mut lab, take p)
+    }
+    let mut none = b""
+    let _ = accept(mut lab.client, now, path_driver.Tick, mut none)
+    let _ = accept(mut lab.server, now, path_driver.Tick, mut none)
+    watch(mut lab.client, now)
+    watch(mut lab.server, now)
+    applications(mut lab)
+    traverse(mut lab)
+    if measure(mut lab.client, now, lab.net.server_local) && lab.trial.validated == None {
+        lab.trial.validated = Some(now - lab.began)
+    }
+    let _ = measure(mut lab.server, now, lab.net.client_local)
+    emit(mut lab.client, mut lab.net, true, now)
+    emit(mut lab.server, mut lab.net, false, now)
+    let mut next = later(now, lab.client.wake, now + 100 * MS)
+    next = later(now, lab.server.wake, next)
+    next = later(now, path_driver.traversal_timer(lab.client.peer.driver), next)
+    next = later(now, path_driver.traversal_timer(lab.server.peer.driver), next)
+    if let Some(i) = next_parcel(lab.net) {
+        next = later(now, Some(lab.net.parcels[i].at), next)
+    }
+    lab.now = next
+}
+
+fn closed(s: Side) -> bool {
+    ending(s) != None
+}
+
+fn ending(s: Side) -> Option[String] {
+    for e in s.peer.events {
+        if let Closed(_, reason) = e {
+            return Some(
+                match reason {
+                    Idle => "idle timeout",
+                    Transport(..) => "transport close",
+                    Application(..) => "application close",
+                    Reset => "stateless reset",
+                    Refused(_) => "refused",
+                },
+            )
+        }
+    }
+    None
+}
+
+fn close_cause(lab: Lab) -> Option[String] {
+    match ending(lab.client) {
+        Some(why) => Some(why),
+        None => ending(lab.server),
+    }
+}
+
+fn since(began: u64, at: Option[u64]) -> Option[u64] {
+    match at {
+        Some(t) => Some(t - began),
+        None => None,
+    }
+}
+
+/// Connect over the relay, reach a direct route, then echo eight bytes on a fresh stream.
+pub fn degraded(
+    r: Random,
+    condition: Condition,
+    impaired_client: bool,
+    detour: u64,
+    seed: u64,
+    limit: u64,
+) -> Trial {
+    let mut lab = match dial(r, condition, impaired_client, detour, seed, limit) {
+        Ok(take l) => take l,
+        Error(take t) => return take t,
+    }
+    let mut end = lab.began + limit
+    while lab.now < end && lab.trial.ping == None && !closed(lab.client) && !closed(lab.server) {
+        let waiting = lab.ping == None
+        advance_lab(mut lab)
+        if waiting && lab.ping != None {
+            end = lab.now + limit
+            lab.trial.outcome = "ping timeout"
+        }
+    }
+    let mut t = clone(lab.trial)
+    if lab.trial.ping != None {
+        t.outcome = "completed"
+    } else if let Some(why) = close_cause(lab) {
+        t.outcome = why
+    } else if lab.client.moved_at == None && lab.client.exhausted_at != None {
+        t.outcome = "measurement budget exhausted"
+    }
+    t.ping_route = match path_driver.route(lab.client.peer.driver) {
+        Some(c) => if c.carrier == Direct {
+            "direct"
+        } else {
+            "relay"
+        },
+        None => "lost",
+    }
+    t.client_direct = since(lab.began, lab.client.moved_at)
+    t.server_direct = since(lab.began, lab.server.moved_at)
+    t.client_measurements = lab.client.measured
+    t.server_measurements = lab.server.measured
+    t.gaps = lab.client.gaps + lab.server.gaps
+    settle(mut t, lab.net)
+    take t
+}
+
+/// Times are nanoseconds after the switch. `selected` is when the side that stayed put
+/// first selects the new address.
+pub type Switch: key {
+    side: String,
+    seed: u64,
+    detour: u64,
+    outcome: String,
+    selected: Option[u64],
+    ping: Option[u64],
+    client_route: String,
+    server_route: String,
+    rounds: u64,
+    gaps: u64,
+}
+
+fn shown(d: path_driver.Driver) -> String {
+    let Some(c) = path_driver.route(d) else {
+        return "lost"
+    }
+    if c.addr == CLIENT || c.addr == SERVER {
+        "relay"
+    } else if c.addr == CLIENT_NEW || c.addr == SERVER_NEW {
+        "direct new address"
+    } else {
+        "direct old address"
+    }
+}
+
+/// Reach a direct route on a clean link, move one side to a new address, then echo again.
+pub fn switched(r: Random, client: bool, detour: u64, seed: u64, limit: u64) -> Switch {
+    let mut out = Switch(
+        side: if client {
+            "client"
+        } else {
+            "server"
+        },
+        seed,
+        detour,
+        outcome: "no direct route before the switch",
+        selected: None,
+        ping: None,
+        client_route: "none",
+        server_route: "none",
+        rounds: 0,
+        gaps: 0,
+    )
+    let clean = Condition(label: "clean", rate: 100000000, rtt: 16, jitter: 0, loss: 0, burst: 5)
+    let mut lab = match dial(r, clean, client, detour, seed, limit) {
+        Ok(take l) => take l,
+        Error(_) => return take out,
+    }
+    let mut end = lab.began + limit
+    while lab.now < end
+        && (lab.trial.ping == None || lab.client.moved_at == None || lab.server.moved_at == None) {
+        advance_lab(mut lab)
+    }
+    if lab.trial.ping == None || lab.client.moved_at == None || lab.server.moved_at == None {
+        return take out
+    }
+    let at = lab.now
+    let rounds = lab.trial.rounds
+    if client {
+        lab.net.client_local = CLIENT_NEW
+        lab.renew = true
+    } else {
+        let gone = multipath.RemoveAddress(seq_no: 0)
+        let _ = quic.send_nat_frame(mut lab.server.peer.ep, lab.server.peer.handle, gone)
+        lab.net.server_local = SERVER_NEW
+        lab.advert = 1
+        lab.advertised = false
+    }
+    lab.round_at = 0
+    lab.client.moved_at = None
+    lab.client.exhausted_at = None
+    lab.server.moved_at = None
+    lab.server.exhausted_at = None
+    lab.trial.ping = None
+    lab.trial.pinged = None
+    lab.ping = None
+    lab.ping_got = list.with_capacity(64)
+    lab.ping_echo = list.with_capacity(64)
+    let s = result.unwrap(quic.open(mut lab.client.peer.ep, lab.client.peer.handle, true))
+    let n = result
+        .unwrap(quic.write(mut lab.client.peer.ep, lab.client.peer.handle, s, b"pingpong", true))
+    assert(n == 8)
+    lab.ping = Some(s)
+    lab.trial.pinged = Some(at - lab.began)
+    end = at + limit
+    while lab.now < end
+        && (out.ping == None || out.selected == None)
+        && !closed(lab.client)
+        && !closed(lab.server) {
+        advance_lab(mut lab)
+        out.ping = lab.trial.ping
+        let observer = if client {
+            path_driver.route(lab.server.peer.driver)
+        } else {
+            path_driver.route(lab.client.peer.driver)
+        }
+        if let Some(c) = observer {
+            if out.selected == None && (c.addr == CLIENT_NEW || c.addr == SERVER_NEW) {
+                out.selected = Some(lab.now - at)
+            }
+        }
+    }
+    out.outcome = if out.ping != None && out.selected != None {
+        "completed"
+    } else if let Some(why) = close_cause(lab) {
+        why
+    } else if out.ping != None {
+        "ping completed, new address not selected"
+    } else {
+        "timeout"
+    }
+    out.client_route = shown(lab.client.peer.driver)
+    out.server_route = shown(lab.server.peer.driver)
+    out.rounds = lab.trial.rounds - rounds
+    out.gaps = lab.client.gaps + lab.server.gaps
+    take out
+}
