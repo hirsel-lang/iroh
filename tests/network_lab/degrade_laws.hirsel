@@ -49,13 +49,15 @@ fn a_silent_uplink_switch_keeps_the_connection(r: Random) {
 /// bug: peers that meet without a relay lose each other when an address changes, never add
 /// the relay, or cannot leave the path their handshake used once the local network goes.
 /// oracle: the bytes echoed after each step, on a network where only that step's route works.
+/// Which path was heard last before an outage decides which one each end gives up, and a
+/// few seeds do not cover every order.
 @test
 fn a_local_start_outlives_its_address_and_its_network(r: Random) {
     for detour in detours() {
         for client in [true, false] {
             for uplink in network_lab.uplinks() {
                 for noticed in [true, false] {
-                    for seed in 1u64 .. 4 {
+                    for seed in 1u64 .. 21 {
                         let t = network_lab.local_start(
                             r,
                             client,
