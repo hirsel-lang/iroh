@@ -17,6 +17,9 @@ const SLACK: u64 = MS / 2
 /// Receive buffer room for one tap read: 64 slots of a whole datagram.
 const TAP_ROOM: u64 = 131072
 
+/// Longer than any bare PING or acknowledgment; a datagram holding leg data exceeds it.
+const PROBE: u64 = 128
+
 /// The largest datagram either endpoint sends; no transport can carry a leg in fewer.
 fn mtu() -> u64 {
     int.widen(iroh.defaults().max_mtu)
@@ -36,6 +39,8 @@ type Tap {
     /// Bytes forwarded from the dialer to the listener, and back.
     forward: u64,
     back: u64,
+    /// Bytes forwarded to the listener in datagrams longer than `PROBE`.
+    loaded: u64,
     /// Bytes read while cut, either way.
     dropped: u64,
     /// Datagrams from an address other than the end the socket faces.
@@ -114,6 +119,9 @@ fn hop(mut tap: Tap, clock: Clock, toward_listener: bool) waits {
                 let UdpTx(len: len, ..) = txs[i]
                 if toward_listener {
                     tap.forward += len
+                    if len > PROBE {
+                        tap.loaded += len
+                    }
                 } else {
                     tap.back += len
                 }
@@ -198,6 +206,7 @@ fn protocol_duet(n: Net, c: Clock, r: Random, hub: Fixture, alpn: String) -> Due
             cut: false,
             forward: 0,
             back: 0,
+            loaded: 0,
             dropped: 0,
             stray: 0,
             truncated: 0,
@@ -392,19 +401,26 @@ type Marks {
     /// Relayed datagrams the listener received.
     relay_in: u64,
     forward: u64,
+    loaded: u64,
     got: u64
 }
 
 fn marks(d: Duet) -> Marks {
     let (_, out, _) = relay_transport.carried(d.a.t)
     let (_, _, into) = relay_transport.carried(d.b.t)
-    Marks(relay_out: out, relay_in: into, forward: d.tap.forward, got: list.len(d.got))
+    Marks(
+        relay_out: out,
+        relay_in: into,
+        forward: d.tap.forward,
+        loaded: d.tap.loaded,
+        got: list.len(d.got),
+    )
 }
 
 /// Why a leg or the whole run fails to show one stream carried by the claimed transport.
 type Breach: key =
     ShortLeg
-    /// The direct path forwarded bytes during a relay leg.
+    /// The direct path forwarded more than bare probes during a relay leg.
     | TapOnRelayLeg
     /// The listener received too few relayed datagrams to have carried the leg.
     | ThinRelay
@@ -444,7 +460,7 @@ fn leg_breach(d: Duet, via: Via, before: Marks) -> Option[Breach] {
     let b_route = iroh.route(d.b.e, s)
     match via {
         OverRelay => {
-            if tapped != 0 {
+            if now.loaded != before.loaded {
                 return Some(TapOnRelayLeg)
             }
             if relayed_in * mtu() < read {
@@ -502,7 +518,7 @@ fn check(b: Option[Breach]) {
     match b {
         None => {},
         Some(ShortLeg) => fail("a leg did not deliver all its bytes"),
-        Some(TapOnRelayLeg) => fail("the direct path carried bytes during a relay leg"),
+        Some(TapOnRelayLeg) => fail("the direct path carried more than probes during a relay leg"),
         Some(ThinRelay) => fail("the relay delivered too few datagrams to carry its leg"),
         Some(ThinDirect) => fail("the direct path carried fewer bytes than its leg"),
         Some(RelayShare) => fail("the relay carried a share of a direct leg"),
