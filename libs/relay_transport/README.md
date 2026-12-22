@@ -24,6 +24,7 @@ Create `redialer(random)` beside the transport and call `redial` after each driv
 | The relay announced a restart | Once the session ends, no dial starts sooner than `reconnect_in_ms` plus up to 250 ms of jitter. After `try_for_ms` only the usual waits apply. |
 | `network_changed` | Dials at once, and ends any wait or halt except `Detached`. |
 | Another session logged in with this key while a dial of ours was out | Not a halt. Our own login caused it. |
+| Another session logged in with this key up to 3 minutes after we gave up on a dial | An ordinary loss, because that dial may have logged in late. Each dial explains one such loss. A dial that failed before it could log in explains none. |
 | Another session logged in with this key otherwise | `Halted(Displaced)`, or two devices with one key would evict each other forever. |
 | The URL, the key, the protocol version or the authorization was refused | `Halted(Refused(e))`. A repeat would be refused again. |
 | The application called `detach` | `Halted(Detached)`. |

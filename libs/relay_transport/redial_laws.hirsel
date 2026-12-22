@@ -66,7 +66,8 @@ fn timed_out() -> relay.Error {
 /// bug: A session that dies right after its login or its Pong is dialed again without pause,
 /// forever; a failed dial is retried at once or given up on; two devices with one key evict
 /// each other without end, or a device halts because its own new login ended its old session;
-/// a restart notice is ignored; a refused login is repeated; or a closed session comes back.
+/// a dial it gave up on logs in late, ends its newer session and halts it; a restart notice
+/// is ignored; a refused login is repeated; or a closed session comes back.
 /// oracle: the redial table in the README, with waits from its numbers: 10 s a dial, 250 ms
 /// doubling to 16 s with up to half taken off, and 16 s for a session to count as sound.
 @test
@@ -145,6 +146,76 @@ fn redials_follow_how_the_last_session_and_dial_ended(r: Random) {
     assert(step(mut d, Some(Displaced), None, now + 2 * HOUR) == Evicted)
     network_changed(mut d, now + 2 * HOUR)
     dials(mut d, Some(Displaced), now + 2 * HOUR)
+
+    // A dial given up on can log in late and end the newer session, once. That is a loss.
+    for replaced in [false, true] {
+        let mut d = attached(r, HOUR)
+        let mut now = HOUR + 16 * S
+        dials(mut d, lost(), now)
+        now += S
+        if replaced {
+            network_changed(mut d, now)
+            dials(mut d, lost(), now)
+        } else {
+            redial_failed(mut d, timed_out(), now)
+            now = waits_then_dials(mut d, lost(), None, now, 125, 250)
+        }
+        redialed(mut d, now)
+        assert(step(mut d, None, None, now) == Up)
+        now += S
+        let (least, most) = window(
+            if replaced {
+                0
+            } else {
+                1
+            },
+        )
+        now = waits_then_dials(mut d, Some(Displaced), None, now, least, most)
+        redialed(mut d, now)
+        assert(step(mut d, None, None, now) == Up)
+        assert(step(mut d, Some(Displaced), None, now + S) == Evicted)
+    }
+
+    // It can also end the older session, which outlived it.
+    let mut d = attached(r, HOUR)
+    let mut now = HOUR + S
+    network_changed(mut d, now)
+    dials(mut d, None, now)
+    redial_failed(mut d, timed_out(), now)
+    now = waits_then_dials(mut d, Some(Displaced), None, now, 125, 250)
+    redialed(mut d, now)
+    assert(step(mut d, Some(Displaced), None, now + S) == Evicted)
+
+    // A dial that already ended the older session, never sent its login or was given up on
+    // long ago explains nothing, so the Displaced is another device's.
+    for blamed in [false, true] {
+        let mut d = attached(r, HOUR)
+        let mut now = HOUR + S
+        network_changed(mut d, now)
+        dials(mut d, None, now)
+        if blamed {
+            assert(step(mut d, Some(Displaced), None, now) == Busy)
+        }
+        redial_failed(
+            mut d,
+            if blamed {
+                timed_out()
+            } else {
+                Socket(HttpStatus(503))
+            },
+            now,
+        )
+        now = waits_then_dials(mut d, lost(), None, now, 125, 250)
+        redialed(mut d, now)
+        assert(step(mut d, Some(Displaced), None, now + S) == Evicted)
+    }
+    let mut d = attached(r, HOUR)
+    network_changed(mut d, HOUR)
+    dials(mut d, None, HOUR)
+    redial_failed(mut d, timed_out(), HOUR)
+    let now = waits_then_dials(mut d, lost(), None, HOUR, 125, 250)
+    redialed(mut d, now)
+    assert(step(mut d, Some(Displaced), None, now + HOUR) == Evicted)
 
     // Refusals that a repeat cannot change halt. The rest wait.
     for (

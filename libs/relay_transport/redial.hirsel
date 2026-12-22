@@ -11,6 +11,10 @@ const MOST_MS: u64 = 16000
 /// Otherwise a relay that drops each session early would be dialed without pause.
 const SETTLED_MS: u64 = 16000
 
+/// How long a dial we gave up on may still log in. A closed socket goes on sending what was
+/// queued: Linux last does so after 52 s on a 2 ms round trip and 167 s on a 300 ms one.
+const STRAY_MS: u64 = 180000
+
 /// Why no further dial is made.
 pub type Halt =
 /// The application closed the session.
@@ -32,7 +36,8 @@ pub type Redial =
     | Dial(deadline: u64)
     | Halted(Halt)
 
-type Phase = Attached | Due | Waiting(u64) | Out | Halted(Halt)
+/// `Out` says whether the end of the older session was already put down to this dial.
+type Phase = Attached | Due | Waiting(u64) | Out(bool) | Halted(Halt)
 
 pub opaque type Redialer {
     rng: std.rand.Pcg,
@@ -42,7 +47,9 @@ pub opaque type Redialer {
     live: bool,
     since: Option[u64],
     /// The least wait the relay asked for in its restart notice, and when that lapses.
-    asked: Option[(u64, u64)]
+    asked: Option[(u64, u64)],
+    /// For each dial we gave up on that may still log in and end one session: until when.
+    strays: List[u64]
 }
 
 fn waits() -> std.retry.State {
@@ -70,6 +77,7 @@ pub fn redialer(r: Random) -> Redialer {
         live: true,
         since: None,
         asked: None,
+        strays: list.new(),
     )
 }
 
@@ -98,7 +106,7 @@ pub fn redial_after(
     }
     let due = match r.phase {
         Attached => return Attached,
-        Out => return Dialing,
+        Out(_) => return Dialing,
         Halted(why) => return Halted(clone(why)),
         Due => now,
         Waiting(until) => until,
@@ -106,7 +114,7 @@ pub fn redial_after(
     if now < due {
         return Wait(until: due)
     }
-    r.phase = Out
+    r.phase = Out(false)
     Dial(deadline: now + DIAL_MS * MS)
 }
 
@@ -120,12 +128,19 @@ pub fn redialed(mut r: Redialer, now: u64) {
 
 /// The dial failed with `e`.
 pub fn redial_failed(mut r: Redialer, take e: relay.Error, now: u64) {
-    let Out = r.phase else {
+    let Out(_) = r.phase else {
         return
+    }
+    let unsent = match e {
+        Socket(HttpStatus(_) | NoAddress | Network(Denied | Refused)) => true,
+        _ => false,
     }
     let last = match e {
         BadUrl | Plaintext | Signing | NoCommonVersion | BadVersion | AuthDenied(_) => true,
         Socket(_) | UnexpectedFrame(_) | Malformed(_) | TextMessage | PeerClosed(_) => false,
+    }
+    if !last && !unsent {
+        give_up(mut r, now)
     }
     r.phase = if last {
         Halted(Refused(take e))
@@ -141,7 +156,36 @@ pub fn network_changed(mut r: Redialer, now: u64) {
         return
     }
     let _ = settled(mut r, now)
+    give_up(mut r, now)
     r.phase = Due
+}
+
+/// The dial that is out, if any, is given up on after its login may have been sent.
+fn give_up(mut r: Redialer, now: u64) {
+    lapse(mut r, now)
+    if let Out(false) = r.phase {
+        list.push(mut r.strays, now + STRAY_MS * MS)
+    }
+}
+
+fn lapse(mut r: Redialer, now: u64) {
+    while list.len(r.strays) > 0 && r.strays[0] <= now {
+        let _ = list.remove(mut r.strays, 0)
+    }
+}
+
+/// Whether one of our own dials can explain a Displaced. Each explains only one.
+fn explained(mut r: Redialer, now: u64) -> bool {
+    if let Out(false) = r.phase {
+        r.phase = Out(true)
+        return true
+    }
+    lapse(mut r, now)
+    let stray = list.len(r.strays) > 0
+    if stray {
+        let _ = list.remove(mut r.strays, 0)
+    }
+    stray
 }
 
 /// Whether the session in use has lasted. The waits then start over.
@@ -163,13 +207,16 @@ fn ended(mut r: Redialer, why: Fault, notice: Option[Restart], now: u64) {
     if let Some(n) = notice {
         r.asked = Some((int.widen(n.reconnect_in_ms), now + int.widen(n.try_for_ms) * MS))
     }
+    let foreign = match why {
+        Displaced => !explained(mut r, now),
+        _ => false,
+    }
     let (attached, waiting) = match r.phase {
         Attached => (true, false),
         Waiting(_) => (false, true),
-        // Our own newer login ends the older session, so its Displaced says nothing.
-        Due | Out | Halted(_) => return,
+        Due | Out(_) | Halted(_) => return,
     }
-    if let Displaced = why {
+    if foreign {
         r.phase = Halted(Displaced)
     } else if attached || waiting && lasted {
         r.phase = Waiting(later_dial(mut r, now, lasted))
