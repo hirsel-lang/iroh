@@ -19,7 +19,7 @@ Create `redialer(random)` beside the transport and call `redial` after each driv
 | Case | What happens |
 | --- | --- |
 | The session lived at least 16 s after its login, then failed | Dials at once, and the waits start over. |
-| A dial failed, or the session ended sooner | Waits 250 ms, doubling to 16 s, less up to half as jitter. There is no attempt limit. A session that ends early continues the waits even if it answered a Ping. |
+| A dial failed, or the session ended sooner | Waits 10 ms, doubling to 16 s, less up to half as jitter. There is no attempt limit. A session that ends early continues the waits even if it answered a Ping. |
 | One dial | Has 10 s for DNS, TCP, TLS and the login. |
 | The relay announced a restart | Once the session ends, no dial starts sooner than `reconnect_in_ms` plus up to 250 ms of jitter. After `try_for_ms` only the usual waits apply. |
 | `network_changed` | Dials at once, and ends any wait or halt except `Detached`. |

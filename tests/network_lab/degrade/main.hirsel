@@ -1,6 +1,7 @@
 // Runs the degradation ladder and prints one JSON row per case. Arguments are the relay's
 // extra one-way delay in milliseconds, the first seed, the number of seeds, and 1 for only the
-// ladder, 2 for only the uplink switches or 3 for only the local network starts.
+// ladder, 2 for only the uplink switches, 3 for only the local network starts or 4 for only the
+// uplink switches with a relay session old enough to be dialed again at once.
 fn number(a: Args, i: u64, missing: u64) -> Option[u64] {
     if i >= args.len(a) {
         return Some(missing)
@@ -74,6 +75,7 @@ fn switch_row(t: network_lab.Switch) -> String {
         mut b,
         "row", "lab-baseline/hirsel-network-lab/switch-uplink-\(t.side)-\(network_lab.uplink_name(t.before))-to-\(network_lab.uplink_name(t.after))",
     )
+    std.json.builder_field_u64(mut b, "least_age_us", t.age / 1000)
     std.json.builder_field_bool(mut b, "noticed", t.noticed)
     std.json.builder_field_bool(mut b, "carrier_ordered", true)
     std.json.builder_field_u64(mut b, "seed", t.seed)
@@ -134,7 +136,8 @@ fn ladder(r: Random, out: Stdout, detour: u64, first: u64, count: u64) waits {
     }
 }
 
-fn switches(r: Random, out: Stdout, detour: u64, first: u64, count: u64) waits {
+/// Settled sessions are 17 to 31 s old, so that switches fall all through the relay's ping cycle.
+fn switches(r: Random, out: Stdout, settled: bool, detour: u64, first: u64, count: u64) waits {
     let uplinks = network_lab.uplinks()
     for client in [true, false] {
         for before in uplinks {
@@ -147,6 +150,11 @@ fn switches(r: Random, out: Stdout, detour: u64, first: u64, count: u64) waits {
                             before,
                             after,
                             noticed,
+                            if settled {
+                                (17 + seed % 15) * network_lab.SECOND
+                            } else {
+                                0
+                            },
                             detour,
                             seed,
                             30 * network_lab.SECOND,
@@ -194,10 +202,13 @@ pub fn main(a: Args, r: Random, out: Stdout) -> Result[(), Exit] waits {
         ladder(r, out, detour * network_lab.MS, first, count)
     }
     if part == 0 || part == 2 {
-        switches(r, out, detour * network_lab.MS, first, count)
+        switches(r, out, false, detour * network_lab.MS, first, count)
     }
     if part == 0 || part == 3 {
         local_starts(r, out, detour * network_lab.MS, first, count)
+    }
+    if part == 0 || part == 4 {
+        switches(r, out, true, detour * network_lab.MS, first, count)
     }
     Ok(())
 }

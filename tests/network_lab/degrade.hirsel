@@ -1374,6 +1374,7 @@ pub type Switch: key {
     before: Uplink,
     after: Uplink,
     noticed: bool,
+    age: u64,
     seed: u64,
     detour: u64,
     outcome: String,
@@ -1405,13 +1406,14 @@ fn shown(d: path_driver.Driver) -> String {
 /// Reach a direct route on a clean link, move one side from one uplink to another, then echo
 /// again. The side that stays is dual-stack throughout.
 /// A device that sees its own address go closes the path it carried. Otherwise both ends
-/// have only the silence to go by.
+/// have only the silence to go by. The relay session is at least `age` old when it moves.
 pub fn switched(
     r: Random,
     client: bool,
     before: Uplink,
     after: Uplink,
     noticed: bool,
+    age: u64,
     detour: u64,
     seed: u64,
     limit: u64,
@@ -1425,6 +1427,7 @@ pub fn switched(
         before,
         after,
         noticed,
+        age,
         seed,
         detour,
         outcome: "no direct route before the switch",
@@ -1452,6 +1455,9 @@ pub fn switched(
     }
     if lab.trial.ping == None || lab.client.moved_at == None || lab.server.moved_at == None {
         return take out
+    }
+    while lab.now < lab.began + age {
+        advance_lab(mut lab)
     }
     let at = lab.now
     let rounds = lab.trial.rounds

@@ -3,7 +3,10 @@
 
 const DIAL_MS: u64 = 10000
 
-const FIRST_MS: u64 = 250
+const FIRST_MS: u64 = 10
+
+/// Clients of a restarting relay spread their logins over this long.
+const SPREAD_MS: u64 = 250
 
 const MOST_MS: u64 = 16000
 
@@ -232,7 +235,7 @@ fn later_dial(mut r: Redialer, now: u64, at_once: bool) -> u64 {
     }
     if let Some((least, lapses)) = r.asked {
         if now <= lapses {
-            ms = order.max(ms, least + std.rand.below(mut r.rng, FIRST_MS + 1))
+            ms = order.max(ms, least + std.rand.below(mut r.rng, SPREAD_MS + 1))
         }
     }
     now + ms * MS

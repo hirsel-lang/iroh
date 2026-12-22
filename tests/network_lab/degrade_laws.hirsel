@@ -15,6 +15,7 @@ fn check_switches(r: Random, client: bool, noticed: bool) {
                         before,
                         after,
                         noticed,
+                        0,
                         detour,
                         seed,
                         30 * network_lab.SECOND,
