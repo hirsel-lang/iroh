@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/iroh",
-    version: "1.0.11",
+    version: "1.0.12",
     min_hirsel: "0.6.0",
     description: Some("Endpoints named by Ed25519 public keys over raw-key QUIC, with explicit admission."),
     topics: Some(["iroh", "quic", "p2p", "networking"]),
@@ -22,8 +22,8 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/quic",
                 major: 1,
-                root: "sha256:c1fa6cb4b9d79a7ebdad0afe838d15bf7e1f5f9b38fc851c8f87859970c6b699",
-                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "9890bf0111ccc9e60d2f62dd259c4af938a159c9", reference: None, dir: None),
+                root: "sha256:984920a48aa32eff5014edf0f7e442e045a9114c72ed488f10e387d89de0bda4",
+                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "43949242d6b168dc6c01a7900a122611303a2b59", reference: None, dir: None),
                 authority: [Net, Clock, Random, Secret],
             ),
         ),

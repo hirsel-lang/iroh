@@ -33,7 +33,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/iroh@1", LockRow(
             kind: Member(
-                version: "1.0.11",
+                version: "1.0.12",
                 dir: "iroh",
             ),
             edges: ["hirsel.ai/quic@1", "std@1"],
@@ -77,7 +77,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/path_driver@1", LockRow(
             kind: Member(
-                version: "1.0.10",
+                version: "1.0.11",
                 dir: "libs/path_driver",
             ),
             edges: ["hirsel.ai/multipath@1", "hirsel.ai/nat_traversal@1", "hirsel.ai/paths@1", "hirsel.ai/quic@1", "std@1"],
@@ -99,9 +99,9 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/quic@1", LockRow(
             kind: Published(
-                version: "1.9.14",
-                root: "sha256:c1fa6cb4b9d79a7ebdad0afe838d15bf7e1f5f9b38fc851c8f87859970c6b699",
-                source: Git(url: "https://github.com/hirsel-lang/quic", rev: "9890bf0111ccc9e60d2f62dd259c4af938a159c9"),
+                version: "1.9.15",
+                root: "sha256:984920a48aa32eff5014edf0f7e442e045a9114c72ed488f10e387d89de0bda4",
+                source: Git(url: "https://github.com/hirsel-lang/quic", rev: "43949242d6b168dc6c01a7900a122611303a2b59"),
             ),
             edges: ["hirsel.ai/bitpack@1", "hirsel.ai/multipath@1", "hirsel.ai/path_keys@1", "std@1"],
         )),
@@ -114,7 +114,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/relay_transport@1", LockRow(
             kind: Member(
-                version: "1.0.11",
+                version: "1.0.12",
                 dir: "libs/relay_transport",
             ),
             edges: ["hirsel.ai/blake3@1", "hirsel.ai/iroh@1", "hirsel.ai/path_driver@1", "hirsel.ai/quic@1", "hirsel.ai/relay@1", "hirsel.ai/relay_wire@1", "std@1"],

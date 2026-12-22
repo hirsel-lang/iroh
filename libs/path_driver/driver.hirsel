@@ -632,6 +632,14 @@ pub type Batch {
     next_boot: u64,
 }
 
+fn leading_replies(origins: List[quic.OutputOrigin]) -> u64 {
+    let mut n = 0u64
+    while n < list.len(origins) && origins[n] == StatelessPacket {
+        n += 1
+    }
+    n
+}
+
 pub fn poll(mut d: Driver, mut ep: quic.Endpoint, boot: u64, mono: u64) -> Result[Batch, Reason] {
     current(mut d, mut ep, boot)?
     if list.len(d.staged) > 0 {
@@ -639,7 +647,18 @@ pub fn poll(mut d: Driver, mut ep: quic.Endpoint, boot: u64, mono: u64) -> Resul
     }
     let mut data: Bytes = list.with_capacity(BATCH * int.widen(d.contact.mtu))
     let mut packets: List[quic.Output] = list.with_capacity(BATCH)
-    let (next_mono, origins) = quic.poll_with_origins(mut ep, mut data, mut packets, mono)
+    let mut polled = quic.poll_with_origins(mut ep, mut data, mut packets, mono)
+    // QUIC puts stateless replies first and keeps each until it is committed. They belong
+    // to no connection, so drop them: left there, one would hold back this one for good.
+    let mut replies = leading_replies(polled.1)
+    while replies > 0 {
+        quic.committed(mut ep, mono, replies)
+        list.clear(mut data)
+        list.clear(mut packets)
+        polled = quic.poll_with_origins(mut ep, mut data, mut packets, mono)
+        replies = leading_replies(polled.1)
+    }
+    let (next_mono, origins) = take polled
     if list.len(origins) != list.len(packets) {
         quic.committed(mut ep, mono, 0)
         return Error(Unvalidated)

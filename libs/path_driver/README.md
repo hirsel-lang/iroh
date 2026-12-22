@@ -1,6 +1,6 @@
 # Path driver
 
-Give each ordered peer pair, policy and carrier profile its own QUIC endpoint, dial counter and serialized writer. Each poll checks the QUIC origin of every datagram against the bound connection. Foreign, closing or stateless traffic leaves the entire batch unsent. The caller owns sockets, grants, authentication, confirmation and quota. The driver has no discovery or service defaults.
+Give each ordered peer pair, policy and carrier profile its own QUIC endpoint, dial counter and serialized writer. Each poll checks the QUIC origin of every datagram against the bound connection. Foreign or closing traffic leaves the entire batch unsent. Stateless replies are dropped. The caller owns sockets, grants, authentication, confirmation and quota. The driver has no discovery or service defaults.
 
 ## Carrier policy
 

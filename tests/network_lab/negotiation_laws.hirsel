@@ -199,6 +199,35 @@ fn negotiation_one_address_two_packet_owners(r: Random) {
     quic.committed(mut p.client.ep, p.now, 0)
 }
 
+/// bug: a packet no connection knows, from an approved address, queued a stateless reply
+/// that the driver refused on every later poll, so its connection never sent again.
+/// oracle: RFC 9000 §5.2: such a packet has no effect on an existing connection.
+@test
+fn negotiation_unknown_packet_does_not_silence_the_connection(r: Random) {
+    let mut p = network_lab.connect(r, network_lab.router(1506, false, true), true)
+    let mut junk: Bytes = list.with_capacity(200)
+    for _ in 0u64 .. 200 {
+        list.push(mut junk, 0x40)
+    }
+    result
+        .unwrap(path_driver.receive(
+        mut p.server.driver,
+        mut p.server.ep,
+        p.now,
+        p.now,
+        path_driver.Packet(from: network_lab.CLIENT, ecn: 0, at: 0, len: 200),
+        mut junk,
+        mut p.server.events,
+    ))
+    let mut data: Bytes = list.with_capacity(2048)
+    let mut tx: List[quic.Output] = list.with_capacity(1)
+    let (_, origins) = quic.poll_with_origins(mut p.server.ep, mut data, mut tx, p.now)
+    assert(origins[0] == StatelessPacket)
+    quic.committed(mut p.server.ep, p.now, 0)
+    network_lab.echo(mut p, b"still here")
+    network_lab.check_session(p)
+}
+
 fn no_candidate(mut p: network_lab.Pair) {
     let Error(
         Unvalidated,

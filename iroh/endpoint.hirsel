@@ -500,7 +500,8 @@ pub fn transmit(
 }
 
 /// As transmit, with one owner per output in poll order. A scoped writer must
-/// check every owner before sending and commit zero on a mismatched batch.
+/// check every owner before sending and commit zero on a mismatched batch. Stateless
+/// replies come first and stay until committed, so commit any it will not send.
 pub fn transmit_with_origins(
     mut e: Endpoint,
     now: u64,
