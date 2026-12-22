@@ -154,13 +154,14 @@ fn ordinary_loss_does_not_move_a_direct_route(r: Random) {
 
 /// bug: a relay that loses, repeats or reorders datagrams, which no TCP connection does, and
 /// so hides what a lost segment costs the ones behind it.
-/// oracle: RFC 9293 delivers every byte once and in order, and a lost segment
-/// needs a round trip to be missed and half of one to be sent again. Six in flight never fill
-/// the first window, so only loss can hold back the first late one.
+/// oracle: RFC 9293 delivers every byte once and in order until the connection ends, and a
+/// lost segment needs a round trip to be missed and half of one to be sent again. Six in
+/// flight never fill the first window, so only loss can hold back the first late one.
 @test
 fn the_relay_delivers_in_order_and_pays_for_loss(r: Random) {
     let ladder = network_lab.ladder()
     let mut repaired = 0u64
+    let mut whole = 0u64
     for c in ladder {
         match c.label {
             "congested-wifi" | "weak-4g" | "satellite" => {},
@@ -170,7 +171,7 @@ fn the_relay_delivers_in_order_and_pays_for_loss(r: Random) {
             let got = network_lab.relay_deliveries(c, seed, 400, 100 * network_lab.MS)
             let mut last: Option[u64] = None
             let mut late = false
-            for (n, delay) in got {
+            for (n, delay) in got.arrived {
                 if let Some(before) = last {
                     if n <= before {
                         fail("\(c.label) seed=\(seed): \(n) after \(before)")
@@ -185,10 +186,16 @@ fn the_relay_delivers_in_order_and_pays_for_loss(r: Random) {
                     }
                 }
             }
-            if list.len(got) != 400 {
-                fail("\(c.label) seed=\(seed): \(list.len(got)) of 400 arrived")
+            let accounted = list.len(got.arrived) + got.refused
+            if got.ended == 0 {
+                whole += 1
+            }
+            if accounted > 400 || got.ended == 0 && accounted != 400 {
+                fail(
+                    "\(c.label) seed=\(seed): \(list.len(got.arrived)) arrived and \(got.refused) were refused of 400",
+                )
             }
         }
     }
-    assert(repaired > 0)
+    assert(repaired > 0 && whole > 0)
 }

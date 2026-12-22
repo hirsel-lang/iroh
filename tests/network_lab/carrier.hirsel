@@ -44,6 +44,10 @@ type Flow {
     threshold: u64,
     grown: u64,
     recover: u64,
+    /// The window and threshold before the last slowdown, and its first retransmission.
+    before: Option[(u64, u64)],
+    again: Option[u64],
+    patience: u64,
     smooth: u64,
     spread: u64,
     quickest: u64,
@@ -51,7 +55,9 @@ type Flow {
     newest: u64,
     backoff: u64,
     probed: bool,
+    /// When the retransmission timer last started, and when anything was last sent.
     armed: u64,
+    last: u64,
     expected: u64,
     early: List[Early],
 }
@@ -94,6 +100,9 @@ fn flow(rtt: u64) -> Flow {
         threshold: 1 << 32,
         grown: 0,
         recover: 0,
+        before: None,
+        again: None,
+        patience: 1,
         smooth: rtt,
         spread: rtt / 2,
         quickest: rtt,
@@ -102,6 +111,7 @@ fn flow(rtt: u64) -> Flow {
         backoff: 0,
         probed: false,
         armed: 0,
+        last: 0,
         expected: 0,
         early: list.new(),
     )
@@ -137,6 +147,11 @@ fn outstanding(f: Flow) -> u64 {
     n
 }
 
+/// How long past a round trip a segment may be overtaken before it counts as lost.
+fn leeway(f: Flow) -> u64 {
+    order.min(f.patience * f.quickest / 4, f.smooth)
+}
+
 /// When this direction next acts without hearing from its peer.
 fn alarm(f: Flow) -> Option[(u64, Alarm)] {
     let count = outstanding(f)
@@ -147,7 +162,7 @@ fn alarm(f: Flow) -> Option[(u64, Alarm)] {
     for s in f.queue {
         if let Some(at) = s.sent {
             if !s.missing && !s.held && at < f.newest {
-                first = earliest(first, Some(at + f.recent + f.quickest / 4))
+                first = earliest(first, Some(at + f.recent + leeway(f)))
             }
         }
     }
@@ -160,21 +175,23 @@ fn alarm(f: Flow) -> Option[(u64, Alarm)] {
     let base = f.smooth + order.max(4 * f.spread, 200 * MS)
     let expire = f.armed + (base << order.min(f.backoff, 6))
     if !f.probed && f.backoff == 0 {
-        let probe = f.armed
+        let probe = f.last
             + 2 * f.smooth
             + if count == 1 {
                 200 * MS
             } else {
                 4 * MS
             }
-        if probe < expire {
-            return Some((probe, Probe))
-        }
+        return Some((order.min(probe, expire), Probe))
     }
     Some((expire, Expire))
 }
 
 fn shrink(mut f: Flow, window: u64) {
+    if f.before == None {
+        f.before = Some((f.window, f.threshold))
+        f.again = None
+    }
     f.threshold = order.max(2, f.window * 7 / 10)
     f.window = window
     f.grown = 0
@@ -189,7 +206,7 @@ fn detect(mut f: Flow, now: u64) {
             if !f.queue[i].missing
                 && !f.queue[i].held
                 && at < f.newest
-                && now >= at + f.recent + f.quickest / 4 {
+                && now >= at + f.recent + leeway(f) {
                 f.queue[i].missing = true
                 fresh = fresh || f.queue[i].seq >= f.recover
             }
@@ -216,6 +233,27 @@ fn acknowledged(mut f: Flow, now: u64, upto: u64, above: List[u64], echo: u64) {
     }
     let mut fresh = 0u64
     let mut i = 0u64
+    if list.len(f.queue) > 0 && upto > f.queue[0].seq {
+        if let Some(at) = f.again {
+            if let Some((window, threshold)) = f.before {
+                if echo < at {
+                    f.window = order.max(f.window, window)
+                    f.threshold = threshold
+                    f.patience += 1
+                    f.recover = upto
+                    for j in 0u64 .. list.len(f.queue) {
+                        f.queue[j].missing = false
+                    }
+                    f.before = None
+                    f.again = None
+                }
+            }
+        }
+        if upto >= f.recover {
+            f.before = None
+            f.again = None
+        }
+    }
     while i < list.len(f.queue) {
         let seq = f.queue[i].seq
         if seq < upto || list.contains(above, seq) {
@@ -255,9 +293,15 @@ fn acknowledged(mut f: Flow, now: u64, upto: u64, above: List[u64], echo: u64) {
 
 /// Send segment `i` again, or for the first time.
 fn resend(mut f: Flow, i: u64, now: u64, epoch: u64) -> Parcel {
+    if i == 0 || outstanding(f) == 0 {
+        f.armed = now
+    }
+    f.last = now
+    if f.before != None && f.again == None && f.queue[i].sent != None {
+        f.again = Some(now)
+    }
     f.queue[i].sent = Some(now)
     f.queue[i].missing = false
-    f.armed = now
     let mut p = clone(f.queue[i].parcel)
     p.tcp = Data(epoch, f.queue[i].seq, now)
     take p
@@ -306,6 +350,7 @@ fn expired(mut f: Flow, now: u64, epoch: u64, why: Alarm) -> Option[Parcel] {
                 }
             }
             let i = last?
+            f.armed = now
             Some(resend(mut f, i, now, epoch))
         },
         Expire => {
@@ -691,15 +736,24 @@ fn handed(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
     }
 }
 
-/// Offer `count` datagrams, one each `gap`, to the impaired device's relay session. Returns
-/// each arrival at the relay as its number and its delay, in arrival order.
-pub fn relay_deliveries(condition: Condition, seed: u64, count: u64, gap: u64) -> List[(u64, u64)] {
+/// What became of datagrams offered to a relay session.
+pub type Deliveries {
+    /// Each arrival at the relay as its number and its delay, in arrival order.
+    arrived: List[(u64, u64)],
+    /// Dropped at a full queue or while no session was up, so never given to TCP.
+    refused: u64,
+    /// Sessions the device gave up on, each losing what TCP still held.
+    ended: u64,
+}
+
+/// Offer `count` datagrams, one each `gap`, to the impaired device's relay session.
+pub fn relay_deliveries(condition: Condition, seed: u64, count: u64, gap: u64) -> Deliveries {
     let mut net = access(condition, true, V4Only, V4Only, 0, seed, false)
     let mut out: List[(u64, u64)] = list.new()
     let mut now = SECOND
     let end = SECOND + count * gap + 120 * SECOND
     let mut next = 0u64
-    while now < end && list.len(out) < count {
+    while now < end && list.len(out) + net.relay_full + net.relay_down < count {
         while let Some(p) = collect(mut net, now) {
             if let Challenge(n) = p.body {
                 list.push(mut out, (n, now - SECOND - n * gap))
@@ -715,5 +769,5 @@ pub fn relay_deliveries(condition: Condition, seed: u64, count: u64, gap: u64) -
         }
         now = later(now, next_due(net), wake)
     }
-    take out
+    Deliveries(arrived: take out, refused: net.relay_full + net.relay_down, ended: net.relay_faults)
 }
