@@ -26,6 +26,8 @@ type Command: send =
     /// Send client `i` relay Pings carrying 0, 1, 2 and so on, as fast as it takes them,
     /// until its connection ends.
     | Flood(u64)
+    /// End client `i`'s Flood after the write under way.
+    | Calm(u64)
     /// Drop client `i`'s TCP connection without a Close.
     | Cut(u64)
     | Stop
@@ -183,8 +185,8 @@ fn seen(take id: Bytes) -> Seen {
 /// Relay Pings one flood write carries.
 const FLOOD: u64 = 512
 
-/// Write the next FLOOD relay Pings to `c` as one write, numbered from `s.flooded`. False
-/// when the write failed.
+/// Write the next FLOOD relay Pings to `c` as one write, numbered from `s.flooded`. False when
+/// the write failed or took over 2 s, the time iroh-relay gives one.
 fn flood(mut c: Client, mut s: Seen, clock: Clock) -> bool waits {
     let mut wire: Bytes = list.with_capacity(FLOOD * 16)
     let mut body: Bytes = list.with_capacity(16)
@@ -193,8 +195,12 @@ fn flood(mut c: Client, mut s: Seen, clock: Clock) -> bool waits {
         result.unwrap(relay_wire.put_ping(mut body, s.flooded + k))
         list.append(mut wire, frame(mut c.encoder, body))
     }
-    let until = host.mono_ns(clock) + SECOND
+    let until = host.mono_ns(clock) + 2 * SECOND
     if let Error(_) = std.http.write_wire(mut c.output, wire, b"", clock, until) {
+        return false
+    }
+    // At its deadline a TLS write can succeed with the last record still unsent.
+    if let Error(_) = host.send_pair(mut c.output, b"", b"", At(clock, until)) {
         return false
     }
     s.flooded += FLOOD
@@ -398,6 +404,9 @@ fn serve(take job: Job) -> List[Seen] waits {
                 Ok(Flood(i)) => {
                     flooding[i] = true
                 },
+                Ok(Calm(i)) => {
+                    flooding[i] = false
+                },
                 Ok(Cut(i)) => {
                     let _ = replace(mut clients[i], None)
                 },
@@ -421,6 +430,21 @@ fn serve(take job: Job) -> List[Seen] waits {
             if let Some(mut c) = clients[i] {
                 let until = At(clock, host.mono_ns(clock) + slice)
                 ended = pump(mut c, mut seen_by[i], i, labels, mut cache, bleach, mut outbox, until)
+                let mut before = 0u64
+                while stopping && !ended && before < heard(seen_by[i]) {
+                    before = heard(seen_by[i])
+                    let more = At(clock, host.mono_ns(clock) + slice)
+                    ended = pump(
+                        mut c,
+                        mut seen_by[i],
+                        i,
+                        labels,
+                        mut cache,
+                        bleach,
+                        mut outbox,
+                        more,
+                    )
+                }
             }
             if ended {
                 let _ = replace(mut clients[i], None)
@@ -461,6 +485,10 @@ fn serve(take job: Job) -> List[Seen] waits {
         }
     }
     take seen_by
+}
+
+fn heard(s: Seen) -> u64 {
+    s.datagrams + s.pings + list.len(s.pongs)
 }
 
 /// Read what client `i` sends before `until` and act on each message. True when the

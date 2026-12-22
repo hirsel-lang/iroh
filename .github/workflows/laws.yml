@@ -211,6 +211,8 @@ jobs:
         hirsel.ai/relay@1/laws/upstream_canonical_forms
         hirsel.ai/relay@1/laws/v3_login_binds_the_canonical_url_and_keeps_later_frames
         hirsel.ai/relay@1/laws/version_refusals_come_before_signing
+        hirsel.ai/relay_transport@1/laws/a_blocked_upload_beside_udp_keeps_the_relay_read
+        hirsel.ai/relay_transport@1/laws/a_blocked_upload_keeps_the_relay_read
         hirsel.ai/relay_transport@1/laws/a_full_socket_leaves_the_relay_read
         hirsel.ai/relay_transport@1/laws/a_new_login_sends_what_the_outage_held
         hirsel.ai/relay_transport@1/laws/a_refused_address_costs_only_its_own_datagrams

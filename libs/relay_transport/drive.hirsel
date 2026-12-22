@@ -10,10 +10,11 @@ const ROUNDS: u64 = 8
 /// then relay messages until the endpoint's next deadline, the keepalive's or `until`, whichever
 /// comes first. It polls the relay as the combined drive does. All relay writes in one drive
 /// together wait at most `slice_us`. A message the relay has not taken by then stays posted:
-/// later drives finish it before they send anything else, each waiting at most `slice_us`, and
-/// fail with `Relay(fault)` once it is `write_ms` old. Datagrams behind it stay with the
-/// endpoint. Appends admitted events only. Fails with `Relay(fault)` while no session is
-/// attached, after the drive has run the endpoint's timers and held what it could not send.
+/// later drives read the relay, then finish the message before they send anything else, each
+/// waiting at most `slice_us` for it, and fail with `Relay(fault)` once it is `write_ms` old.
+/// Datagrams behind it stay with the endpoint. Appends admitted events only. Fails with
+/// `Relay(fault)` while no session is attached, after the drive has run the endpoint's timers
+/// and held what it could not send.
 pub fn drive(
     mut t: Transport,
     mut e: iroh.Endpoint,
@@ -31,9 +32,12 @@ pub fn drive(
     let mut busy = false
     let mut rounds = 0u64
     let mut wait = order.max(POLL, slice(t))
-    if option.is_some(t.unsent) && !settle(mut t, clock, order.min(until, now + slice(t))) {
-        hold(mut t, mut e, mut events, from)
-        return verdict(mut t, true)
+    if option.is_some(t.unsent) {
+        read_beside(mut t, mut e, clock, mut events, until, mut wait)
+        if !settle(mut t, clock, order.min(until, now + slice(t))) {
+            hold(mut t, mut e, mut events, from)
+            return verdict(mut t, true)
+        }
     }
     release(mut t, clock, mut wait)?
     loop {
@@ -119,7 +123,8 @@ pub fn drive_udp(
     let mut rounds = 0u64
     let mut wait = order.max(POLL, slice(t))
     if option.is_some(t.unsent) {
-        let _ = settle(mut t, clock, now + POLL)
+        read_beside(mut t, mut e, clock, mut events, until, mut wait)
+        let _ = settle(mut t, clock, host.mono_ns(clock) + POLL)
     }
     release(mut t, clock, mut wait)?
     loop {
@@ -421,8 +426,14 @@ fn keep(mut t: Transport, now: u64, to: Addr, at: u64, len: u64, ecn: u8) {
     list.push(mut t.held, Held(to, ecn, since: now, data: clone(list.slice(t.out, at, at + len))))
 }
 
-/// Drop what was held too long, then send the rest if the session is free to write.
+/// Answer the Ping read while a frame was posted. Drop what was held too long, then send the
+/// rest if the session is free to write.
 fn release(mut t: Transport, clock: Clock, mut wait: u64) -> Result[(), Error] waits {
+    if option.is_none(t.unsent) {
+        if let Some(data) = replace(mut t.owed, None) {
+            answer(mut t, clock, data, mut wait)
+        }
+    }
     if list.len(t.held) == 0 {
         return Ok(())
     }
@@ -494,8 +505,8 @@ fn write(mut t: Transport, clock: Clock, mut wait: u64) -> bool waits {
     }
 }
 
-/// Carry on with the posted frame until `until`. True when the session is free to write and
-/// read. A frame still unfinished at its deadline faults the session.
+/// Carry on with the posted frame until `until`. True when the session is free to write. A
+/// frame still unfinished at its deadline faults the session.
 fn settle(mut t: Transport, clock: Clock, until: u64) -> bool waits {
     let Some(deadline) = t.unsent else {
         return is_up(t)
@@ -528,6 +539,31 @@ fn settle(mut t: Transport, clock: Clock, until: u64) -> bool waits {
             false
         },
     }
+}
+
+/// Read the relay while a frame is posted. A relay that serves a client from one task reads
+/// nothing while its own write waits for us. Drives do this first: waiting for the frame or
+/// serving UDP can use up `until`, and nothing is read after that.
+fn read_beside(
+    mut t: Transport,
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut events: List[quic.Event],
+    until: u64,
+    mut wait: u64,
+) waits {
+    let wake = order.min(until, host.mono_ns(clock) + POLL)
+    let _ = receive_relay(mut t, mut e, clock, mut events, wake, mut wait)
+}
+
+fn answer(mut t: Transport, clock: Clock, data: u64, mut wait: u64) waits {
+    list.clear(mut t.msg)
+    if let Ok(()) = relay_wire.put_pong(mut t.msg, data) {
+        if write(mut t, clock, mut wait) {
+            t.counts.pongs += 1
+        }
+    }
+    list.clear(mut t.msg)
 }
 
 const EPERM: u32 = 1
@@ -709,9 +745,6 @@ fn receive_relay(
                 return false
             },
         }
-        if option.is_some(t.unsent) {
-            return false
-        }
         deadline = host.mono_ns(clock)
     }
     false
@@ -773,13 +806,12 @@ fn on_message(
             }
         },
         Ping(data) => {
-            list.clear(mut t.msg)
-            if let Ok(()) = relay_wire.put_pong(mut t.msg, data) {
-                if write(mut t, clock, mut wait) {
-                    t.counts.pongs += 1
-                }
+            if option.is_some(t.unsent) {
+                t.owed = Some(data)
+            } else {
+                t.owed = None
+                answer(mut t, clock, data, mut wait)
             }
-            list.clear(mut t.msg)
         },
         Pong(data) => {
             if let Some(p) = t.ping {

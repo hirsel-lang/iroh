@@ -601,3 +601,86 @@ fn blocked_relay_drive_returns_and_faults_at_the_write_deadline(
         assert(seen[0].pongs[0] == 42)
     }
 }
+
+/// Longer than the fixture lets one write of a Flood wait.
+const RELAY_PATIENCE: u64 = 2500 * MS
+
+/// bug: Nothing is read from the relay while a frame to it is unfinished. A relay that serves
+/// each client from one task, as iroh-relay does, reads nothing while its own write waits for
+/// us, so with both directions full neither side moves until the relay ends a healthy session.
+/// Or reading goes on and the Pings read meanwhile are never answered.
+/// oracle: The relay drops a client that leaves one write waiting for 2 s, and takes the
+/// upload again after less than `write_ms`, so the session must survive. iroh-relay's
+/// PingTracker wants the Pong of its latest Ping, so the last Pong carries the last Ping.
+@test
+fn a_blocked_upload_keeps_the_relay_read(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    blocked_upload(n, c, r, tasks, false)
+}
+
+/// As above, with the driver that serves a UDP socket beside the relay.
+@test
+fn a_blocked_upload_beside_udp_keeps_the_relay_read(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    blocked_upload(n, c, r, tasks, true)
+}
+
+fn blocked_upload(n: Net, c: Clock, r: Random, tasks: Tasks, beside_udp: bool) waits {
+    let hub = start_relay(n, c, tasks, 1, 40000)
+    let mut s = relay_transport.defaults()
+    s.receive = 1024
+    let mut a = node(n, c, r, hub, take s)
+    let (take sock, _) = bound(n)
+    let mut udp = take sock
+    command(hub, Stall(0))
+    command(hub, Flood(0))
+    let mut answered = 0u64
+    let mut moved = host.mono_ns(c)
+    let mut calm: Option[u64] = None
+    let mut stuck = 0u64
+    let mut resumed = false
+    let deadline = moved + 20 * SECOND
+    while host.mono_ns(c) < deadline {
+        let now = host.mono_ns(c)
+        let driven = if beside_udp {
+            relay_transport.drive_udp(mut a.t, mut a.e, c, mut udp, mut a.events, now + MS)
+        } else {
+            relay_transport.drive(mut a.t, mut a.e, c, mut a.events, now + MS)
+        }
+        if let Error(_) = driven {
+            fail("a relay that waited for its own write lost the session")
+        }
+        if relay_transport.pongs(a.t) > answered {
+            answered = relay_transport.pongs(a.t)
+            moved = now
+        }
+        if resumed {
+            if answered > stuck && now >= moved + 500 * MS {
+                break
+            }
+        } else if let Some(at) = calm {
+            if now >= at + 200 * MS {
+                command(hub, Resume(0))
+                resumed = true
+            }
+        } else if answered > 0 && now >= moved + RELAY_PATIENCE {
+            command(hub, Calm(0))
+            calm = Some(now)
+            stuck = answered
+        }
+    }
+    assert(resumed && answered > stuck && relay_transport.is_up(a.t))
+    let seen = stop_relay(take hub)
+    assert(seen[0].trouble == None)
+    let got = list.len(seen[0].pongs)
+    assert(got == answered && got * PONG_FRAME >= 65536)
+    for i in 1 .. got {
+        assert(seen[0].pongs[i] > seen[0].pongs[i - 1])
+    }
+    if seen[0].pongs[got - 1] != seen[0].flooded - 1 {
+        fail("the relay's last Ping was not answered")
+    }
+}

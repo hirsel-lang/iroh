@@ -250,6 +250,8 @@ pub opaque type Transport {
     held: List[Held],
     /// When the write of the posted relay frame times out.
     unsent: Option[u64],
+    /// The latest relay Ping read while a frame was posted, to answer once it has gone.
+    owed: Option[u64],
     out: Bytes,
     tx: List[quic.Output],
     msg: Bytes,
@@ -306,6 +308,7 @@ pub fn attach(
         pending: None,
         held: list.new(),
         unsent: None,
+        owed: None,
         out: list.with_capacity(batch * mtu),
         tx: list.with_capacity(batch + 1),
         msg: list.with_capacity(relay_wire.MAX_PACKET_SIZE),
@@ -337,6 +340,7 @@ pub fn reattach(mut t: Transport, take c: relay.Relay, now: u64) -> Result[(), E
     t.polled = now
     t.restart = None
     t.unsent = None
+    t.owed = None
     t.rate_limited = false
     Ok(())
 }
@@ -363,6 +367,7 @@ pub fn detach(mut t: Transport, clock: Clock, deadline: u64) waits {
     }
     t.fault = Some(Detached)
     t.unsent = None
+    t.owed = None
     t.reported = false
     t.ping = None
 }
@@ -526,4 +531,5 @@ fn retire(mut t: Transport, take f: Fault) {
     t.ping = None
     t.pending = None
     t.unsent = None
+    t.owed = None
 }

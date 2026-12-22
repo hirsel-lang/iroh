@@ -145,11 +145,12 @@ pub fn redial_failed(mut r: Redialer, take e: relay.Error, now: u64) {
     if !last && !unsent {
         give_up(mut r, now)
     }
-    r.phase = if last {
+    let next: Phase = if last {
         Halted(Refused(take e))
     } else {
         Waiting(later_dial(mut r, now, false))
     }
+    r.phase = next
 }
 
 /// The application saw its addresses change. Dials at once, even with a dial out or after a
@@ -222,7 +223,8 @@ fn ended(mut r: Redialer, why: Fault, notice: Option[Restart], now: u64) {
     if foreign {
         r.phase = Halted(Displaced)
     } else if attached || waiting && lasted {
-        r.phase = Waiting(later_dial(mut r, now, lasted))
+        let next = later_dial(mut r, now, lasted)
+        r.phase = Waiting(next)
     }
 }
 
