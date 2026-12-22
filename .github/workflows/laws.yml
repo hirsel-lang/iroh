@@ -287,6 +287,7 @@ jobs:
         local/network_lab@1/laws/negotiation_asymmetric_extensions_are_not_authority
         local/network_lab@1/laws/negotiation_one_address_two_packet_owners
         local/network_lab@1/laws/negotiation_rebind_does_not_restore_retired_hint
+        local/network_lab@1/laws/negotiation_unknown_packet_does_not_silence_the_connection
         local/network_lab@1/laws/negotiation_version_mismatch_is_terminal
         local/network_lab@1/laws/observed_ambiguous_ack_breaks_dwell
         local/network_lab@1/laws/observed_gain_after_one_spike
