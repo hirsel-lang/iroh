@@ -1,5 +1,6 @@
 // Runs the degradation ladder and prints one JSON row per case. Arguments are the relay's
-// extra one-way delay in milliseconds, the first seed and the number of seeds.
+// extra one-way delay in milliseconds, the first seed, the number of seeds, and 1 for only the
+// ladder or 2 for only the uplink switches.
 fn number(a: Args, i: u64, missing: u64) -> Option[u64] {
     if i >= args.len(a) {
         return Some(missing)
@@ -68,7 +69,7 @@ fn switch_row(t: network_lab.Switch) -> String {
     std.json.begin_object(mut b)
     std.json.builder_field_str(
         mut b,
-        "row", "lab-baseline/hirsel-network-lab/switch-uplink-\(t.side)-v4-to-v4",
+        "row", "lab-baseline/hirsel-network-lab/switch-uplink-\(t.side)-\(network_lab.uplink_name(t.before))-to-\(network_lab.uplink_name(t.after))",
     )
     std.json.builder_field_bool(mut b, "noticed", t.noticed)
     std.json.builder_field_bool(mut b, "carrier_ordered", false)
@@ -86,14 +87,7 @@ fn switch_row(t: network_lab.Switch) -> String {
     std.json.finish_builder(take b)
 }
 
-pub fn main(a: Args, r: Random, out: Stdout) -> Result[(), Exit] waits {
-    let (
-        Some(detour),
-        Some(first),
-        Some(count),
-    ) = (number(a, 0, 0), number(a, 1, 1), number(a, 2, 1)) else {
-        return Error(Exit(status: 2))
-    }
+fn ladder(r: Random, out: Stdout, detour: u64, first: u64, count: u64) waits {
     let conditions = network_lab.ladder()
     for i in 0u64 .. list.len(conditions) {
         for client in [true, false] {
@@ -102,7 +96,7 @@ pub fn main(a: Args, r: Random, out: Stdout) -> Result[(), Exit] waits {
                     r,
                     conditions[i],
                     client,
-                    detour * network_lab.MS,
+                    detour,
                     seed,
                     (20 + 10 * i) * network_lab.SECOND,
                 )
@@ -110,18 +104,47 @@ pub fn main(a: Args, r: Random, out: Stdout) -> Result[(), Exit] waits {
             }
         }
     }
-    for (client, noticed) in [(true, true), (false, true), (true, false), (false, false)] {
-        for seed in first .. first + count {
-            let t = network_lab.switched(
-                r,
-                client,
-                noticed,
-                detour * network_lab.MS,
-                seed,
-                30 * network_lab.SECOND,
-            )
-            let _ = stdout.write_line(out, switch_row(t))
+}
+
+fn switches(r: Random, out: Stdout, detour: u64, first: u64, count: u64) waits {
+    let uplinks = network_lab.uplinks()
+    for client in [true, false] {
+        for before in uplinks {
+            for after in uplinks {
+                for noticed in [true, false] {
+                    for seed in first .. first + count {
+                        let t = network_lab.switched(
+                            r,
+                            client,
+                            before,
+                            after,
+                            noticed,
+                            detour,
+                            seed,
+                            30 * network_lab.SECOND,
+                        )
+                        let _ = stdout.write_line(out, switch_row(t))
+                    }
+                }
+            }
         }
+    }
+}
+
+pub fn main(a: Args, r: Random, out: Stdout) -> Result[(), Exit] waits {
+    let (
+        Some(detour),
+        Some(first),
+        Some(count),
+        Some(part),
+    ) = (number(a, 0, 0), number(a, 1, 1), number(a, 2, 1), number(a, 3, 0)) else {
+        return Error(Exit(status: 2))
+    }
+    if part != 2 {
+        ladder(r, out, detour * network_lab.MS, first, count)
+    }
+    if part != 1 {
+        switches(r, out, detour * network_lab.MS, first, count)
     }
     Ok(())
 }

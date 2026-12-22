@@ -3,24 +3,46 @@ fn detours() -> List[u64] {
     [0, 20 * network_lab.MS]
 }
 
-@test
-fn an_uplink_switch_keeps_the_connection(r: Random) {
+fn check_switches(r: Random, client: bool, noticed: bool) {
+    let uplinks = network_lab.uplinks()
     for detour in detours() {
-        for (client, noticed) in [(true, true), (false, true), (true, false), (false, false)] {
-            for seed in 1u64 .. 4 {
-                let t = network_lab.switched(
-                    r,
-                    client,
-                    noticed,
-                    detour,
-                    seed,
-                    30 * network_lab.SECOND,
-                )
-                if t.outcome != "completed" {
-                    fail("\(detour) \(t.side) noticed=\(noticed) seed=\(seed): \(t.outcome)")
+        for before in uplinks {
+            for after in uplinks {
+                for seed in 1u64 .. 4 {
+                    let t = network_lab.switched(
+                        r,
+                        client,
+                        before,
+                        after,
+                        noticed,
+                        detour,
+                        seed,
+                        30 * network_lab.SECOND,
+                    )
+                    if t.outcome != "completed" {
+                        let from = network_lab.uplink_name(before)
+                        let to = network_lab.uplink_name(after)
+                        fail(
+                            "\(t.side) \(from) to \(to) detour=\(detour) noticed=\(noticed) seed=\(seed): \(t.outcome)",
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@test
+fn a_noticed_uplink_switch_keeps_the_connection(r: Random) {
+    for client in [true, false] {
+        check_switches(r, client, true)
+    }
+}
+
+@test
+fn a_silent_uplink_switch_keeps_the_connection(r: Random) {
+    for client in [true, false] {
+        check_switches(r, client, false)
     }
 }
 

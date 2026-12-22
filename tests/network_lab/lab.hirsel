@@ -14,6 +14,14 @@ pub const CLIENT_NEW: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 4103)
 
 pub const SERVER_NEW: Addr = Addr(ip: std.net.LOCALHOST_V4, port: 4203)
 
+pub const CLIENT_ALT_V6: Addr = Addr(ip: V6(0x2001, 0xdb8, 1, 0, 0, 0, 0, 1), port: 4102)
+
+pub const SERVER_ALT_V6: Addr = Addr(ip: V6(0x2001, 0xdb8, 2, 0, 0, 0, 0, 1), port: 4202)
+
+pub const CLIENT_NEW_V6: Addr = Addr(ip: V6(0x2001, 0xdb8, 3, 0, 0, 0, 0, 1), port: 4103)
+
+pub const SERVER_NEW_V6: Addr = Addr(ip: V6(0x2001, 0xdb8, 4, 0, 0, 0, 0, 1), port: 4203)
+
 pub type Fault: key =
     BlockUdp(client: bool, server: bool)
     | Link(client: bool, up: bool)

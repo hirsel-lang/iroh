@@ -79,6 +79,55 @@ type Parcel {
     data: Bytes,
 }
 
+/// The address families an uplink gives its device.
+pub type Uplink: key = V4Only | V6Only | DualStack
+
+pub fn uplinks() -> List[Uplink] {
+    [V4Only, V6Only, DualStack]
+}
+
+pub fn uplink_name(u: Uplink) -> String {
+    match u {
+        V4Only => "v4",
+        V6Only => "v6",
+        DualStack => "dual",
+    }
+}
+
+fn addresses(u: Uplink, v4: Addr, v6: Addr) -> List[Addr] {
+    match u {
+        V4Only => [v4],
+        V6Only => [v6],
+        DualStack => [v4, v6],
+    }
+}
+
+fn is_v6(addr: Addr) -> bool {
+    match addr.ip {
+        V6(..) => true,
+        V4(..) => false,
+    }
+}
+
+fn has_v6(locals: List[Addr]) -> bool {
+    for local in locals {
+        if is_v6(local) {
+            return true
+        }
+    }
+    false
+}
+
+/// The address a device sends from, or None when its uplink has no route to that family.
+fn source(locals: List[Addr], to: Addr) -> Option[Addr] {
+    for local in locals {
+        if is_v6(local) == is_v6(to) {
+            return Some(local)
+        }
+    }
+    None
+}
+
 /// The access link of one device. Relay and direct datagrams share both of its legs.
 pub type Access {
     condition: Condition,
@@ -88,8 +137,8 @@ pub type Access {
     down: Leg,
     parcels: List[Parcel],
     serial: u64,
-    client_local: Addr,
-    server_local: Addr,
+    client_locals: List[Addr],
+    server_locals: List[Addr],
     client_open: List[Addr],
     server_open: List[Addr],
     lost: u64,
@@ -101,7 +150,14 @@ pub type Access {
     direct_mtu: u64,
 }
 
-fn access(condition: Condition, impaired_client: bool, detour: u64, seed: u64) -> Access {
+fn access(
+    condition: Condition,
+    impaired_client: bool,
+    client: Uplink,
+    server: Uplink,
+    detour: u64,
+    seed: u64,
+) -> Access {
     Access(
         condition: clone(condition),
         impaired_client,
@@ -110,8 +166,8 @@ fn access(condition: Condition, impaired_client: bool, detour: u64, seed: u64) -
         down: Leg(rng: std.rand.new(seed, 2), bad: false, finish: 0),
         parcels: list.new(),
         serial: 0,
-        client_local: CLIENT_ALT,
-        server_local: SERVER_ALT,
+        client_locals: addresses(client, CLIENT_ALT, CLIENT_ALT_V6),
+        server_locals: addresses(server, SERVER_ALT, SERVER_ALT_V6),
         client_open: list.new(),
         server_open: list.new(),
         lost: 0,
@@ -175,18 +231,22 @@ fn submit(
     take data: Bytes,
 ) {
     let relay = relayed(to)
-    let from = if client {
-        if relay {
-            CLIENT
-        } else {
-            net.client_local
-        }
+    let origin = if relay {
+        Some(
+            if client {
+                CLIENT
+            } else {
+                SERVER
+            },
+        )
+    } else if client {
+        source(net.client_locals, to)
     } else {
-        if relay {
-            SERVER
-        } else {
-            net.server_local
-        }
+        source(net.server_locals, to)
+    }
+    let Some(from) = origin else {
+        net.filtered += 1
+        return
     }
     net.serial += 1
     let c = clone(net.condition)
@@ -221,12 +281,12 @@ fn passes(mut net: Access, client: bool, from: Addr, to: Addr) -> bool {
         if !is_open(net.client_open, to) {
             list.push(mut net.client_open, to)
         }
-        (is_open(net.server_open, from), to == net.server_local)
+        (is_open(net.server_open, from), is_open(net.server_locals, to))
     } else {
         if !is_open(net.server_open, to) {
             list.push(mut net.server_open, to)
         }
-        (is_open(net.client_open, from), to == net.client_local)
+        (is_open(net.client_open, from), is_open(net.client_locals, to))
     }
     if !admitted || !current {
         net.filtered += 1
@@ -373,8 +433,8 @@ pub type Lab {
     round: Option[path_driver.Round],
     round_at: u64,
     challenge: u64,
-    advertised: bool,
-    advert: u64,
+    adverts: List[multipath.ExtensionFrame],
+    next_advert: u64,
     renew: bool,
     path: Option[u32],
     ping: Option[quic.StreamId],
@@ -474,19 +534,35 @@ fn settle(mut t: Trial, net: Access) {
     t.direct_mtu = net.direct_mtu
 }
 
+fn also_v6(mut a: path_driver.Approval, old: Addr, new: Addr) {
+    for addr in [old, new] {
+        list.push(mut a.contacts, path_driver.TransportContact(addr, carrier: Direct, mtu: 1452))
+    }
+}
+
+/// Advertise every address the server's uplink gives it.
+fn advertise_locals(mut lab: Lab) {
+    for addr in lab.net.server_locals {
+        list.push(mut lab.adverts, multipath.AddAddress(seq_no: lab.next_advert, addr))
+        lab.next_advert += 1
+    }
+}
+
 /// Dial through the impaired link over the relay route. Either end's bound peer keeps the
 /// datagrams still in flight.
 pub fn dial(
     r: Random,
     condition: Condition,
     impaired_client: bool,
+    client_uplink: Uplink,
+    server_uplink: Uplink,
     detour: u64,
     seed: u64,
     limit: u64,
 ) -> Result[Lab, Trial] {
     let began = SECOND
     let mut now = began
-    let mut net = access(condition, impaired_client, detour, seed)
+    let mut net = access(condition, impaired_client, client_uplink, server_uplink, detour, seed)
     let mut t = trial(condition, impaired_client, detour, seed, limit)
     let offer = Offer(protocol: PROTOCOL, paths: true, addresses: 4)
     let Dialing(
@@ -545,14 +621,16 @@ pub fn dial(
     let expires = now + 4 * limit
     let mut a = approval(true, false, server_key, now)
     a.expires = expires
+    also_v6(mut a, SERVER_ALT_V6, SERVER_NEW_V6)
     let mut b = approval(false, false, client_key, now)
     b.expires = expires
+    also_v6(mut b, CLIENT_ALT_V6, CLIENT_NEW_V6)
     let mut client = peer(take c, take ce, take a, now, PROTOCOL)
     let server = peer(take s, take se, take b, now, PROTOCOL)
     assert(client.handle == id)
     let stream = result.unwrap(quic.open(mut client.ep, id, true))
     t.outcome = "no direct route"
-    Ok(Lab(
+    let mut lab = Lab(
         client: side(take client, now),
         server: side(take server, now),
         net: take net,
@@ -563,8 +641,8 @@ pub fn dial(
         round: None,
         round_at: 0,
         challenge: 0,
-        advertised: false,
-        advert: 0,
+        adverts: list.new(),
+        next_advert: 0,
         renew: false,
         path: None,
         ping: None,
@@ -572,7 +650,9 @@ pub fn dial(
         ping_echo: list.with_capacity(64),
         last_arrival: last,
         trial: take t,
-    ))
+    )
+    advertise_locals(mut lab)
+    Ok(take lab)
 }
 
 fn on_direct(s: Side) -> bool {
@@ -658,7 +738,7 @@ fn deliver(mut lab: Lab, take p: Parcel) {
                     mut lab.server.peer.driver,
                     mut lab.server.peer.ep,
                     now,
-                    false,
+                    has_v6(lab.net.server_locals),
                     p.from,
                     n,
                 )
@@ -687,33 +767,43 @@ fn next_challenge(mut lab: Lab) -> u64 {
     lab.challenge
 }
 
-fn direct_path(s: Side, peer: Addr) -> Option[quic.PathState] {
+/// A path to any of these addresses, a validated one first.
+fn direct_path(s: Side, peers: List[Addr]) -> Option[quic.PathState] {
+    let mut found: Option[quic.PathState] = None
     for p in quic.paths(s.peer.ep, s.peer.handle) {
-        if p.id != 0 && p.peer == peer && !p.closing {
-            return Some(p)
+        if p.id != 0 && list.contains(peers, p.peer) && !p.closing {
+            if p.validated {
+                return Some(p)
+            }
+            if found == None {
+                found = Some(p)
+            }
         }
     }
-    None
+    found
 }
 
-/// One advertisement, then rounds from the client until a path is open.
+/// Advertisements, then rounds from the client until a path is open.
 fn traverse(mut lab: Lab) {
     let now = lab.now
-    if !lab.advertised {
-        let frame = multipath.AddAddress(seq_no: lab.advert, addr: lab.net.server_local)
-        if let Ok(()) = quic.send_nat_frame(mut lab.server.peer.ep, lab.server.peer.handle, frame) {
-            lab.advertised = true
+    while list.len(lab.adverts) > 0 {
+        let frame = clone(lab.adverts[0])
+        if let Error(
+            _,
+        ) = quic.send_nat_frame(mut lab.server.peer.ep, lab.server.peer.handle, frame) {
+            break
         }
+        let _ = list.remove(mut lab.adverts, 0)
     }
-    let open = !lab.renew && direct_path(lab.client, lab.net.server_local) != None
+    let open = !lab.renew && direct_path(lab.client, lab.net.server_locals) != None
     if !open && (lab.round_at == 0 || now - lab.round_at >= 10 * SECOND) {
         if let Ok(
             (take round, frames),
-        ) = path_driver.begin_round(
+        ) = path_driver.begin_round_from(
             mut lab.client.peer.driver,
             mut lab.client.peer.ep,
             now,
-            lab.net.client_local,
+            lab.net.client_locals,
         ) {
             if lab.trial.advertised == None {
                 lab.trial.advertised = Some(now - lab.began)
@@ -727,9 +817,9 @@ fn traverse(mut lab: Lab) {
         }
     }
     if let Some(round) = lab.round {
-        if !open {
+        loop {
             let n = next_challenge(mut lab)
-            if let Ok(
+            let Ok(
                 Some(to),
             ) = path_driver.probe(
                 mut lab.client.peer.driver,
@@ -737,22 +827,49 @@ fn traverse(mut lab: Lab) {
                 round,
                 now,
                 n,
-            ) {
-                submit(mut lab.net, now, true, to, 0, Challenge(n), list.filled(1200, 0))
+            ) else {
+                break
             }
+            submit(mut lab.net, now, true, to, 0, Challenge(n), list.filled(1200, 0))
         }
     }
-    let n = next_challenge(mut lab)
-    if let Ok(
-        Some(to),
-    ) = path_driver.reach_probe(mut lab.server.peer.driver, mut lab.server.peer.ep, now, false, n) {
+    let ipv6 = has_v6(lab.net.server_locals)
+    loop {
+        let n = next_challenge(mut lab)
+        let Ok(
+            Some(to),
+        ) = path_driver.reach_probe(
+            mut lab.server.peer.driver,
+            mut lab.server.peer.ep,
+            now,
+            ipv6,
+            n,
+        ) else {
+            break
+        }
         submit(mut lab.net, now, false, to, 0, Challenge(n), list.filled(1200, 0))
     }
 }
 
+/// The path the driver is watching as its one candidate, while that path is open.
+fn candidate(s: Side) -> Option[quic.PathState] {
+    let id = s.alternative?
+    for p in quic.paths(s.peer.ep, s.peer.handle) {
+        if p.id == id && !p.closing {
+            return Some(p)
+        }
+    }
+    None
+}
+
 /// Ask for a direct measurement every half second once the path has validated.
-fn measure(mut s: Side, now: u64, target: Addr) -> bool {
-    let Some(p) = direct_path(s, target) else {
+fn measure(mut s: Side, now: u64, targets: List[Addr]) -> bool {
+    let mut chosen = candidate(s)
+    if chosen == None {
+        s.alternative = None
+        chosen = direct_path(s, targets)
+    }
+    let Some(p) = chosen else {
         return false
     }
     if !p.validated {
@@ -909,10 +1026,10 @@ pub fn advance_lab(mut lab: Lab) {
     watch(mut lab.server, now)
     applications(mut lab)
     traverse(mut lab)
-    if measure(mut lab.client, now, lab.net.server_local) && lab.trial.validated == None {
+    if measure(mut lab.client, now, lab.net.server_locals) && lab.trial.validated == None {
         lab.trial.validated = Some(now - lab.began)
     }
-    let _ = measure(mut lab.server, now, lab.net.client_local)
+    let _ = measure(mut lab.server, now, lab.net.client_locals)
     emit(mut lab.client, mut lab.net, true, now)
     emit(mut lab.server, mut lab.net, false, now)
     let mut next = later(now, lab.client.wake, now + 100 * MS)
@@ -969,7 +1086,7 @@ pub fn degraded(
     seed: u64,
     limit: u64,
 ) -> Trial {
-    let mut lab = match dial(r, condition, impaired_client, detour, seed, limit) {
+    let mut lab = match dial(r, condition, impaired_client, V4Only, V4Only, detour, seed, limit) {
         Ok(take l) => take l,
         Error(take t) => return take t,
     }
@@ -1017,7 +1134,7 @@ pub fn departures(
     limit: u64,
     hold: u64,
 ) -> Option[u64] {
-    let Ok(take start) = dial(r, condition, true, detour, seed, limit) else {
+    let Ok(take start) = dial(r, condition, true, V4Only, V4Only, detour, seed, limit) else {
         return None
     }
     let mut lab = take start
@@ -1049,15 +1166,20 @@ pub fn departures(
     Some(count)
 }
 
-fn leave_direct(mut s: Side, peer: Addr, now: u64) {
-    let p = option.unwrap(direct_path(s, peer))
-    result.unwrap(quic.close_path(mut s.peer.ep, s.peer.handle, p.id, 0, now))
+fn leave_direct(mut s: Side, now: u64) {
+    for p in quic.paths(s.peer.ep, s.peer.handle) {
+        if !relayed(p.peer) && !p.closing {
+            result.unwrap(quic.close_path(mut s.peer.ep, s.peer.handle, p.id, 0, now))
+        }
+    }
 }
 
 /// Times are nanoseconds after the switch. `selected` is when the side that stayed put
 /// first selects the new address.
 pub type Switch: key {
     side: String,
+    before: Uplink,
+    after: Uplink,
     noticed: bool,
     seed: u64,
     detour: u64,
@@ -1070,25 +1192,32 @@ pub type Switch: key {
     gaps: u64,
 }
 
+fn is_new(addr: Addr) -> bool {
+    list.contains([CLIENT_NEW, SERVER_NEW, CLIENT_NEW_V6, SERVER_NEW_V6], addr)
+}
+
 fn shown(d: path_driver.Driver) -> String {
     let Some(c) = path_driver.route(d) else {
         return "lost"
     }
     if c.addr == CLIENT || c.addr == SERVER {
         "relay"
-    } else if c.addr == CLIENT_NEW || c.addr == SERVER_NEW {
+    } else if is_new(c.addr) {
         "direct new address"
     } else {
         "direct old address"
     }
 }
 
-/// Reach a direct route on a clean link, move one side to a new address, then echo again.
+/// Reach a direct route on a clean link, move one side from one uplink to another, then echo
+/// again. The side that stays is dual-stack throughout.
 /// A device that sees its own address go closes the path it carried. Otherwise both ends
 /// have only the silence to go by.
 pub fn switched(
     r: Random,
     client: bool,
+    before: Uplink,
+    after: Uplink,
     noticed: bool,
     detour: u64,
     seed: u64,
@@ -1100,6 +1229,8 @@ pub fn switched(
         } else {
             "server"
         },
+        before,
+        after,
         noticed,
         seed,
         detour,
@@ -1112,7 +1243,12 @@ pub fn switched(
         gaps: 0,
     )
     let clean = Condition(label: "clean", rate: 100000000, rtt: 16, jitter: 0, loss: 0, burst: 5)
-    let mut lab = match dial(r, clean, client, detour, seed, limit) {
+    let (client_uplink, server_uplink) = if client {
+        (before, DualStack)
+    } else {
+        (DualStack, before)
+    }
+    let mut lab = match dial(r, clean, client, client_uplink, server_uplink, detour, seed, limit) {
         Ok(take l) => take l,
         Error(_) => return take out,
     }
@@ -1128,20 +1264,20 @@ pub fn switched(
     let rounds = lab.trial.rounds
     if noticed {
         if client {
-            leave_direct(mut lab.client, SERVER_ALT, at)
+            leave_direct(mut lab.client, at)
         } else {
-            leave_direct(mut lab.server, CLIENT_ALT, at)
+            leave_direct(mut lab.server, at)
         }
     }
     if client {
-        lab.net.client_local = CLIENT_NEW
+        lab.net.client_locals = addresses(after, CLIENT_NEW, CLIENT_NEW_V6)
         lab.renew = true
     } else {
-        let gone = multipath.RemoveAddress(seq_no: 0)
-        let _ = quic.send_nat_frame(mut lab.server.peer.ep, lab.server.peer.handle, gone)
-        lab.net.server_local = SERVER_NEW
-        lab.advert = 1
-        lab.advertised = false
+        for seq in 0u64 .. lab.next_advert {
+            list.push(mut lab.adverts, multipath.RemoveAddress(seq_no: seq))
+        }
+        lab.net.server_locals = addresses(after, SERVER_NEW, SERVER_NEW_V6)
+        advertise_locals(mut lab)
     }
     lab.round_at = 0
     lab.client.moved_at = None
@@ -1170,7 +1306,7 @@ pub fn switched(
             path_driver.route(lab.client.peer.driver)
         }
         if let Some(c) = observer {
-            if out.selected == None && (c.addr == CLIENT_NEW || c.addr == SERVER_NEW) {
+            if out.selected == None && is_new(c.addr) {
                 out.selected = Some(lab.now - at)
             }
         }
