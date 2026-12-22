@@ -498,6 +498,8 @@ pub fn dial(
     ) = begin_dial(r, SERVER, offer, offer, 1, now)
     let mut c = take dialer
     let mut s = take listener
+    result.unwrap(quic.set_keep_alive(mut c, Some(5 * SECOND)))
+    result.unwrap(quic.set_keep_alive(mut s, Some(5 * SECOND)))
     let mut ce: List[quic.Event] = list.new()
     let mut se: List[quic.Event] = list.new()
     let mut last = now
@@ -573,11 +575,23 @@ pub fn dial(
     ))
 }
 
+fn on_direct(s: Side) -> bool {
+    match path_driver.route(s.peer.driver) {
+        Some(c) => c.carrier == Direct,
+        None => false,
+    }
+}
+
 fn observe(mut s: Side, now: u64) {
     match path_driver.take_observations(mut s.peer.driver, mut s.peer.ep, now, now) {
         Ok(report) => {
             if report.moved != None {
-                s.moved_at = Some(now)
+                s.moved_at = if on_direct(s) {
+                    Some(now)
+                } else {
+                    None
+                }
+                s.exhausted_at = None
                 s.alternative = None
                 s.watched = false
             }
@@ -993,10 +1007,58 @@ pub fn degraded(
     take t
 }
 
+/// Reach a direct route on both sides, keep writing for `hold`, and count how often either
+/// side leaves it. None when no direct route formed or the connection ended.
+pub fn departures(
+    r: Random,
+    condition: Condition,
+    detour: u64,
+    seed: u64,
+    limit: u64,
+    hold: u64,
+) -> Option[u64] {
+    let Ok(take start) = dial(r, condition, true, detour, seed, limit) else {
+        return None
+    }
+    let mut lab = take start
+    let mut end = lab.began + limit
+    while lab.now < end && !(on_direct(lab.client) && on_direct(lab.server)) {
+        advance_lab(mut lab)
+    }
+    if lab.now >= end {
+        return None
+    }
+    end = lab.now + hold
+    let mut count = 0u64
+    let mut client = true
+    let mut server = true
+    while lab.now < end {
+        advance_lab(mut lab)
+        if closed(lab.client) || closed(lab.server) {
+            return None
+        }
+        if client && !on_direct(lab.client) {
+            count += 1
+        }
+        if server && !on_direct(lab.server) {
+            count += 1
+        }
+        client = on_direct(lab.client)
+        server = on_direct(lab.server)
+    }
+    Some(count)
+}
+
+fn leave_direct(mut s: Side, peer: Addr, now: u64) {
+    let p = option.unwrap(direct_path(s, peer))
+    result.unwrap(quic.close_path(mut s.peer.ep, s.peer.handle, p.id, 0, now))
+}
+
 /// Times are nanoseconds after the switch. `selected` is when the side that stayed put
 /// first selects the new address.
 pub type Switch: key {
     side: String,
+    noticed: bool,
     seed: u64,
     detour: u64,
     outcome: String,
@@ -1022,13 +1084,23 @@ fn shown(d: path_driver.Driver) -> String {
 }
 
 /// Reach a direct route on a clean link, move one side to a new address, then echo again.
-pub fn switched(r: Random, client: bool, detour: u64, seed: u64, limit: u64) -> Switch {
+/// A device that sees its own address go closes the path it carried. Otherwise both ends
+/// have only the silence to go by.
+pub fn switched(
+    r: Random,
+    client: bool,
+    noticed: bool,
+    detour: u64,
+    seed: u64,
+    limit: u64,
+) -> Switch {
     let mut out = Switch(
         side: if client {
             "client"
         } else {
             "server"
         },
+        noticed,
         seed,
         detour,
         outcome: "no direct route before the switch",
@@ -1054,6 +1126,13 @@ pub fn switched(r: Random, client: bool, detour: u64, seed: u64, limit: u64) -> 
     }
     let at = lab.now
     let rounds = lab.trial.rounds
+    if noticed {
+        if client {
+            leave_direct(mut lab.client, SERVER_ALT, at)
+        } else {
+            leave_direct(mut lab.server, CLIENT_ALT, at)
+        }
+    }
     if client {
         lab.net.client_local = CLIENT_NEW
         lab.renew = true
@@ -1066,9 +1145,7 @@ pub fn switched(r: Random, client: bool, detour: u64, seed: u64, limit: u64) -> 
     }
     lab.round_at = 0
     lab.client.moved_at = None
-    lab.client.exhausted_at = None
     lab.server.moved_at = None
-    lab.server.exhausted_at = None
     lab.trial.ping = None
     lab.trial.pinged = None
     lab.ping = None

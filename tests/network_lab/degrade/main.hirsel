@@ -70,6 +70,7 @@ fn switch_row(t: network_lab.Switch) -> String {
         mut b,
         "row", "lab-baseline/hirsel-network-lab/switch-uplink-\(t.side)-v4-to-v4",
     )
+    std.json.builder_field_bool(mut b, "noticed", t.noticed)
     std.json.builder_field_bool(mut b, "carrier_ordered", false)
     std.json.builder_field_u64(mut b, "seed", t.seed)
     std.json.builder_field_bool(mut b, "required", true)
@@ -109,11 +110,12 @@ pub fn main(a: Args, r: Random, out: Stdout) -> Result[(), Exit] waits {
             }
         }
     }
-    for client in [true, false] {
+    for (client, noticed) in [(true, true), (false, true), (true, false), (false, false)] {
         for seed in first .. first + count {
             let t = network_lab.switched(
                 r,
                 client,
+                noticed,
                 detour * network_lab.MS,
                 seed,
                 30 * network_lab.SECOND,

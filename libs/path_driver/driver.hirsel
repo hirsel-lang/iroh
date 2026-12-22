@@ -100,6 +100,7 @@ pub opaque type Driver {
     selected_at: u64,
     samples: Option[Samples],
     monitoring: Monitoring,
+    moved: Option[Event],
     last_input: Option[(u64, u64)],
     lost: Option[Reason],
     staged: List[Staged],
@@ -196,6 +197,7 @@ pub fn bind(
                 selected_at: now,
                 samples: None,
                 monitoring: monitoring(),
+                moved: None,
                 last_input: None,
                 lost: None,
                 staged: list.new(),
@@ -438,6 +440,7 @@ fn consider(
         }
         d.monitoring = monitoring()
         d.samples = None
+        d.moved = None
         return Ok(Some(Moved(
             context: d.approval.context,
             conn_gen: d.generation,
@@ -446,6 +449,54 @@ fn consider(
         )))
     }
     Error(Unvalidated)
+}
+
+/// QUIC leaves a path that fell silent or that either end closed. Take up the route it
+/// chose. The deadline for progress starts again there, since data in flight moves with it.
+fn follow_route(mut d: Driver, ep: quic.Endpoint, now: u64) {
+    let mut watching = false
+    let mut route: Option[quic.PathState] = None
+    for p in quic.paths(ep, d.handle) {
+        if p.closing {
+            continue
+        }
+        if p.route {
+            route = Some(p)
+        }
+        if let Some(leg) = d.monitoring.alternative {
+            watching = watching || leg.id == p.id
+        }
+    }
+    if !watching && d.monitoring.alternative != None {
+        d.monitoring.alternative = None
+        d.monitoring.requested = false
+        d.samples = None
+    }
+    let Some(p) = route else {
+        return
+    }
+    if p.id == d.path {
+        return
+    }
+    let Some(c) = approved(d.approval, p.peer) else {
+        return
+    }
+    d.path = p.id
+    d.contact = c
+    d.path_gen = int.saturating_add(d.path_gen, 1)
+    d.selected_at = now
+    d.progress = now
+    d.metrics = ranked(c, paths.DEFAULT_INITIAL_RTT_NS, 0, 0)
+    d.monitoring = monitoring()
+    d.samples = None
+    changed(mut d, c, true)
+    d
+        .moved = Some(Moved(
+        context: d.approval.context,
+        conn_gen: d.generation,
+        path_id: d.path,
+        path_gen: d.path_gen,
+    ))
 }
 
 pub fn route(d: Driver) -> Option[TransportContact] {
@@ -636,6 +687,9 @@ pub fn receive(
                 d.lost = Some(ConnectionLost)
             }
         }
+    }
+    if d.lost == None {
+        follow_route(mut d, ep, boot)
     }
     Ok(())
 }

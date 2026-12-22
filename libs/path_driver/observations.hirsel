@@ -134,7 +134,8 @@ pub fn request_measurement(
 }
 
 /// A single settlement instant on one outbound leg. Only unique acknowledged
-/// STREAM bytes contribute to delivered. A profile probe has zero payload.
+/// STREAM bytes contribute to delivered. A profile probe has zero payload. An ACK for a
+/// packet older than the progress window counts in acked alone.
 /// sent_at and settled_at bound this group on the local monotonic clock.
 /// measured_at is its receipt on the boot clock. Overlapping groups are
 /// possible. These intervals are not an application throughput estimate.
@@ -170,6 +171,7 @@ fn settle_leg(
     boot: u64,
     mono: u64,
     min_mtu: u64,
+    window: u64,
     probe: bool,
 ) -> Result[Option[RouteInterval], Reason] {
     let mut first = mono
@@ -199,6 +201,9 @@ fn settle_leg(
                     return Error(Unvalidated)
                 }
                 acked += 1
+                if mono - p.sent_at >= window {
+                    continue
+                }
                 delivered = int.saturating_add(delivered, p.delivered)
                 if p.size >= min_mtu && (probe || p.delivered > 0) {
                     profile = true
@@ -285,16 +290,16 @@ fn apply_observations(
             || p.generation != generation
             || p.at != mono
             || d.last_input != Some((boot, mono))
-            || p.sent_at > mono
-            || mono - p.sent_at >= d.approval.progress_window {
+            || p.sent_at > mono {
             return Error(Stale)
         }
     }
     let mut primary: Option[RouteInterval] = None
     let mut alternative: Option[RouteInterval] = None
     let mtu: u64 = int.widen(d.approval.min_mtu)
+    let window = d.approval.progress_window
     if let Some(mut leg) = d.monitoring.primary {
-        primary = settle_leg(mut leg, packets, boot, mono, mtu, false)?
+        primary = settle_leg(mut leg, packets, boot, mono, mtu, window, false)?
     }
     if let Some(row) = primary {
         if !bound_path(ep, d, row, true) {
@@ -303,7 +308,7 @@ fn apply_observations(
         count += row.acked + row.lost
     }
     if let Some(mut leg) = d.monitoring.alternative {
-        alternative = settle_leg(mut leg, packets, boot, mono, mtu, true)?
+        alternative = settle_leg(mut leg, packets, boot, mono, mtu, window, true)?
     }
     if let Some(row) = alternative {
         if !d.monitoring.requested || row.acked + row.lost != 1 {
@@ -350,7 +355,8 @@ fn apply_observations(
 
 /// Drain immediately after receive (including Tick), with the same clock pair.
 /// Never assign the current boot time to an earlier ACK or carry an incomplete
-/// interval across a queue gap. Returned generations describe the sent packets.
+/// interval across a queue gap. Returned generations describe the sent packets. A route
+/// QUIC left by itself is reported once as moved, with no interval for either leg.
 pub fn take_observations(
     mut d: Driver,
     mut ep: quic.Endpoint,
@@ -361,6 +367,19 @@ pub fn take_observations(
     let Ok(take batch) = quic.take_path_observations(mut ep, d.handle) else {
         d.journal.gap = int.saturating_add(d.journal.gap, 1)
         return Error(Transport)
+    }
+    if let Some(event) = replace(mut d.moved, None) {
+        let quic.PathObservations(packets: take packets, ..) = take batch
+        d.journal.gap = int.saturating_add(d.journal.gap, 1)
+        return Ok(Observations(
+            context: d.approval.context,
+            conn_gen: d.generation,
+            path_gen: d.path_gen - 1,
+            primary: None,
+            alternative: None,
+            moved: Some(event),
+            packets: take packets,
+        ))
     }
     match apply_observations(mut d, mut ep, boot, mono, take batch) {
         Ok(take report) => Ok(take report),

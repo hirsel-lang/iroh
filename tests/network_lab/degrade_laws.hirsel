@@ -1,0 +1,39 @@
+const DETOUR: u64 = 20
+
+@test
+fn an_uplink_switch_keeps_the_connection(r: Random) {
+    for (client, noticed) in [(true, true), (false, true), (true, false), (false, false)] {
+        for seed in 1u64 .. 4 {
+            let t = network_lab.switched(
+                r,
+                client,
+                noticed,
+                DETOUR * network_lab.MS,
+                seed,
+                30 * network_lab.SECOND,
+            )
+            if t.outcome != "completed" {
+                fail("switch \(t.side) noticed=\(noticed) seed=\(seed): \(t.outcome)")
+            }
+        }
+    }
+}
+
+/// 2% loss in bursts of eight is ordinary for a phone, and no reason to leave a live path.
+@test
+fn ordinary_loss_does_not_move_a_direct_route(r: Random) {
+    let weak = network_lab.ladder()[2]
+    for seed in 1u64 .. 4 {
+        let moves = network_lab.departures(
+            r,
+            weak,
+            DETOUR * network_lab.MS,
+            seed,
+            40 * network_lab.SECOND,
+            120 * network_lab.SECOND,
+        )
+        if moves != Some(0) {
+            fail("seed \(seed) left its direct route")
+        }
+    }
+}

@@ -48,6 +48,7 @@ pkg_v1.Package(
             ("observed_laws.hirsel", "laws"),
             ("timing_laws.hirsel", "laws"),
             ("witness_laws.hirsel", "laws"),
+            ("degrade_laws.hirsel", "laws"),
         ],
         root_limit: Some(268435456),
         grants: [
