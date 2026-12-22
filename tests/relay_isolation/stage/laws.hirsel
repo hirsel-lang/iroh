@@ -5,7 +5,7 @@ fn verify(dest: Dir, role: String, log: String) waits {
         }
         assert(string.contains(
             log,
-            "tests/relay_isolation/direct/main.hirsel:3:19-28: unknown function",
+            "tests/relay_isolation/direct/main.hirsel:3:13-18: LANG-7 `relay`",
         ))
         assert(string.contains(log, "relay.canonical(\"https://example.invalid/\")"))
         return
