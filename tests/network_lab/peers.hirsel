@@ -627,9 +627,20 @@ pub fn sample(
     )
 }
 
+/// One full-size round trip takes a connection off a relay. Any other move needs three.
+pub fn promotion_samples(p: Peer) -> u64 {
+    if option.unwrap(path_driver.route(p.driver)).carrier == Direct {
+        3
+    } else {
+        1
+    }
+}
+
 pub fn promote_both(mut pair: Pair, id: u32, local: Addr, remote: Addr, generation: u64) {
     run_for(mut pair, 20 * MS)
-    for i in 0u64 .. 3 {
+    let samples = promotion_samples(pair.client)
+    assert(promotion_samples(pair.server) == samples)
+    for i in 0u64 .. samples {
         if i > 0 {
             run_for(mut pair, 500 * MS)
         }
@@ -637,7 +648,7 @@ pub fn promote_both(mut pair: Pair, id: u32, local: Addr, remote: Addr, generati
         assert(route(mut pair.net, false, local, 1200) == Some(remote))
         let sent = result.unwrap(sample(mut pair.client, id, pair.now, 1200))
         let back = result.unwrap(sample(mut pair.server, id, pair.now, 1200))
-        if i < 2 {
+        if i + 1 < samples {
             assert(sent == None && back == None)
         } else {
             assert(

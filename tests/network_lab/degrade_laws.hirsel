@@ -1,19 +1,55 @@
-const DETOUR: u64 = 20
+/// The relay's extra one-way delay: none, and enough that a direct route is also faster.
+fn detours() -> List[u64] {
+    [0, 20 * network_lab.MS]
+}
 
 @test
 fn an_uplink_switch_keeps_the_connection(r: Random) {
-    for (client, noticed) in [(true, true), (false, true), (true, false), (false, false)] {
-        for seed in 1u64 .. 4 {
-            let t = network_lab.switched(
-                r,
-                client,
-                noticed,
-                DETOUR * network_lab.MS,
-                seed,
-                30 * network_lab.SECOND,
-            )
-            if t.outcome != "completed" {
-                fail("switch \(t.side) noticed=\(noticed) seed=\(seed): \(t.outcome)")
+    for detour in detours() {
+        for (client, noticed) in [(true, true), (false, true), (true, false), (false, false)] {
+            for seed in 1u64 .. 4 {
+                let t = network_lab.switched(
+                    r,
+                    client,
+                    noticed,
+                    detour,
+                    seed,
+                    30 * network_lab.SECOND,
+                )
+                if t.outcome != "completed" {
+                    fail("\(detour) \(t.side) noticed=\(noticed) seed=\(seed): \(t.outcome)")
+                }
+            }
+        }
+    }
+}
+
+/// The conditions upstream requires, on either side. very-bad-cellular still ends in an idle
+/// timeout on some seeds, so it stays in the table that `degrade` prints.
+@test
+fn a_degraded_network_reaches_a_direct_route(r: Random) {
+    let ladder = network_lab.ladder()
+    for i in 0u64 .. list.len(ladder) {
+        let c = ladder[i]
+        match c.label {
+            "very-bad-cellular" | "barely-usable" | "absurd" => continue,
+            _ => {},
+        }
+        for detour in detours() {
+            for client in [true, false] {
+                for seed in 1u64 .. 4 {
+                    let t = network_lab.degraded(
+                        r,
+                        c,
+                        client,
+                        detour,
+                        seed,
+                        (20 + 10 * i) * network_lab.SECOND,
+                    )
+                    if t.outcome != "completed" || t.ping_route != "direct" {
+                        fail("\(c.label) \(detour) \(client) seed=\(seed): \(t.outcome)")
+                    }
+                }
             }
         }
     }
@@ -23,17 +59,19 @@ fn an_uplink_switch_keeps_the_connection(r: Random) {
 @test
 fn ordinary_loss_does_not_move_a_direct_route(r: Random) {
     let weak = network_lab.ladder()[2]
-    for seed in 1u64 .. 4 {
-        let moves = network_lab.departures(
-            r,
-            weak,
-            DETOUR * network_lab.MS,
-            seed,
-            40 * network_lab.SECOND,
-            120 * network_lab.SECOND,
-        )
-        if moves != Some(0) {
-            fail("seed \(seed) left its direct route")
+    for detour in detours() {
+        for seed in 1u64 .. 4 {
+            let moves = network_lab.departures(
+                r,
+                weak,
+                detour,
+                seed,
+                40 * network_lab.SECOND,
+                120 * network_lab.SECOND,
+            )
+            if moves != Some(0) {
+                fail("detour \(detour) seed \(seed) left its direct route")
+            }
         }
     }
 }

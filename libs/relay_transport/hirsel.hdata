@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/relay_transport",
-    version: "1.0.9",
+    version: "1.0.10",
     min_hirsel: "0.6.0",
     description: Some("Carries an iroh endpoint's QUIC datagrams over one authenticated iroh-relay-v3 login, beside or instead of UDP."),
     topics: Some(["iroh", "relay", "quic", "networking"]),
@@ -17,8 +17,8 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/quic",
                 major: 1,
-                root: "sha256:a2abeb7c77972d95352d3e26c250f5c8da160a6b81e161b19ac6537398916487",
-                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "4f2174853b183286a58f8332c2a0f909bb091639", reference: None, dir: None),
+                root: "sha256:c3410fdcd7912c44c0437de1397bd93ed93bc482d7a5e44d79e2b2ab3fcb8485",
+                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "29b73cf6232b2f78ee8e78faa38194e1d1174f38", reference: None, dir: None),
                 authority: [Net, Clock, Random, Secret],
             ),
         ),

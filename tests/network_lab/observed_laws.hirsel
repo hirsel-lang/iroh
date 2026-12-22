@@ -438,18 +438,9 @@ fn observed_probes_never_extend_delivery(r: Random) {
     ) else {
         fail("unfunded measurement credited")
     }
+    // Everything sent was acknowledged, so the quiet route still takes a write.
     pair.now = base + 15 * network_lab.SECOND
-    let Error(
-        NoProgress,
-    ) = path_driver.write(
-        mut pair.client.driver,
-        mut pair.client.ep,
-        pair.now,
-        pair.stream,
-        b"late",
-    ) else {
-        fail("probe kept a stalled route alive")
-    }
+    network_lab.enqueue(mut pair, b"late")
 }
 
 @test
@@ -462,6 +453,10 @@ fn observed_promotion_preserves_original_deadline(r: Random) {
     watch_route(mut pair, id)
     let _ = delivered_interval(mut pair, 1, 0, 1, 71, 9 * network_lab.MS)
     let base = pair.now
+    // The first path goes dark with data on it.
+    pair.net.main_direct = false
+    network_lab.inject(mut pair.net, Restart)
+    network_lab.enqueue(mut pair, block(72))
     for i in 1u64 .. 4 {
         pair.now = base + i * 500 * network_lab.MS
         let report = measure_route(mut pair, mut allowance, id, 6 * network_lab.MS)

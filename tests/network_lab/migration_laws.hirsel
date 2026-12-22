@@ -1,6 +1,7 @@
 fn promote(mut pair: network_lab.Pair, path: u32, target: Addr) {
     network_lab.run_for(mut pair, 20 * network_lab.MS)
-    for i in 0u64 .. 3 {
+    let samples = network_lab.promotion_samples(pair.client)
+    for i in 0u64 .. samples {
         if i > 0 {
             network_lab.run_for(mut pair, network_lab.SECOND / 2)
         }
@@ -8,12 +9,8 @@ fn promote(mut pair: network_lab.Pair, path: u32, target: Addr) {
             fail("missing probe payload")
         }
         let moved = result.unwrap(network_lab.sample(mut pair.client, path, pair.now, 1200))
-        if i < 2 {
-            assert(moved == None)
-        } else {
-            assert(moved != None)
-        }
-        if i == 0 {
+        assert((moved == None) == (i + 1 < samples))
+        if i == 0 && moved == None {
             let Error(Stale) = network_lab.sample(mut pair.client, path, pair.now, 1200) else {
                 fail("repeated interval")
             }
@@ -1211,4 +1208,18 @@ fn migration_reply_loss_after_request_read(r: Random) {
     assert(quic.received(pair.server.ep, pair.server.handle, pair.stream) == 8192)
     assert(quic.received(pair.client.ep, pair.client.handle, pair.stream) == 8192)
     network_lab.check_session(pair)
+}
+
+/// Small messages never count as profile delivery, so only their acknowledgement shows that
+/// the route owes nothing when the quiet starts.
+@test
+fn an_idle_route_takes_its_next_write(r: Random) {
+    for direct in [false, true] {
+        let mut pair = network_lab.connect(r, network_lab.router(1430, false, direct), true)
+        network_lab.echo(mut pair, b"small")
+        network_lab.run_for(mut pair, 16 * network_lab.SECOND)
+        assert(pair.net.drops == 0)
+        network_lab.echo(mut pair, b"small")
+        network_lab.check_session(pair)
+    }
 }

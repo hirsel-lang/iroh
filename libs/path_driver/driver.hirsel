@@ -96,6 +96,7 @@ pub opaque type Driver {
     metrics: paths.SelectionCandidate,
     last: u64,
     progress: u64,
+    idle_at: u64,
     progress_gen: u64,
     selected_at: u64,
     samples: Option[Samples],
@@ -194,6 +195,7 @@ pub fn bind(
                 metrics: ranked(contact, paths.DEFAULT_INITIAL_RTT_NS, 0, 0),
                 last: now,
                 progress: now,
+                idle_at: now,
                 progress_gen: 1,
                 selected_at: now,
                 samples: None,
@@ -394,7 +396,7 @@ fn consider(
         || sample.loss_rate_ppm > paths.LOSS_PPM_SCALE {
         return Error(Stale)
     }
-    let expired = now - d.progress >= d.approval.progress_window
+    let expired = now >= delivery_deadline(d)
     for p in quic.paths(ep, d.handle) {
         if p.id != sample.path_id || p.closing || !p.validated {
             continue
@@ -523,6 +525,13 @@ pub fn route(d: Driver) -> Option[TransportContact] {
     Some(d.contact)
 }
 
+/// Silence counts against a route only while the peer owes an acknowledgement.
+fn delivery_deadline(d: Driver) -> u64 {
+    int.saturating_add(order.max(d.progress, d.idle_at), d.approval.progress_window)
+}
+
+/// Refuse with NoProgress when earlier data has waited a whole progress window without a
+/// full-size delivery. A write on an idle connection starts a new window.
 pub fn write(
     mut d: Driver,
     mut ep: quic.Endpoint,
@@ -531,7 +540,10 @@ pub fn write(
     data: Bytes,
 ) -> Result[u64, Reason] {
     current(mut d, mut ep, now)?
-    if now - d.progress >= d.approval.progress_window {
+    if !quic.unacknowledged(ep, d.handle) {
+        d.idle_at = now
+    }
+    if now >= delivery_deadline(d) {
         return Error(NoProgress)
     }
     Ok(quic.write(mut ep, d.handle, stream, data, false) ?=> |_| Transport)
@@ -629,10 +641,11 @@ pub fn poll(mut d: Driver, mut ep: quic.Endpoint, boot: u64, mono: u64) -> Resul
         data: take data,
         packets: take packets,
         next_mono,
-        next_boot: order.min(
-            d.approval.expires,
-            int.saturating_add(d.progress, d.approval.progress_window),
-        ),
+        next_boot: if quic.unacknowledged(ep, d.handle) {
+            order.min(d.approval.expires, delivery_deadline(d))
+        } else {
+            d.approval.expires
+        },
     ))
 }
 
