@@ -183,7 +183,7 @@ fn access(
         detour,
         up: Leg(rng: std.rand.new(seed, 1), bad: false, finish: 0),
         down: Leg(rng: std.rand.new(seed, 2), bad: false, finish: 0),
-        session: session(!local, condition.rtt * MS, SECOND),
+        session: session(!local, condition.rtt * MS, SECOND, seed),
         parcels: list.new(),
         serial: 0,
         client_locals: addresses(client, CLIENT_ALT, CLIENT_ALT_V6),

@@ -484,6 +484,16 @@ pub fn close(mut e: Endpoint, c: quic.ConnectionHandle, code: u64) {
     }
 }
 
+/// Whether the end that dialed may dial again after this end of a connection. The others are
+/// decisions, which a repeat would only meet again. The new connection has new streams, and
+/// only the application knows which of its data is safe to send twice.
+pub fn may_redial(why: quic.CloseReason) -> bool noalloc {
+    match why {
+        Idle | Reset => true,
+        Application(..) | Transport(..) | Refused(_) => false,
+    }
+}
+
 // In-memory datagram driving for simulations and relays. The caller moves the bytes:
 // `transmit` stages a batch, `committed` reports how many of its datagrams left in order,
 // `deliver` hands one received datagram in and `tick` runs due timers.

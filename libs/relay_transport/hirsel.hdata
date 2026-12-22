@@ -9,6 +9,7 @@ pkg_v1.Package(
         ("route.hirsel", "relay_transport"),
         ("transport.hirsel", "relay_transport"),
         ("drive.hirsel", "relay_transport"),
+        ("redial.hirsel", "relay_transport"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
@@ -74,6 +75,7 @@ pkg_v1.Package(
         sources: [
             ("fixture.hirsel", "laws"),
             ("route_laws.hirsel", "relay_transport"),
+            ("redial_laws.hirsel", "relay_transport"),
             ("relay_laws.hirsel", "laws"),
             ("partial_laws.hirsel", "laws"),
             ("pressure_laws.hirsel", "laws"),

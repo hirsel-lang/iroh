@@ -4,6 +4,9 @@
 type Session {
     epoch: u64,
     state: SessionState,
+    redialer: relay_transport.Redialer,
+    /// Why the device gave the session up.
+    why: Option[relay_transport.Fault],
     /// The device's address went, so nothing on this connection arrives any more.
     severed: bool,
     up: Flow,
@@ -19,6 +22,7 @@ type Session {
 type SessionState: key =
 /// Dial at this time, or only when told to.
     Down(Option[u64])
+    /// Give the dial up at this time.
     | Dialing(u64)
     | Up
 
@@ -80,10 +84,6 @@ const PONG_TRIPS: u64 = 5
 
 const WRITE_WITHIN: u64 = 5 * SECOND
 
-const DIAL_WITHIN: u64 = 10 * SECOND
-
-const REDIAL_AFTER: u64 = SECOND
-
 /// TCP, TLS, WebSocket and relay headers beyond the UDP ones that every parcel is charged.
 const CARRIER_OVERHEAD: u64 = 88
 
@@ -118,7 +118,9 @@ fn flow(rtt: u64) -> Flow {
 }
 
 /// A session that is up, with its round trip known from the login, or one never dialled.
-fn session(internet: bool, rtt: u64, now: u64) -> Session {
+fn session(internet: bool, rtt: u64, now: u64, seed: u64) -> Session {
+    let mut redialer = relay_transport.redialer(provide.random(seed))
+    let _ = relay_transport.redial_after(mut redialer, None, None, now)
     Session(
         epoch: 0,
         state: if internet {
@@ -126,6 +128,8 @@ fn session(internet: bool, rtt: u64, now: u64) -> Session {
         } else {
             Down(None)
         },
+        redialer: take redialer,
+        why: None,
         severed: false,
         up: flow(rtt),
         down: flow(rtt),
@@ -488,12 +492,26 @@ fn control(net: Access, body: Body) -> Parcel {
     )
 }
 
-/// The device opens a fresh connection to the relay, which replaces the one before.
-fn redial(mut net: Access, now: u64) {
+/// Do what the redialer asks.
+fn follow(mut net: Access, now: u64) {
     if !net.internet {
         net.session.state = Down(None)
         return
     }
+    match relay_transport.redial_after(mut net.session.redialer, net.session.why, None, now) {
+        Attached | Dialing => {},
+        Wait(until) => {
+            net.session.state = Down(Some(until))
+        },
+        Dial(deadline) => login(mut net, now, deadline),
+        Halted(_) => {
+            net.session.state = Down(None)
+        },
+    }
+}
+
+/// The device opens a fresh connection to the relay, which replaces the one before.
+fn login(mut net: Access, now: u64, deadline: u64) {
     net.session.epoch += 1
     net.session.severed = false
     net.session.up = flow(0)
@@ -502,9 +520,15 @@ fn redial(mut net: Access, now: u64) {
     net.session.unheard = None
     net.session.round_trip = None
     net.session.full = None
-    net.session.state = Dialing(now)
+    net.session.state = Dialing(deadline)
     let hello = control(net, Hello(0))
     offer_segment(mut net, true, now, take hello)
+}
+
+/// The device saw its network change.
+fn redial(mut net: Access, now: u64) {
+    relay_transport.network_changed(mut net.session.redialer, now)
+    follow(mut net, now)
 }
 
 /// The device's address changed. It dials at once if it noticed, or else finds out from an
@@ -531,7 +555,7 @@ fn pong_due(s: Session, at: u64) -> u64 {
 fn session_alarm(net: Access) -> Option[(u64, Option[(bool, Alarm)])] {
     let own = match net.session.state {
         Down(at) => at,
-        Dialing(since) => Some(since + DIAL_WITHIN),
+        Dialing(deadline) => Some(deadline),
         Up => earliest(
             match net.session.ping {
                 Some(at) => Some(pong_due(net.session, at)),
@@ -582,9 +606,10 @@ fn session_alarm(net: Access) -> Option[(u64, Option[(bool, Alarm)])] {
     best
 }
 
-fn fault(mut net: Access, now: u64) {
+fn fault(mut net: Access, now: u64, take why: relay_transport.Fault) {
     net.relay_faults += 1
-    redial(mut net, now)
+    net.session.why = Some(take why)
+    follow(mut net, now)
 }
 
 fn overdue(since: Option[u64], within: u64, now: u64) -> bool {
@@ -609,17 +634,20 @@ fn ring(mut net: Access, now: u64, what: Option[(bool, Alarm)]) {
         return
     }
     match net.session.state {
-        Down(_) => redial(mut net, now),
+        Down(_) => follow(mut net, now),
         Dialing(_) => {
-            net.session.state = Down(Some(now + REDIAL_AFTER))
+            relay_transport.redial_failed(mut net.session.redialer, Socket(Network(TimedOut)), now)
+            follow(mut net, now)
         },
         Up => {
             let unanswered = match net.session.ping {
                 Some(at) => now >= pong_due(net.session, at),
                 None => false,
             }
-            if unanswered || overdue(net.session.full, WRITE_WITHIN, now) {
-                fault(mut net, now)
+            if unanswered {
+                fault(mut net, now, Unanswered)
+            } else if overdue(net.session.full, WRITE_WITHIN, now) {
+                fault(mut net, now, Socket(Network(TimedOut)))
             } else {
                 net.session.ping = Some(now)
                 let ping = control(net, Ping)
@@ -707,6 +735,8 @@ fn handed(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
         Hello(n) => {
             if n == LAST_HELLO {
                 net.session.state = Up
+                net.session.why = None
+                relay_transport.redialed(mut net.session.redialer, now)
             } else {
                 let next = control(net, Hello(n + 1))
                 offer_segment(mut net, !outbound, now, take next)

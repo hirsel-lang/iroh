@@ -1,0 +1,192 @@
+// When to log in to the relay again. This is state only: the caller dials, and reports how
+// each dial went. The session in use stays attached until `reattach` replaces it.
+
+const DIAL_MS: u64 = 10000
+
+const FIRST_MS: u64 = 250
+
+const MOST_MS: u64 = 16000
+
+/// A session that ends sooner than this after its login does not start the waits over.
+/// Otherwise a relay that drops each session early would be dialed without pause.
+const SETTLED_MS: u64 = 16000
+
+/// Why no further dial is made.
+pub type Halt =
+/// The application closed the session.
+    Detached
+    /// Another device logged in with this key. Dialing again would evict it in turn.
+    | Displaced
+    /// The relay or its URL refused the login in a way that repeating it cannot change.
+    | Refused(relay.Error)
+
+pub type Redial =
+/// The session is up.
+    Attached
+    /// A dial is out. Report it with `reattach` and `redialed`, or with `redial_failed`.
+    | Dialing
+    /// Nothing to do before this time.
+    | Wait(until: u64)
+    /// Start `relay.connect` now with this deadline. It replaces any dial still out: cancel
+    /// that one and do not report it.
+    | Dial(deadline: u64)
+    | Halted(Halt)
+
+type Phase = Attached | Due | Waiting(u64) | Out | Halted(Halt)
+
+pub opaque type Redialer {
+    rng: std.rand.Pcg,
+    backoff: std.retry.State,
+    phase: Phase,
+    /// Whether a session is in use, and its login as far as this has been told.
+    live: bool,
+    since: Option[u64],
+    /// The least wait the relay asked for in its restart notice, and when that lapses.
+    asked: Option[(u64, u64)]
+}
+
+fn waits() -> std.retry.State {
+    result
+        .unwrap(std
+        .retry
+        .new(std.retry.Policy(
+        max_attempts: MAX_U64,
+        base_delay_ms: FIRST_MS,
+        max_delay_ms: MOST_MS,
+        multiplier_num: 2,
+        multiplier_den: 1,
+        jitter: Equal,
+    )))
+}
+
+/// Redials for a transport that was just attached.
+pub fn redialer(r: Random) -> Redialer {
+    let mut seed: Bytes = list.with_capacity(16)
+    host.random(r, mut seed)
+    Redialer(
+        rng: std.rand.new(list.word_be(seed, 0), list.word_be(seed, 8)),
+        backoff: waits(),
+        phase: Attached,
+        live: true,
+        since: None,
+        asked: None,
+    )
+}
+
+/// What to do now. Call it after each drive.
+pub fn redial(mut r: Redialer, t: Transport, now: u64) -> Redial {
+    redial_after(mut r, t.fault, t.restart, now)
+}
+
+/// As `redial`, for a session held elsewhere that ended with `why` and last sent `notice`.
+pub fn redial_after(
+    mut r: Redialer,
+    why: Option[Fault],
+    notice: Option[Restart],
+    now: u64,
+) -> Redial {
+    match why {
+        Some(Detached) => {
+            r.live = false
+            r.phase = Halted(Detached)
+        },
+        Some(f) if r.live => ended(mut r, f, notice, now),
+        None if r.live && r.since == None => {
+            r.since = Some(now)
+        },
+        _ => {},
+    }
+    let due = match r.phase {
+        Attached => return Attached,
+        Out => return Dialing,
+        Halted(why) => return Halted(clone(why)),
+        Due => now,
+        Waiting(until) => until,
+    }
+    if now < due {
+        return Wait(until: due)
+    }
+    r.phase = Out
+    Dial(deadline: now + DIAL_MS * MS)
+}
+
+/// `reattach` accepted the dial's login.
+pub fn redialed(mut r: Redialer, now: u64) {
+    r.phase = Attached
+    r.live = true
+    r.since = Some(now)
+    r.asked = None
+}
+
+/// The dial failed with `e`.
+pub fn redial_failed(mut r: Redialer, take e: relay.Error, now: u64) {
+    let Out = r.phase else {
+        return
+    }
+    let last = match e {
+        BadUrl | Plaintext | Signing | NoCommonVersion | BadVersion | AuthDenied(_) => true,
+        Socket(_) | UnexpectedFrame(_) | Malformed(_) | TextMessage | PeerClosed(_) => false,
+    }
+    r.phase = if last {
+        Halted(Refused(take e))
+    } else {
+        Waiting(later_dial(mut r, now, false))
+    }
+}
+
+/// The application saw its addresses change. Dials at once, even with a dial out or after a
+/// halt, unless the application closed the session.
+pub fn network_changed(mut r: Redialer, now: u64) {
+    if let Halted(Detached) = r.phase {
+        return
+    }
+    let _ = settled(mut r, now)
+    r.phase = Due
+}
+
+/// Whether the session in use has lasted. The waits then start over.
+fn settled(mut r: Redialer, now: u64) -> bool {
+    let lasted = match r.since {
+        Some(at) => r.live && now >= at + SETTLED_MS * MS,
+        None => false,
+    }
+    if lasted {
+        r.backoff = waits()
+    }
+    lasted
+}
+
+fn ended(mut r: Redialer, why: Fault, notice: Option[Restart], now: u64) {
+    let lasted = settled(mut r, now)
+    r.live = false
+    r.since = None
+    if let Some(n) = notice {
+        r.asked = Some((int.widen(n.reconnect_in_ms), now + int.widen(n.try_for_ms) * MS))
+    }
+    let (attached, waiting) = match r.phase {
+        Attached => (true, false),
+        Waiting(_) => (false, true),
+        // Our own newer login ends the older session, so its Displaced says nothing.
+        Due | Out | Halted(_) => return,
+    }
+    if let Displaced = why {
+        r.phase = Halted(Displaced)
+    } else if attached || waiting && lasted {
+        r.phase = Waiting(later_dial(mut r, now, lasted))
+    }
+}
+
+/// When to dial next: `at_once`, or after the next wait, but no sooner than the relay asked.
+fn later_dial(mut r: Redialer, now: u64, at_once: bool) -> u64 {
+    let mut ms = if at_once {
+        0
+    } else {
+        option.unwrap_or(std.retry.next_delay_ms(mut r.backoff, mut r.rng, None), MOST_MS)
+    }
+    if let Some((least, lapses)) = r.asked {
+        if now <= lapses {
+            ms = order.max(ms, least + std.rand.below(mut r.rng, FIRST_MS + 1))
+        }
+    }
+    now + ms * MS
+}

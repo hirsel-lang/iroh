@@ -232,6 +232,7 @@ jobs:
         hirsel.ai/relay_transport@1/laws/wire_survives_loss_on_approved_paths
         hirsel.ai/relay_transport@1/laws/write_wait_is_shared_by_successive_writes
         hirsel.ai/relay_transport@1/relay_transport/only_issued_addresses_route
+        hirsel.ai/relay_transport@1/relay_transport/redials_follow_how_the_last_session_and_dial_ended
         hirsel.ai/relay_transport@1/relay_transport/reused_slots_never_route_stale_addresses
         hirsel.ai/relay_wire@1/laws/batch_datagrams
         hirsel.ai/relay_wire@1/laws/client_batch_fills_to_the_limit

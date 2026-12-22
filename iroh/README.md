@@ -12,6 +12,10 @@ Keep driving both endpoints while the application is idle. New connections reque
 
 Call `keep_alive(mut e, None)` before dialing or accepting to disable keep-alive for future connections. To choose another interval, pass `Some(ns)` with a positive number of nanoseconds. Existing connections keep their original setting. See [the idle and loss cases](echo_laws.hirsel).
 
+## When a connection ends
+
+A lost path or relay session does not end a connection. It lasts up to `max_idle_ms` without any path. After `Closed`, `may_redial` says whether dialing again can help: only after `Idle` and `Reset`. Only the side that dialed should dial again, and it should space its attempts, for example with `std.retry` from 250 ms doubling to 16 s with jitter. The new connection has new streams. This package never reopens streams or sends application data again, because only the application knows what is safe to repeat.
+
 ## Multipath
 
 Endpoints start single-path. `set_multipath(mut e, max_paths)` offers draft-ietf-quic-multipath on connections dialed or accepted afterwards, with at most `max_paths` paths, path 0 included. A connection runs multipath only when both ends offered it; `multipath_negotiated` reports which. The endpoint never picks an address by itself. The dialer calls `open_path` with an explicit address once its handshake is confirmed, and the path carries stream data only after it validates and `select_route` names it. Each end selects its own route. `close_path` abandons a path and moves its unacknowledged data, and the route when it was there, to another open path. Path 0 closes like any other once another path has validated. The last usable path cannot be closed. Refusals arrive as `Quic(Path(..))`.
