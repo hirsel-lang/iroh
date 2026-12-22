@@ -53,7 +53,7 @@ pub type Drop: key =
     /// Bound for a direct address in a drive without a UDP socket.
     | NoUdp
     /// Bound for a direct address the UDP socket cannot send to: unreachable, not permitted
-    /// or of the other address family.
+    /// or of the other address family. Or too large for the interface.
     | Unsendable
     /// Relayed from a peer that has no route and no inbound grant.
     | Unbound

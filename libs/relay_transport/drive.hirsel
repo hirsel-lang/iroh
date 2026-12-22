@@ -97,9 +97,9 @@ pub fn drive(
 /// posted and later drives finish it beside the socket; until then relay-bound datagrams are
 /// counted as `relay_down`, and once it is `write_ms` old the relay faults. Appends admitted
 /// events only. A relay fault fails the drive it happens in once; later drives carry on over
-/// UDP and hold relay-bound datagrams for up to 3 s. A datagram whose address the socket cannot
-/// send to is dropped, counted as `Unsendable` and left to QUIC's loss recovery. Any other
-/// socket error fails the drive with `Net`.
+/// UDP and hold relay-bound datagrams for up to 3 s. A datagram the socket cannot send to its
+/// address, or that is too large for the interface, is dropped, counted as `Unsendable` and
+/// left to QUIC's loss recovery. Any other socket error fails the drive with `Net`.
 pub fn drive_udp(
     mut t: Transport,
     mut e: iroh.Endpoint,
@@ -527,17 +527,17 @@ fn settle(mut t: Transport, clock: Clock, until: u64) -> bool waits {
 
 const EPERM: u32 = 1
 
-/// Whether a send failed because of where the datagram was going. A Linux firewall that drops
-/// it answers EPERM.
-fn refuses_address(err: NetError) -> bool noalloc {
+/// Whether a send failed because of the datagram, not the socket: where it was going, or its
+/// size on this interface. A Linux firewall that drops it answers EPERM.
+fn refuses_datagram(err: NetError) -> bool noalloc {
     match err {
-        Denied | Unreachable => true,
+        Denied | Unreachable | Oversize(max: 0) => true,
         Other(code) => code == EPERM,
         _ => false,
     }
 }
 
-/// Hand `t.udp` to the socket. Returns the datagrams gone, sent or dropped for their address,
+/// Hand `t.udp` to the socket. Returns the datagrams gone, sent or dropped as unsendable,
 /// and why it stopped short.
 fn flush_udp(
     mut t: Transport,
@@ -553,7 +553,7 @@ fn flush_udp(
         },
         Error(TimedOut) => return (0, None),
         Error(err) => {
-            if !refuses_address(err) {
+            if !refuses_datagram(err) {
                 return (0, Some(err))
             }
         },
@@ -561,7 +561,7 @@ fn flush_udp(
     if gone == all {
         return (gone, None)
     }
-    // One bad address can refuse the whole list, or end it early without a reason. Only a
+    // One bad datagram can refuse the whole list, or end it early without a reason. Only a
     // send of its own tells which datagram it was.
     let mut one: List[UdpTx] = list.with_capacity(1)
     while gone < all {
@@ -571,7 +571,7 @@ fn flush_udp(
             Ok(_) => {},
             Error(TimedOut) => return (gone, None),
             Error(err) => {
-                if !refuses_address(err) {
+                if !refuses_datagram(err) {
                     return (gone, Some(err))
                 }
                 t.counts.unsendable += 1

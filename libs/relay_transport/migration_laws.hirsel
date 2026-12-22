@@ -14,6 +14,9 @@ const PATHS: u32 = 4
 /// How far past its start each combined drive may wait for input.
 const SLACK: u64 = MS / 2
 
+/// The UDP payload an IPv4 interface with an MTU of 1,000 bytes takes.
+const TINY: u64 = 972
+
 /// Receive buffer room for one tap read: 64 slots of a whole datagram.
 const TAP_ROOM: u64 = 131072
 
@@ -662,6 +665,61 @@ fn one_stream_moves_between_relay_and_direct_paths(
             && seen[1].forwarded <= seen[1].datagrams
             && seen[1].datagrams <= b_out,
     )
+}
+
+/// bug: Over an interface that cannot take the 1,200 bytes every QUIC path must carry, the
+/// connection opens a direct path that carries nothing, or stays on a direct path whose short
+/// datagrams still pass while every full one is refused, and its stream stops although the
+/// relay works.
+/// oracle: RFC 9000 14: such a path cannot be used, so the relay must carry the leg. The
+/// word-index content written, one connection and one stream throughout, and the datagrams
+/// the socket refused.
+@test
+fn the_relay_carries_what_a_tiny_interface_cannot(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    for after in [0u64, 40u64] {
+        let hub = start_relay(n, c, tasks, 2, 120000)
+        let mut d = duet(n, c, r, hub, Either)
+        let (small, take served) = provide.net(bytes 4194304)
+        let proxy = task.spawn(
+            tasks,
+            bytes 8388608,
+            Shorting(
+                real: n,
+                clock: c,
+                port: take served,
+                refuse: Some(Interface(limit: TINY, after: after)),
+            ),
+            shorting,
+        )
+        let (take a_udp, a_addr) = loopback_udp(small, false)
+        d.a_udp = take a_udp
+        d.tap.a = a_addr
+        connect_duet(mut d, c)
+        let m1 = carry_leg(mut d, c, leg_in)
+        check(leg_breach(d, OverRelay, m1))
+        let path = result
+            .unwrap(iroh.open_path(mut d.a.e, d.conn, d.tap.near_addr, host.mono_ns(c)))
+        d.path = path
+        if after == 0 {
+            if until_done(mut d, c, 2000, path_ready) {
+                fail("a direct path that cannot carry 1,200 bytes validated")
+            }
+        } else {
+            if !until_done(mut d, c, 10000, path_ready) {
+                fail("the direct path did not validate before the interface shrank")
+            }
+            select_direct(mut d)
+        }
+        let _ = carry_leg(mut d, c, leg_in)
+        check(continuity_breach(d))
+        if list.len(d.got) < 2 * LEG {
+            fail("the relay did not carry the leg the interface could not")
+        }
+        assert(relay_transport.drops(d.a.t, Unsendable) > 0)
+        let _ = stop_relay(take hub)
+        drop(take d)
+        let _ = joined(take proxy)
+    }
 }
 
 fn part_loaded(d: Duet) -> bool {

@@ -15,8 +15,17 @@ type Ledger: send {
     /// Sends that took none.
     refused: u64,
     /// Sends whose datagrams left but whose reply the caller withdrew.
-    withdrawn: u64
+    withdrawn: u64,
+    /// Datagrams over the interface's limit that left before it applied.
+    large: u64
 }
+
+/// What the socket refuses.
+type Refusal: send =
+/// Every datagram for one address, with this error.
+    Address(Addr, NetError)
+    /// Every datagram longer than `limit` bytes, once `after` such datagrams have left.
+    | Interface(limit: u64, after: u64)
 
 /// A datagram the real socket received: `len` bytes long, of which `data` were kept.
 type Held: send {
@@ -30,8 +39,8 @@ type Shorting: send {
     real: Net,
     clock: Clock,
     port: Served[NetOp],
-    /// Take every datagram but those to this address, which fail with this error.
-    refuse: Option[(Addr, NetError)]
+    /// Take every datagram but these.
+    refuse: Option[Refusal]
 }
 
 /// The datagrams the `i`th non-empty send takes out of `offered`: all, half, then none.
@@ -72,6 +81,17 @@ fn tx_at(raw: Bytes, i: u64) -> UdpTx {
     )
 }
 
+/// How many of `txs` a socket takes before the first one longer than `limit`.
+fn fitting(txs: List[UdpTx], limit: u64) -> u64 {
+    for i in 0 .. list.len(txs) {
+        let UdpTx(len: len, ..) = txs[i]
+        if len > limit {
+            return i
+        }
+    }
+    list.len(txs)
+}
+
 /// What a socket takes of `txs` when it cannot send to `bad`: nothing if the error is one it
 /// finds before sending, otherwise what precedes the first datagram for `bad`.
 fn sendable(txs: List[UdpTx], bad: Addr, err: NetError) -> u64 {
@@ -94,7 +114,7 @@ fn send(
     clock: Clock,
     count: u64,
     data_len: u64,
-    refuse: Option[(Addr, NetError)],
+    refuse: Option[Refusal],
     mut port: Served[NetOp],
     take call: Call[NetOp],
 ) waits {
@@ -109,13 +129,24 @@ fn send(
     }
     let mut k = taken(ledger.sends, count)
     let mut why: NetError = TimedOut
-    if let Some((bad, err)) = refuse {
+    if let Some(rule) = refuse {
         let mut offered: List[UdpTx] = list.with_capacity(count)
         for i in 0 .. count {
             list.push(mut offered, tx_at(raw, i))
         }
-        k = sendable(offered, bad, err)
-        why = err
+        match rule {
+            Address(bad, err) => {
+                k = sendable(offered, bad, err)
+                why = err
+            },
+            Interface(limit, after) => {
+                k = count
+                if ledger.large >= after {
+                    k = fitting(offered, limit)
+                    why = Oversize(max: 0)
+                }
+            },
+        }
     }
     ledger.sends += 1
     let mut sent = 0u64
@@ -126,7 +157,18 @@ fn send(
         }
         sent = match host.udp_send(mut sock, data, txs, At(clock, host.mono_ns(clock) + SECOND)) {
             Ok(n) => n,
-            Error(_) => 0,
+            Error(err) => {
+                why = err
+                0
+            },
+        }
+        if let Some(Interface(limit, ..)) = refuse {
+            for i in 0 .. sent {
+                let UdpTx(len: len, ..) = txs[i]
+                if len > limit {
+                    ledger.large += 1
+                }
+            }
         }
     }
     if sent == 0 {
@@ -230,7 +272,7 @@ fn receive(
 fn shorting(take p: Shorting) -> Ledger waits {
     let Shorting(real, clock, port: take served, refuse) = take p
     let mut port = take served
-    let mut ledger = Ledger(sends: 0, accepted: 0, short: 0, refused: 0, withdrawn: 0)
+    let mut ledger = Ledger(sends: 0, accepted: 0, short: 0, refused: 0, withdrawn: 0, large: 0)
     let mut sock: Option[UdpSocket] = None
     let mut local = std.net.localhost(0)
     let mut held: List[Held] = list.new()
@@ -531,14 +573,14 @@ fn short_udp_sends_commit_exactly_what_left(n: Net, c: Clock, r: Random, tasks: 
 /// Documentation address no socket here can reach.
 const NOWHERE: Addr = Addr(ip: V4(203, 0, 113, 9), port: 4433)
 
-/// Upload to a relayed and a direct peer while a third connection dials `NOWHERE`, whose
-/// datagrams the socket refuses with `err`. Returns the first error a drive gave.
-fn beside_nowhere(
+/// Upload to a relayed and a direct peer through a socket that refuses `rule`, while a third
+/// connection dials `NOWHERE` if that is what it refuses. Returns the first error a drive gave.
+fn beside_refusal(
     n: Net,
     c: Clock,
     r: Random,
     tasks: Tasks,
-    err: NetError,
+    rule: Refusal,
 ) -> Option[NetError] waits {
     let hub = start_relay(n, c, tasks, 2, 40000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
@@ -547,7 +589,7 @@ fn beside_nowhere(
     let proxy = task.spawn(
         tasks,
         bytes 8388608,
-        Shorting(real: n, clock: c, port: take served, refuse: Some((NOWHERE, err))),
+        Shorting(real: n, clock: c, port: take served, refuse: Some(rule)),
         shorting,
     )
     let (take a_sock, _) = bound(refusing)
@@ -558,8 +600,10 @@ fn beside_nowhere(
     let mut d_events: List[quic.Event] = list.new()
     result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
     result.unwrap(iroh.allow(mut d, iroh.id(a.e)))
-    let absent = iroh.id(result.unwrap(iroh.create(r, iroh.ECHO_ALPN)))
-    let _ = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), NOWHERE, absent))
+    if let Address(to, _) = rule {
+        let absent = iroh.id(result.unwrap(iroh.create(r, iroh.ECHO_ALPN)))
+        let _ = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), to, absent))
+    }
     let b_conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(b.e)) {
         Ok(h) => h,
         Error(_) => fail("the relayed dial was refused"),
@@ -589,7 +633,7 @@ fn beside_nowhere(
             Error(Net(e)) => {
                 failed = Some(e)
             },
-            Error(_) => fail("the relay failed beside a refused address"),
+            Error(_) => fail("the relay failed beside a refused datagram"),
         }
     }
     let committed = relay_transport.committed(a.t)
@@ -598,10 +642,13 @@ fn beside_nowhere(
     drop(take a_udp)
     let ledger = joined(take proxy)
     let _ = stop_relay(take hub)
+    if let Interface(after: after, ..) = rule {
+        assert(ledger.large >= after)
+    }
     assert(ledger.withdrawn == 0 && committed == ledger.accepted + relayed + dropped)
     if option.is_none(failed) {
         if !(at_b.fin && at_d.fin) {
-            fail("a stream did not reach FIN beside a refused address")
+            fail("a stream did not reach FIN beside a refused datagram")
         }
         assert(at_b.got == to_b.data && at_d.got == to_d.data && dropped > 0)
     } else {
@@ -621,13 +668,39 @@ fn beside_nowhere(
 fn a_refused_address_costs_only_its_own_datagrams(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
     let refusals: List[NetError] = [Denied, Unreachable, Other(1)]
     for err in refusals {
-        if let Some(_) = beside_nowhere(n, c, r, tasks, err) {
+        if let Some(_) = beside_refusal(n, c, r, tasks, Address(NOWHERE, err)) {
             fail("a refused address failed a combined drive")
         }
     }
-    match beside_nowhere(n, c, r, tasks, Other(5)) {
+    match beside_refusal(n, c, r, tasks, Address(NOWHERE, Other(5))) {
         Some(Other(5)) => {},
         _ => fail("an unknown socket error did not reach the caller"),
+    }
+}
+
+/// The UDP payload an IPv4 interface with an MTU of 1,400 bytes takes.
+const VPN: u64 = 1372
+
+/// bug: Over an interface smaller than the size probe, such as a VPN, the refused probe fails
+/// every drive, so a direct dial never carries data and the relay beside it stops too; or an
+/// interface that shrinks below the size already in use loses every full packet for good.
+/// oracle: RFC 8899 3 and 4.3: a probe that is not delivered leaves the size as it is, and full
+/// packets that vanish bring the size back to 1,200 bytes. Both receivers read exactly the
+/// bytes written, through FIN; what left, the relay's count and the drops add up to what was
+/// committed. In the second case 40 datagrams over the limit had left before it applied, more
+/// than the probes of one search, so that size was in use.
+@test
+fn a_small_interface_costs_only_the_datagrams_over_it(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    let afters: List[u64] = [0, 40]
+    for after in afters {
+        if let Some(_) = beside_refusal(n, c, r, tasks, Interface(limit: VPN, after: after)) {
+            fail("a datagram too large for the interface failed a combined drive")
+        }
     }
 }
 
