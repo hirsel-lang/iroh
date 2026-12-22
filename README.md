@@ -4,7 +4,7 @@ A native Hirsel endpoint for applications that know a peer's public key and have
 
 ## Building offline
 
-The `vendor` directory includes [QUIC 1.9.33](https://github.com/hirsel-lang/quic/tree/75f3ee09ec5e3bf6c03922b8503f06ab907f3cfd) and its locked dependencies.
+The `vendor` directory includes [QUIC 1.9.35](https://github.com/hirsel-lang/quic/tree/823561ca6352a1eac1825c955a63390b158cc123) and its locked dependencies.
 The endpoint, relay transport, examples and tests share its exact root. Run
 `hirsel test tests/direct --all --frozen --package-store vendor --grant Clock --grant Random --grant Tasks --grant Net` to exercise the UDP endpoint.
 The multipath and path key packages have independent workspace roots. Select each by directory.
