@@ -1,0 +1,314 @@
+// The record of one run, hirsel.perf.mixed.trace/1, and the reasons a run is no record at all.
+// How fast it was is for the shared judge.
+
+pub type Run {
+    sha256: String,
+    case: String,
+    revision: String,
+    names: List[String],
+    load: scenario.Load,
+    /// The case's round trip, which the path must show for the run to be over a wide area.
+    rtt_ms: u64,
+    client: mux.Facts,
+    server: mux.Facts
+}
+
+fn us(ns: Option[u64]) -> Option[u64] {
+    match ns {
+        Some(n) => Some(n / 1000),
+        None => None,
+    }
+}
+
+/// The facts of the end that sends stream `number`, or of the end that receives it.
+fn end_of(r: Run, number: u64, sends: bool) -> View[mux.Facts] in r {
+    if r.load.client_sends[number] == sends {
+        view r.client
+    } else {
+        view r.server
+    }
+}
+
+fn sender(r: Run, number: u64) -> mux.Send {
+    for s in end_of(r, number, true).sends {
+        if s.number == number {
+            return s
+        }
+    }
+    fail("each stream has a sender")
+}
+
+fn receiver(r: Run, number: u64) -> mux.Receive {
+    for s in end_of(r, number, false).receives {
+        if s.number == number {
+            return s
+        }
+    }
+    fail("each stream has a receiver")
+}
+
+fn sum(cells: List[u32], bins: u64, number: u64) -> u64 {
+    let mut total = 0u64
+    for b in 0u64 .. bins {
+        total += int.widen(cells[number * bins + b])
+    }
+    total
+}
+
+fn acted(r: Run, row: u64) -> Option[u64] {
+    let s = r.load.steps[row]
+    let by_sender = match s.act {
+        Open(..) | Close | Reset => true,
+        Drain(_) | Stop => false,
+    }
+    for a in end_of(r, s.first, by_sender).acted {
+        if a.row == row {
+            return Some(a.at_ns)
+        }
+    }
+    None
+}
+
+/// Whether two streams, or a stream and a call, were ever open at once.
+fn overlapping(r: Run) -> bool {
+    let n = list.len(r.names)
+    for i in 0u64 .. n {
+        let a = receiver(r, i)
+        let (Some(from), Some(to)) = (a.opened, a.ended) else {
+            continue
+        }
+        for k in i + 1 .. n {
+            let b = receiver(r, k)
+            if let (Some(start), Some(stop)) = (b.opened, b.ended) {
+                if start < to && from < stop {
+                    return true
+                }
+            }
+        }
+        for c in r.client.calls {
+            if let (Some(start), Some(stop)) = (c.sent, c.done) {
+                if start < to && from < stop {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Why the run is not a complete record of one connection.
+pub fn defects(r: Run) -> List[String] {
+    let mut out: List[String] = list.new()
+    for number in 0u64 .. list.len(r.names) {
+        let name = r.names[number]
+        let s = sender(r, number)
+        let e = receiver(r, number)
+        let from = end_of(r, number, true)
+        let to = end_of(r, number, false)
+        if e.opened != None && (s.conn != from.conn || e.conn != to.conn) {
+            list.push(mut out, "\(name) ran on another connection")
+        }
+        if e.ended == None || s.state != Gone {
+            list.push(mut out, "\(name) did not end")
+        }
+        let short = e.end == Finished && e.consumed != s.sent
+        if short
+            || e.consumed > s.sent
+            || sum(to.consumed_bins, to.bins, number) != e.consumed
+            || sum(from.sent_bins, from.bins, number) != s.sent {
+            list.push(mut out, "\(name) does not account for its bytes")
+        }
+        if e.bad > 0 {
+            list.push(mut out, "\(name) carried wrong bytes")
+        }
+    }
+    for row in 0u64 .. list.len(r.load.steps) {
+        if acted(r, row) == None {
+            list.push(mut out, "action \(row) did not run")
+        }
+    }
+    for i in 0u64 .. list.len(r.client.calls) {
+        let c = r.client.calls[i]
+        if c.outcome == Pending {
+            list.push(mut out, "call \(i) has no outcome")
+        }
+        if c.id != None && c.conn != r.client.conn {
+            list.push(mut out, "call \(i) ran on another connection")
+        }
+    }
+    for s in r.server.served {
+        if s.conn != r.server.conn {
+            list.push(mut out, "call \(s.call) was served on another connection")
+        }
+    }
+    if r.client.end_ns < r.load.end_ns || r.server.end_ns < r.load.end_ns {
+        list.push(mut out, "the last phase did not finish")
+    }
+    if !overlapping(r) {
+        list.push(mut out, "nothing overlapped")
+    }
+    take out
+}
+
+fn bins(mut b: std.json.Builder, key: String, cells: List[u32], count: u64, number: u64) {
+    let mut last = count
+    while last > 0 && cells[number * count + last - 1] == 0 {
+        last -= 1
+    }
+    std.json.builder_field_array(mut b, key)
+    for i in 0u64 .. last {
+        std.json.builder_u64(mut b, int.widen(cells[number * count + i]))
+    }
+    std.json.end_array(mut b)
+}
+
+fn end_name(e: mux.End) -> String {
+    match e {
+        Unfinished => "unfinished",
+        Finished => "finished",
+        Closed => "closed",
+        Stopped => "stopped",
+        Reset => "reset",
+    }
+}
+
+fn outcome_name(o: mux.Outcome) -> String {
+    match o {
+        Pending => "pending",
+        Ok => "ok",
+        Timeout => "timeout",
+        Refused => "refused",
+        Missed => "missed",
+        Reset => "reset",
+        Mismatch => "mismatch",
+    }
+}
+
+fn end_us(r: Run) -> u64 {
+    let mut last = 0u64
+    for number in 0u64 .. list.len(r.names) {
+        last = std.order.max(last, option.unwrap_or(receiver(r, number).ended, 0))
+    }
+    for c in r.client.calls {
+        last = std.order.max(last, option.unwrap_or(c.done, 0))
+    }
+    last / 1000
+}
+
+fn stream(mut b: std.json.Builder, r: Run, number: u64) {
+    let s = sender(r, number)
+    let e = receiver(r, number)
+    let up = r.load.client_sends[number]
+    let from = end_of(r, number, true)
+    let to = end_of(r, number, false)
+    let (who, near, far) = if up {
+        ("client", s.conn, e.conn)
+    } else {
+        ("server", e.conn, s.conn)
+    }
+    // Bytes that arrive and are never read are not counted by the endpoint.
+    let received: Option[u64] = if e.end == Finished {
+        Some(e.consumed)
+    } else {
+        None
+    }
+    let discarded: Option[u64] = if e.end == Finished {
+        Some(0)
+    } else {
+        None
+    }
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "name", r.names[number])
+    std.json.builder_field_str(mut b, "sender", who)
+    std.json.builder_field_array(mut b, "connection")
+    std.json.builder_string(mut b, "\(near)")
+    std.json.builder_string(mut b, "\(far)")
+    std.json.end_array(mut b)
+    std.json.builder_field_opt_u64(mut b, "opened_us", us(e.opened))
+    std.json.builder_field_opt_u64(mut b, "ended_us", us(e.ended))
+    std.json.builder_field_str(mut b, "end", end_name(e.end))
+    std.json.builder_field_u64(mut b, "sent", s.sent)
+    std.json.builder_field_opt_u64(mut b, "received", received)
+    std.json.builder_field_u64(mut b, "consumed", e.consumed)
+    std.json.builder_field_opt_u64(mut b, "discarded", discarded)
+    std.json.builder_field_u64(mut b, "bad", e.bad)
+    bins(mut b, "consumed_bins", to.consumed_bins, to.bins, number)
+    bins(mut b, "sent_bins", from.sent_bins, from.bins, number)
+    std.json.builder_field_null(mut b, "held_bins")
+    std.json.builder_field_null(mut b, "blocked_us")
+    std.json.end_object(mut b)
+}
+
+fn medium(r: Run) -> String {
+    let want = r.rtt_ms * 1000000
+    let got = option.unwrap_or(r.client.rtt_ns, 0)
+    if want > 0 && got * 10 >= want * 9 && got * 10 <= want * 11 {
+        "emulated-wan"
+    } else {
+        "loopback"
+    }
+}
+
+pub fn render(r: Run) -> String {
+    let limits = mux.settings(r.load)
+    let mut b = std.json.builder_with_capacity(1048576)
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "schema", "hirsel.perf.mixed.trace/1")
+    std.json.builder_field_str(mut b, "scenario_sha256", r.sha256)
+    std.json.builder_field_str(mut b, "case", r.case)
+    std.json.builder_field_str(mut b, "class", "mixed")
+    std.json.builder_field_null(mut b, "impairment")
+    std.json.builder_field_str(mut b, "driver", "iroh")
+    std.json.builder_field_str(mut b, "revision", r.revision)
+    std.json.builder_field_str(mut b, "clock", "real")
+    std.json.builder_field_bool(mut b, "same_clock", true)
+    std.json.builder_field_object(mut b, "route")
+    std.json.builder_field_str(mut b, "kind", "direct")
+    std.json.builder_field_bool(mut b, "carrier_ordered", false)
+    std.json.builder_field_str(mut b, "medium", medium(r))
+    std.json.end_object(mut b)
+    std.json.builder_field_null(mut b, "link")
+    std.json.builder_field_opt_u64(mut b, "receive_budget_bytes", r.load.budget)
+    std.json.builder_field_object(mut b, "limits")
+    std.json.builder_field_u64(mut b, "stream_window", limits.stream_window)
+    std.json.builder_field_u64(mut b, "connection_window", limits.window)
+    std.json.builder_field_u64(mut b, "max_streams", limits.max_streams_bidi)
+    std.json.end_object(mut b)
+    std.json.builder_field_u64(mut b, "end_us", end_us(r))
+    std.json.builder_field_array(mut b, "actions")
+    for row in 0u64 .. list.len(r.load.steps) {
+        std.json.builder_opt_u64(mut b, us(acted(r, row)))
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_array(mut b, "streams")
+    for number in 0u64 .. list.len(r.names) {
+        stream(mut b, r, number)
+    }
+    std.json.end_array(mut b)
+    let mut served: Map[u64, u32] = map.new()
+    for s in r.server.served {
+        map.insert(mut served, s.call, s.conn)
+    }
+    std.json.builder_field_array(mut b, "calls")
+    for i in 0u64 .. list.len(r.client.calls) {
+        let c = r.client.calls[i]
+        std.json.begin_array(mut b)
+        std.json.builder_u64(mut b, c.due / 1000)
+        std.json.builder_opt_u64(mut b, us(c.sent))
+        std.json.builder_opt_u64(mut b, us(c.done))
+        std.json.builder_string(mut b, outcome_name(c.outcome))
+        std.json.builder_string(mut b, "\(r.client.conn)")
+        match map.get(served, i) {
+            Some(conn) => std.json.builder_string(mut b, "\(conn)"),
+            None => std.json.builder_string(mut b, ""),
+        }
+        std.json.end_array(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_null(mut b, "credit")
+    std.json.builder_field_null(mut b, "buffers")
+    std.json.builder_field_null(mut b, "cpu_us")
+    std.json.builder_field_u64(mut b, "lost_events", 0)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}

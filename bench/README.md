@@ -85,7 +85,7 @@ ended.
 ## Running
 
 Run from the workspace root with a Hirsel 0.6 kit. The program grants UDP access only
-on the IPv4 and IPv6 loopback addresses. The size suffixes are binary, so `1M` means 1 MiB.
+on the IPv4 and IPv6 loopback addresses, and file access below the working directory. The size suffixes are binary, so `1M` means 1 MiB.
 
 ```sh
 hirsel check bench --frozen
@@ -96,9 +96,36 @@ hirsel run bench --frozen --package-store vendor -- --clients 2 --streams 8 --ma
 The [exchange library](../libs/exchange/README.md) defines the byte checks and statistics.
 Use the timeout tests below to check failure behavior independently of transfer speed.
 
+## Mixed traffic
+
+`--scenario` runs one case of the shared mixed-traffic file instead, hirsel.perf.mixed/1. Two
+endpoints, each in its own unit, share one connection. Its bulk streams start, slow down, stop
+and end when the case says, beside small calls on the same connection. This differs from
+`--small-requests`, whose exchanges run on a second peer's connection.
+
+```sh
+hirsel run bench --frozen --package-store vendor -- --scenario scenario.json --case budget --trace trace.json
+```
+
+The scenario file and the judge that reads the trace are in `tools/perf/portable/mixed` of the
+Hirsel repository. Paths are relative to the working directory. `--server-address` picks the
+loopback address the server binds, so that a private network namespace can delay each direction
+on its own. `--revision` goes into the trace.
+
+- The exit status is 0 for a complete run, 1 for a run that broke or left an incomplete record, 2
+  for a usage error and 3 for a case that does not apply to QUIC. Simulated cases are not built
+  yet and exit 1. An incomplete record is still written.
+- A case with a receive budget gives the connection that window, one stream half of it, and a send
+  queue of twice it. A case without one runs `iroh.defaults`.
+- The client measures the round trip before the start. The trace says `emulated-wan` only if that
+  is within a tenth of the case's, and otherwise `loopback`, which the judge reports as a check of
+  the driver and not a result.
+- `received` and `discarded` are known only for a stream read to its end. The endpoint does not
+  report credit, buffer or blocked-time figures, so these are null.
+
 ## Laws
 
-`laws.hirsel` runs real endpoints over loopback UDP.
+`laws.hirsel` and `mux_laws.hirsel` run real endpoints over loopback UDP.
 
 - `one_stream_moves_exact_bytes_both_ways` and `thirty_two_streams_per_client_on_two_clients`
   check that conforming runs move exactly the configured bytes.
@@ -125,6 +152,9 @@ Use the timeout tests below to check failure behavior independently of transfer 
   `No overlap:`.
 - `wrong_small_reply_content_is_refused` and `small_requests_need_one_bulk_client` refuse a bad
   reply and a plan with two bulk clients.
+- `broken_runs_are_refused` accepts the record of a short mixed run. It refuses one with a stream
+  on another connection, an unfinished last phase, or bytes that do not add up, and a run in which
+  nothing overlapped.
 
 `Run.first_client` selects the misbehaving client for the regressions. `bench.plan` always sets
 it to `Reports`, so the program never sets it. Likewise `Small.begin` and `Small.bulk_holds` are

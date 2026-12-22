@@ -744,7 +744,7 @@ fn settings(run: Run, connections: u64) -> iroh.Settings {
     take s
 }
 
-fn label(e: iroh.Error) -> String {
+pkg fn label(e: iroh.Error) -> String {
     match e {
         Quic(q) => match q {
             Limit => "quic: limit reached",
@@ -1170,7 +1170,7 @@ fn record(mut result: ClientResult, call: Call, up: u64, down: u64, upload: u64)
 }
 
 /// One more round so a queued close leaves.
-fn flush(mut e: iroh.Endpoint, clock: Clock, mut sock: UdpSocket) waits {
+pkg fn flush(mut e: iroh.Endpoint, clock: Clock, mut sock: UdpSocket) waits {
     let mut events: List[quic.Event] = list.new()
     let now = host.mono_ns(clock)
     let _ = iroh.drive(mut e, clock, mut sock, mut events, now)

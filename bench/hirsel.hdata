@@ -6,6 +6,9 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [
         ("peers.hirsel", "bench"),
+        ("mux_scenario.hirsel", "scenario"),
+        ("mux.hirsel", "mux"),
+        ("mux_trace.hirsel", "trace"),
         ("main.hirsel", "main"),
     ],
     dependencies: [
@@ -49,14 +52,15 @@ pkg_v1.Package(
             Tasks,
             Stdout,
             Stderr,
-            Net(UdpBind(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
-            Net(UdpSend(cidr: "127.0.0.1/32", first_port: 0, last_port: 65535)),
+            Dir("."),
+            Net(UdpBind(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
+            Net(UdpSend(cidr: "127.0.0.0/8", first_port: 0, last_port: 65535)),
             Net(UdpBind(cidr: "::1/128", first_port: 0, last_port: 65535)),
             Net(UdpSend(cidr: "::1/128", first_port: 0, last_port: 65535)),
         ]),
     )),
     tests: Some(Tests(
-        sources: [("laws.hirsel", "laws")],
+        sources: [("laws.hirsel", "laws"), ("mux_laws.hirsel", "mux_laws")],
         root_limit: Some(2147483648),
         grants: [
             Clock,

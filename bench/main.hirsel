@@ -1,6 +1,14 @@
 // Runs the n0/iroh-bench/0 workload over loopback UDP and prints each client's upload,
 // download and round-trip summaries, and with --small-requests the second peer's latency
 // sorted against the bulk transfer.
+//
+// With --scenario it runs one case of the shared mixed-traffic file on one connection instead,
+// and writes the trace the file's judge reads:
+//
+//   --scenario scenario.json --case budget --trace trace.json
+//
+// --server-address IP  where the server binds, 127.0.0.1 by default
+// --revision TEXT      the commit of the measured code
 
 const MAX_CLIENTS: u64 = 32
 
@@ -16,6 +24,101 @@ fn usage_error(err: Stderr, text: String) -> Result[(), Exit] waits {
     Error(Exit(status: 2))
 }
 
+const FAILED: u8 = 1
+
+const USAGE: u8 = 2
+
+const NOT_APPLICABLE: u8 = 3
+
+type Mixed {
+    scenario: String,
+    case: String,
+    trace: String,
+    server: String,
+    revision: String
+}
+
+type Stop = Usage(String) | Refused(String) | Broken(String)
+
+fn refusal(take r: scenario.Refusal) -> Stop {
+    match take r {
+        NotApplicable(take why) => Refused(take why),
+        Invalid(take why) => Usage(take why),
+    }
+}
+
+fn read_file(d: Dir, name: String) -> Result[Bytes, String] waits {
+    let mut f = host.open(d, name, Read) ?=> |_| "cannot open \(name)"
+    let mut out: Bytes = list.new()
+    loop {
+        list.reserve(mut out, 65536)
+        let n = host.read(mut f, mut out) ?=> |_| "cannot read \(name)"
+        if n == 0 {
+            return Ok(take out)
+        }
+    }
+}
+
+fn write_file(d: Dir, name: String, text: String) -> Result[(), String] waits {
+    match host.remove(d, name) {
+        Ok(()) | Error(NotFound) => (),
+        Error(_) => return Error("cannot replace \(name)"),
+    }
+    let mut f = host.open(d, name, CreateNew) ?=> |_| "cannot create \(name)"
+    host.write(mut f, string.as_bytes(text)) ?=> |_| "cannot write \(name)"
+    Ok(())
+}
+
+fn mixed(
+    m: Mixed,
+    n: Net,
+    clock: Clock,
+    r: Random,
+    tasks: Tasks,
+    d: Dir,
+) -> Result[(), Stop] waits {
+    if string.is_empty(m.case) || string.is_empty(m.trace) {
+        return Error(Usage("--scenario needs --case and --trace"))
+    }
+    let Ok(server) = std.net.parse_ip(m.server) else {
+        return Error(Usage("--server-address: an IP address"))
+    }
+    let raw = read_file(d, m.scenario) ?=> Usage
+    let Ok(text) = string.from_utf8(clone(raw)) else {
+        return Error(Usage("the scenario is not text"))
+    }
+    let file = scenario.parse(text) ?=> Usage
+    for c in file.cases {
+        if c.id != m.case {
+            continue
+        }
+        let (take load, take names) = scenario.load(file, c) ?=> refusal
+        if c.clock == "virtual" {
+            return Error(Broken("simulated cases are not built yet"))
+        }
+        let (take client, take served) = mux.run(tasks, n, clock, r, server, load) ?=> Broken
+        let run = trace.Run(
+            sha256: std.digest.sha256_hex(raw),
+            case: clone(c.id),
+            revision: clone(m.revision),
+            names: take names,
+            load: take load,
+            rtt_ms: c.link.rtt_ms,
+            client: take client,
+            server: take served,
+        )
+        write_file(d, m.trace, trace.render(run)) ?=> Broken
+        let wrong = trace.defects(run)
+        if list.is_empty(wrong) {
+            return Ok(())
+        }
+        let mut why = string.new()
+        string.join(mut why, wrong, "; ")
+        return Error(Broken(take why))
+    }
+    Error(Usage("no case is named \(m.case)"))
+}
+
 pub fn main(
     a: Args,
     n: Net,
@@ -24,6 +127,7 @@ pub fn main(
     tasks: Tasks,
     out: Stdout,
     err: Stderr,
+    d: Dir,
 ) -> Result[(), Exit] waits {
     let mut settings = cli.config.new(None, a, 7)
     let clients = cli.config.u64_or(mut settings, "CLIENTS", 1)
@@ -35,10 +139,27 @@ pub fn main(
     let max_mtu = cli.config.u64_or(mut settings, "MAX_MTU", 1452)
     let timeout_s = cli.config.u64_or(mut settings, "TIMEOUT", bench.DEFAULT_LIMIT_NS / 1000000000)
     let small_requests = cli.config.u64_or(mut settings, "SMALL_REQUESTS", 0)
+    let shared = Mixed(
+        scenario: cli.config.string_or(mut settings, "SCENARIO", ""),
+        case: cli.config.string_or(mut settings, "CASE", ""),
+        trace: cli.config.string_or(mut settings, "TRACE", ""),
+        server: cli.config.string_or(mut settings, "SERVER_ADDRESS", "127.0.0.1"),
+        revision: cli.config.string_or(mut settings, "REVISION", "unknown"),
+    )
     if let Error(errors) = cli.config.finish(take settings) {
         let mut text = string.new()
         cli.config.push_errors(mut text, errors)
         return usage_error(err, text)
+    }
+    if !string.is_empty(shared.scenario) {
+        let (status, text) = match mixed(shared, n, clock, r, tasks, d) {
+            Ok(()) => return Ok(()),
+            Error(Usage(take why)) => (USAGE, take why),
+            Error(Refused(take why)) => (NOT_APPLICABLE, take why),
+            Error(Broken(take why)) => (FAILED, take why),
+        }
+        let _ = stderr.write(err, "\(text)\n")
+        return Error(Exit(status: status))
     }
     let Some(download) = exchange.parse_size(download_text) else {
         return usage_error(

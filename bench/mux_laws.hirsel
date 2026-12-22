@@ -1,0 +1,86 @@
+// A case's record over loopback UDP, and records that must be refused.
+
+const MS: u64 = 1000000
+
+fn step(at_ms: u64, first: u64, act: scenario.Act) -> scenario.Step {
+    scenario.Step(at_ns: at_ms * MS, after: None, first, count: 1, act)
+}
+
+/// The client sends 64 KiB on A from time zero and on B 200 ms later. The server reads A from
+/// 100 ms on, or with `held` only once B has been sent for 100 ms.
+fn ran(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+    r: Random,
+    held: bool,
+) -> Result[trace.Run, String] waits {
+    let whole: scenario.Act = Open(limit: Some(65536), hold: false)
+    let mut steps: List[scenario.Step] = [step(0, 0, whole), step(0, 0, Drain(Some(0)))]
+    if held {
+        list.push(mut steps, step(200, 1, whole))
+        list.push(mut steps, step(300, 0, Drain(None)))
+    } else {
+        list.push(mut steps, step(100, 0, Drain(None)))
+        list.push(mut steps, step(200, 1, whole))
+    }
+    let load = scenario.Load(
+        steps: take steps,
+        client_sends: [true, true],
+        calls: None,
+        end_ns: 400 * MS,
+        tail_ns: 1000 * MS,
+        bin_ns: 50 * MS,
+        slots: Some(2),
+        budget: Some(262144),
+    )
+    let (take a, take b) = mux.run(tasks, n, clock, r, std.net.localhost(0).ip, load)?
+    Ok(trace.Run(
+        sha256: "",
+        case: "",
+        revision: "",
+        names: ["A", "B"],
+        load: take load,
+        rtt_ms: 0,
+        client: take a,
+        server: take b,
+    ))
+}
+
+fn same(got: List[String], want: List[String]) -> Result[(), String] {
+    if got == want {
+        return Ok(())
+    }
+    let mut why = string.from("the defects are: ")
+    string.join(mut why, got, "; ")
+    Error(take why)
+}
+
+/// bug: a run that is not one whole mixed run is judged as if it were.
+/// oracle: each broken record differs from an accepted one in the single named way.
+@test
+fn broken_runs_are_refused(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+    r: Random,
+) -> Result[(), String] waits {
+    let whole = ran(tasks, n, clock, r, true)?
+    same(trace.defects(whole), [])?
+
+    let mut apart = clone(whole)
+    apart.server.receives[0].conn += 1
+    same(trace.defects(apart), ["A ran on another connection"])?
+
+    let mut short = clone(whole)
+    short.load.end_ns = short.client.end_ns + 1
+    same(trace.defects(short), ["the last phase did not finish"])?
+
+    let mut lost = clone(whole)
+    lost.server.receives[0].consumed -= 1
+    same(trace.defects(lost), ["A does not account for its bytes"])?
+
+    let serial = ran(tasks, n, clock, r, false)?
+    same(trace.defects(serial), ["nothing overlapped"])?
+    Ok(())
+}

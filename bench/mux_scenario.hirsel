@@ -1,0 +1,204 @@
+// The shared mixed-traffic file, hirsel.perf.mixed/1, and one of its cases as both peers run it.
+
+pub type File: codec {
+    schema: String,
+    bin_ms: u64,
+    virtual_bin_ms: u64,
+    cases: List[Case]
+}
+
+pub type Case: codec {
+    id: String,
+    clock: String,
+    link: Link,
+    receive_budget_bytes: Option[u64],
+    admitted_streams: Option[u64],
+    phases: List[Phase],
+    tail_ms: u64,
+    actions: List[Action],
+    calls: Option[Calls]
+}
+
+pub type Link: codec {
+    rtt_ms: u64,
+    up_bps: u64,
+    down_bps: u64,
+    loss_ppm: u64,
+    credit_delay_ms: u64
+}
+
+pub type Phase: codec {
+    name: String,
+    from_ms: u64,
+    to_ms: u64
+}
+
+pub type Action: codec {
+    at_ms: Option[u64],
+    after: Option[String],
+    @wire("do") act: String,
+    stream: String,
+    sender: Option[String],
+    count: Option[u64],
+    bytes: Option[u64],
+    hold: Option[bool],
+    bps: Option[u64]
+}
+
+pub type Calls: codec + cross {
+    from_ms: u64,
+    to_ms: u64,
+    period_us: u64,
+    request_bytes: u64,
+    reply_bytes: u64,
+    timeout_ms: u64
+}
+
+pub type Act: cross + key =
+    Open(limit: Option[u64], hold: bool)
+    | Drain(Option[u64])
+    | Close
+    | Stop
+    | Reset
+
+/// One action on `count` streams from number `first`, due at `at_ns` or once stream `after`
+/// has been read to its end.
+pub type Step: cross {
+    at_ns: u64,
+    after: Option[u64],
+    first: u64,
+    count: u64,
+    act: Act
+}
+
+/// What both peers follow. `client_sends` has one entry for each stream, in number order.
+pub type Load: cross {
+    steps: List[Step],
+    client_sends: List[bool],
+    calls: Option[Calls],
+    end_ns: u64,
+    tail_ns: u64,
+    bin_ns: u64,
+    /// Streams each peer admits, None for the endpoint's default.
+    slots: Option[u64],
+    /// The connection receive window, None for the endpoint's default.
+    budget: Option[u64]
+}
+
+pub type Refusal = NotApplicable(String) | Invalid(String)
+
+const SCHEMA: String = "hirsel.perf.mixed/1"
+
+const FILE_MAX: u64 = 16777216
+
+const MS: u64 = 1000000
+
+pub fn parse(text: String) -> Result[File, String] {
+    let format: std.json.Format[File] = result.unwrap(std.json.interop(IgnoreUnknown))
+    match std.json.from_string(format, text, FILE_MAX) {
+        Ok(take f) => if f.schema == SCHEMA {
+            Ok(take f)
+        } else {
+            Error("the scenario's schema is not \(SCHEMA)")
+        },
+        Error(_) => Error("the scenario file does not parse"),
+    }
+}
+
+fn known(names: List[(String, u64, u64)], name: String) -> Result[(u64, u64), String] {
+    for (n, first, count) in names {
+        if n == name {
+            return Ok((first, count))
+        }
+    }
+    Error("no stream is named \(name)")
+}
+
+fn act(a: Action) -> Result[Act, String] {
+    Ok(
+        match a.act {
+            "open" => Open(limit: a.bytes, hold: option.unwrap_or(a.hold, false)),
+            "drain" => Drain(a.bps),
+            "close" => Close,
+            "stop" => Stop,
+            "reset" => Reset,
+            _ => return Error("unknown action \(a.act)"),
+        },
+    )
+}
+
+/// The case as both peers run it, and its streams' names in number order.
+pub fn load(f: File, c: Case) -> Result[(Load, List[String]), Refusal] {
+    if c.link.credit_delay_ms > 0 {
+        return Error(NotApplicable(
+            "QUIC carries credit in the same packets as data and acknowledgements, so credit alone cannot be delayed",
+        ))
+    }
+    let mut names: List[(String, u64, u64)] = list.new()
+    let mut rows: List[String] = list.new()
+    let mut client_sends: List[bool] = list.new()
+    let mut steps: List[Step] = list.new()
+    for a in c.actions {
+        let does = act(a) ?=> Invalid
+        if let Open(..) = does {
+            let count = option.unwrap_or(a.count, 1)
+            let client = match clone(a.sender) {
+                Some(s) => s == "client",
+                None => return Error(Invalid("an open names no sender")),
+            }
+            list.push(mut names, (clone(a.stream), list.len(rows), count))
+            for i in 0u64 .. count {
+                let name = if count == 1 {
+                    clone(a.stream)
+                } else {
+                    "\(a.stream)\(i)"
+                }
+                list.push(mut rows, take name)
+                list.push(mut client_sends, client)
+            }
+        }
+        let (first, count) = known(names, a.stream) ?=> Invalid
+        let after: Option[u64] = match clone(a.after) {
+            None => None,
+            Some(name) => {
+                let (n, _) = known(names, name) ?=> Invalid
+                let reads = match does {
+                    Drain(_) | Stop => client_sends[n] == client_sends[first],
+                    _ => false,
+                }
+                if !reads {
+                    return Error(Invalid(
+                        "only the reader of both streams can wait for the end of one",
+                    ))
+                }
+                Some(n)
+            },
+        }
+        list.push(
+            mut steps,
+            Step(at_ns: option.unwrap_or(a.at_ms, 0) * MS, after, first, count, act: does),
+        )
+    }
+    let mut end = 0u64
+    for p in c.phases {
+        end = std.order.max(end, p.to_ms)
+    }
+    let bin_ms = if c.clock == "virtual" {
+        f.virtual_bin_ms
+    } else {
+        f.bin_ms
+    }
+    Ok((
+        Load(
+            steps: take steps,
+            client_sends: take client_sends,
+            calls: clone(c.calls),
+            end_ns: end * MS,
+            tail_ns: c.tail_ms * MS,
+            bin_ns: bin_ms * MS,
+            slots: c.admitted_streams,
+            budget: c.receive_budget_bytes,
+        ),
+        take rows,
+    ))
+}

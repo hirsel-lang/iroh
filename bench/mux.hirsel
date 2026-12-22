@@ -1,0 +1,1310 @@
+// Several streams and small calls on one connection between two iroh endpoints, while their
+// readers slow down, stop and leave. `Peer` is the application over one endpoint. It takes the
+// time as an argument, and `run` moves its datagrams over UDP.
+
+/// One end of the connection. Times are nanoseconds from the agreed start.
+pub type Peer {
+    client: bool,
+    load: scenario.Load,
+    e: iroh.Endpoint,
+    /// The connection the client dialed, or the first the server admitted.
+    main: Option[quic.ConnectionHandle],
+    /// The agreed start on the clock both peers read.
+    zero: Option[u64],
+    rtt: Option[u64],
+    pings: u64,
+    /// The server has nothing left to do and has said so.
+    bye: bool,
+    left: bool,
+    table: Bytes,
+    scratch: Bytes,
+    roles: Map[(quic.ConnectionHandle, quic.StreamId), Role],
+    notes: List[Fresh],
+    fresh: List[Fresh],
+    next: u64,
+    waits: List[u64],
+    acted: List[Acted],
+    sends: List[Send],
+    turns: u64,
+    receives: List[Receive],
+    calls: List[Call],
+    open_calls: List[u64],
+    serving: List[Serving],
+    ending: bool,
+    bins: u64,
+    sent_bins: List[u32],
+    consumed_bins: List[u32]
+}
+
+/// What an incoming event on a stream concerns.
+type Role: key = Note | Unnamed | Sends(u64) | Receives(u64) | Calls(u64) | Serves(u64)
+
+/// A stream whose first bytes have not all arrived.
+type Fresh {
+    conn: quic.ConnectionHandle,
+    s: quic.StreamId,
+    head: Bytes,
+    readable: bool,
+    fin: bool
+}
+
+pub type Acted: cross {
+    row: u64,
+    at_ns: u64
+}
+
+pub type SendState: cross + key = Waiting | Asked | Sending | Finishing | Gone
+
+pub type Send: cross {
+    number: u64,
+    conn: u32,
+    id: u64,
+    state: SendState,
+    limit: Option[u64],
+    hold: bool,
+    head: u64,
+    sent: u64,
+    writable: bool
+}
+
+pub type End: cross + key = Unfinished | Finished | Closed | Stopped | Reset
+
+pub type Receive: cross {
+    number: u64,
+    conn: u32,
+    id: u64,
+    opened: Option[u64],
+    ended: Option[u64],
+    end: End,
+    /// How its reader left before the stream arrived.
+    leaves: Option[End],
+    bps: Option[u64],
+    /// Allowance in bits times nanoseconds, brought up to date at `paced`.
+    tokens: u64,
+    paced: u64,
+    readable: bool,
+    consumed: u64,
+    bad: u64
+}
+
+pub type Outcome: cross + key = Pending | Ok | Timeout | Refused | Missed | Reset | Mismatch
+
+pub type Call: cross {
+    due: u64,
+    conn: u32,
+    id: Option[u64],
+    at: u64,
+    got: u64,
+    writable: bool,
+    readable: bool,
+    sent: Option[u64],
+    done: Option[u64],
+    outcome: Outcome
+}
+
+pub type Serving: cross {
+    call: u64,
+    conn: u32,
+    id: u64,
+    got: u64,
+    replied: u64,
+    asked: bool,
+    readable: bool,
+    writable: bool,
+    done: bool
+}
+
+/// What one peer saw.
+pub type Facts: cross {
+    conn: u32,
+    rtt_ns: Option[u64],
+    acted: List[Acted],
+    sends: List[Send],
+    receives: List[Receive],
+    calls: List[Call],
+    served: List[Serving],
+    bins: u64,
+    sent_bins: List[u32],
+    consumed_bins: List[u32],
+    end_ns: u64
+}
+
+const NEVER: u64 = 0xffffffffffffffff
+
+const MS: u64 = 1000000
+
+/// The kind and number that open a bidirectional stream. They are not payload.
+const HEAD: u64 = 5
+
+const BULK: u8 = 0
+
+const CALL: u8 = 1
+
+/// A tag and a value, each alone on a unidirectional stream, so that agreeing on the start
+/// takes no admitted stream.
+const NOTE: u64 = 9
+
+const PING: u8 = 0
+
+const PONG: u8 = 1
+
+const START: u8 = 2
+
+const BYE: u8 = 3
+
+const PINGS: u64 = 3
+
+const READ: u64 = 65536
+
+const WRITE: u64 = 16384
+
+/// Byte i of stream k is (13 i + 31 k + 19) mod 251.
+const PERIOD: u64 = 251
+
+const BIT_NS: u64 = 8000000000
+
+/// A paced reader looks again this often, and keeps this much unused allowance.
+const PACE_NS: u64 = 1000000
+
+const BURST_NS: u64 = 5000000
+
+/// Both peers look at the clock at least this often.
+const SLICE_NS: u64 = 20000000
+
+/// From the client's choice of a start until it, beyond two round trips.
+const LEAD_NS: u64 = 200000000
+
+const SETUP_NS: u64 = 10000000000
+
+/// How long the server waits for the client's close after the tail.
+const GRACE_NS: u64 = 2000000000
+
+const PEER_BYTES: u64 = 402653184
+
+/// The endpoints' sizes for a case. A budget bounds the connection's receive window. One
+/// stream may take half of it, and what one end may queue is twice it, so that the receive
+/// window and not the queue limits a sender. A case without one runs `iroh.defaults`.
+pub fn settings(load: scenario.Load) -> iroh.Settings {
+    let mut s = iroh.defaults()
+    // A second connection is admitted, so that a stream on it is seen and refused.
+    s.connections = 2
+    s.unvalidated = 2
+    if let Some(n) = load.slots {
+        s.max_streams_bidi = n
+    }
+    if let Some(b) = load.budget {
+        s.window = b
+        s.stream_window = b / 2
+        s.send_bytes = 2 * b
+    }
+    take s
+}
+
+fn zeros(n: u64) -> List[u32] {
+    let mut out: List[u32] = list.with_capacity(n)
+    list.fill(mut out, n, 0)
+    take out
+}
+
+fn peer(client: bool, take e: iroh.Endpoint, load: scenario.Load) -> Peer {
+    let mut table: Bytes = list.with_capacity(READ + PERIOD)
+    for i in 0u64 .. READ + PERIOD {
+        list.push(mut table, int.narrow((13 * i + 19) % PERIOD))
+    }
+    let mut sends: List[Send] = list.new()
+    let mut receives: List[Receive] = list.new()
+    for number in 0u64 .. list.len(load.client_sends) {
+        if load.client_sends[number] == client {
+            list.push(
+                mut sends,
+                Send(
+                    number,
+                    conn: 0,
+                    id: 0,
+                    state: Waiting,
+                    limit: None,
+                    hold: false,
+                    head: 0,
+                    sent: 0,
+                    writable: false,
+                ),
+            )
+        } else {
+            list.push(
+                mut receives,
+                Receive(
+                    number,
+                    conn: 0,
+                    id: 0,
+                    opened: None,
+                    ended: None,
+                    end: Unfinished,
+                    leaves: None,
+                    bps: None,
+                    tokens: 0,
+                    paced: 0,
+                    readable: false,
+                    consumed: 0,
+                    bad: 0,
+                ),
+            )
+        }
+    }
+    let bins = (load.end_ns + load.tail_ns) / load.bin_ns + 1
+    let cells = bins * list.len(load.client_sends)
+    Peer(
+        client,
+        load: clone(load),
+        e: take e,
+        main: None,
+        zero: None,
+        rtt: None,
+        pings: 0,
+        bye: false,
+        left: false,
+        table: take table,
+        scratch: list.with_capacity(READ),
+        roles: map.new(),
+        notes: list.new(),
+        fresh: list.new(),
+        next: 0,
+        waits: list.new(),
+        acted: list.new(),
+        sends: take sends,
+        turns: 0,
+        receives: take receives,
+        calls: list.new(),
+        open_calls: list.new(),
+        serving: list.new(),
+        ending: false,
+        bins,
+        sent_bins: zeros(cells),
+        consumed_bins: zeros(cells),
+    )
+}
+
+fn handle(conn: u32) -> quic.ConnectionHandle {
+    quic.ConnectionHandle(conn)
+}
+
+fn number_of(c: quic.ConnectionHandle) -> u32 {
+    let quic.ConnectionHandle(n) = c
+    n
+}
+
+fn stream_number(s: quic.StreamId) -> u64 {
+    let quic.StreamId(n) = s
+    n
+}
+
+/// `n` payload bytes of stream `k` from offset `at`.
+fn pattern(table: Bytes, k: u64, at: u64, n: u64) -> View[Bytes] in table {
+    // 13 * 41 = 31 modulo 251, so stream k is stream 0 shifted by 41 k.
+    let from = (at + 41 * k) % PERIOD
+    list.slice(table, from, from + n)
+}
+
+fn wrong(table: Bytes, k: u64, at: u64, got: Bytes) -> u64 {
+    let want = pattern(table, k, at, list.len(got))
+    if got == want {
+        return 0
+    }
+    let mut bad = 0u64
+    for i in 0u64 .. list.len(got) {
+        if got[i] != want[i] {
+            bad += 1
+        }
+    }
+    bad
+}
+
+fn header(kind: u8, number: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(HEAD)
+    list.push(mut out, kind)
+    list.put_word_be(mut out, (int.narrow(number) : u32))
+    take out
+}
+
+fn add(mut cells: List[u32], bins: u64, bin: u64, number: u64, n: u64) {
+    if bin < bins {
+        cells[number * bins + bin] += int.narrow(n)
+    }
+}
+
+// ---- agreeing on the start and the end -------------------------------------------------------
+
+fn note(mut p: Peer, c: quic.ConnectionHandle, tag: u8, value: u64) -> Result[(), String] {
+    let mut out: Bytes = list.with_capacity(NOTE)
+    list.push(mut out, tag)
+    list.put_word_be(mut out, value)
+    let s = iroh.open(mut p.e, c, false) ?=> |e| bench.label(e)
+    let n = iroh.write(mut p.e, c, s, out, true) ?=> |e| bench.label(e)
+    if n != NOTE {
+        return Error("a note did not fit")
+    }
+    Ok(())
+}
+
+fn noted(
+    mut p: Peer,
+    now: u64,
+    c: quic.ConnectionHandle,
+    tag: u8,
+    value: u64,
+) -> Result[(), String] {
+    if tag == PING {
+        return note(mut p, c, PONG, value)
+    }
+    if tag == PONG {
+        let took = now - value
+        p.rtt = Some(std.order.min(option.unwrap_or(p.rtt, NEVER), took))
+        p.pings += 1
+        if p.pings < PINGS {
+            return note(mut p, c, PING, now)
+        }
+        let zero = now + 2 * took + LEAD_NS
+        p.zero = Some(zero)
+        return note(mut p, c, START, zero)
+    }
+    if tag == START {
+        if now > value {
+            return Error("the start arrived after it was due")
+        }
+        p.zero = Some(value)
+        return Ok(())
+    }
+    if tag == BYE {
+        p.bye = true
+        return Ok(())
+    }
+    Error("an unknown note")
+}
+
+/// Reads up to what `head` lacks. True once it is full.
+fn filled(mut p: Peer, mut f: Fresh) -> Result[bool, String] {
+    if f.readable {
+        f.fin = iroh.read(mut p.e, f.conn, f.s, mut f.head) ?=> |e| bench.label(e)
+        f.readable = false
+    }
+    Ok(list.len(f.head) == list.capacity(f.head))
+}
+
+fn notes(mut p: Peer, now: u64) -> Result[(), String] {
+    let mut waiting: List[Fresh] = list.new()
+    let mut all = replace(mut p.notes, list.new())
+    while let Some(take f) = list.pop(mut all) {
+        let mut one = take f
+        if filled(mut p, mut one)? {
+            if !one.fin {
+                list.clear(mut p.scratch)
+                let _ = iroh.read(mut p.e, one.conn, one.s, mut p.scratch) ?=> |e| bench.label(e)
+            }
+            let _ = map.remove(mut p.roles, (one.conn, one.s))
+            noted(mut p, now, one.conn, one.head[0], list.word_be(one.head, 1))?
+        } else {
+            list.push(mut waiting, take one)
+        }
+    }
+    p.notes = take waiting
+    Ok(())
+}
+
+// ---- events ----------------------------------------------------------------------------------
+
+fn role(p: Peer, c: quic.ConnectionHandle, s: quic.StreamId) -> Option[Role] {
+    match map.get(p.roles, (c, s)) {
+        Some(r) => Some(r),
+        None => None,
+    }
+}
+
+fn wake(mut waiting: List[Fresh], c: quic.ConnectionHandle, s: quic.StreamId) {
+    for i in 0u64 .. list.len(waiting) {
+        if waiting[i].conn == c && waiting[i].s == s {
+            waiting[i].readable = true
+        }
+    }
+}
+
+/// Reads the empty other half of a stream this peer sends on.
+fn reverse(mut p: Peer, c: quic.ConnectionHandle, s: quic.StreamId) -> Result[(), String] {
+    list.clear(mut p.scratch)
+    let _ = iroh.read(mut p.e, c, s, mut p.scratch) ?=> |e| bench.label(e)
+    if !list.is_empty(p.scratch) {
+        return Error("a bulk stream's receiver sent bytes")
+    }
+    Ok(())
+}
+
+/// Takes in what the transport reported. True once the peer has closed the connection.
+fn heard(mut p: Peer, now: u64, mut events: List[quic.Event]) -> Result[bool, String] {
+    let mut closed = false
+    for ev in events {
+        match ev {
+            Connected(c: c, ..) => {
+                if p.client {
+                    note(mut p, c, PING, now)?
+                } else if p.main == None {
+                    p.main = Some(c)
+                }
+            },
+            Opened(c: c, s: s, ..) => {
+                let alone = stream_number(s) & 2 == 2
+                let (what, room): (Role, u64) = if alone {
+                    (Note, NOTE)
+                } else {
+                    (Unnamed, HEAD)
+                }
+                map.insert(mut p.roles, (c, s), what)
+                let f = Fresh(
+                    conn: c,
+                    s,
+                    head: list.with_capacity(room),
+                    readable: true,
+                    fin: false,
+                )
+                if alone {
+                    list.push(mut p.notes, take f)
+                } else {
+                    list.push(mut p.fresh, take f)
+                }
+            },
+            Readable(c: c, s: s, ..) => match role(p, c, s) {
+                Some(Note) => wake(mut p.notes, c, s),
+                Some(Unnamed) => wake(mut p.fresh, c, s),
+                Some(Sends(_)) => reverse(mut p, c, s)?,
+                Some(Receives(i)) => {
+                    p.receives[i].readable = true
+                },
+                Some(Calls(n)) => {
+                    p.calls[n].readable = true
+                },
+                Some(Serves(i)) => {
+                    p.serving[i].readable = true
+                },
+                None => (),
+            },
+            Writable(c, s) => match role(p, c, s) {
+                Some(Sends(i)) => {
+                    p.sends[i].writable = true
+                },
+                Some(Calls(n)) => {
+                    p.calls[n].writable = true
+                },
+                Some(Serves(i)) => {
+                    p.serving[i].writable = true
+                },
+                _ => (),
+            },
+            Acked(c, s) => if let Some(Sends(i)) = role(p, c, s) {
+                p.sends[i].state = Gone
+            },
+            Stopped(c: c, s: s, ..) => match role(p, c, s) {
+                Some(Sends(i)) => {
+                    p.sends[i].state = Gone
+                },
+                Some(Serves(i)) => {
+                    p.serving[i].done = true
+                },
+                Some(Calls(n)) => gone(mut p, n, Refused),
+                _ => (),
+            },
+            Reset(c: c, s: s, ..) => match role(p, c, s) {
+                Some(Receives(i)) => if p.receives[i].end == Unfinished {
+                    ended(mut p, now, i, Reset)
+                },
+                Some(Serves(i)) => {
+                    if !p.serving[i].done {
+                        iroh.reset(mut p.e, c, s, 0) ?=> |e| bench.label(e)
+                        p.serving[i].done = true
+                    }
+                },
+                Some(Calls(n)) => {
+                    let how = if p.calls[n].got == 0 {
+                        Refused
+                    } else {
+                        Reset
+                    }
+                    gone(mut p, n, how)
+                },
+                _ => (),
+            },
+            Closed(c, _) => {
+                if p.main == Some(c) {
+                    closed = true
+                }
+            },
+            _ => (),
+        }
+    }
+    list.clear(mut events)
+    Ok(closed)
+}
+
+fn gone(mut p: Peer, n: u64, how: Outcome) {
+    if p.calls[n].outcome == Pending {
+        p.calls[n].outcome = how
+    }
+}
+
+fn ended(mut p: Peer, now: u64, i: u64, how: End) {
+    p.receives[i].end = how
+    p.receives[i].ended = Some(since(p, now))
+}
+
+/// Time since the agreed start, zero before it.
+fn since(p: Peer, now: u64) -> u64 {
+    match p.zero {
+        Some(z) => int.saturating_sub(now, z),
+        None => 0,
+    }
+}
+
+// ---- the case's actions ----------------------------------------------------------------------
+
+/// The reader leaves: it asks the sender to stop and reads no more.
+fn leave(mut p: Peer, now: u64, i: u64, how: End) -> Result[(), String] {
+    let r = p.receives[i]
+    if r.opened == None {
+        p.receives[i].leaves = Some(how)
+    } else if r.end == Unfinished {
+        iroh.stop(mut p.e, handle(r.conn), quic.StreamId(r.id), 0) ?=> |e| bench.label(e)
+        ended(mut p, now, i, how)
+    }
+    Ok(())
+}
+
+/// The sender ends the stream after what it has already queued.
+fn finish(mut p: Peer, i: u64) {
+    if p.sends[i].state == Asked || p.sends[i].state == Sending {
+        p.sends[i].limit = Some(p.sends[i].sent)
+        p.sends[i].hold = false
+        p.sends[i].writable = true
+    }
+}
+
+fn act(mut p: Peer, now: u64, row: u64) -> Result[(), String] {
+    let s = p.load.steps[row]
+    let mut mine = false
+    for i in 0u64 .. list.len(p.sends) {
+        let number = p.sends[i].number
+        if number < s.first || number >= s.first + s.count {
+            continue
+        }
+        match s.act {
+            Open(limit: limit, hold: hold) => {
+                p.sends[i].state = Asked
+                p.sends[i].limit = limit
+                p.sends[i].hold = hold
+                mine = true
+            },
+            Close => {
+                finish(mut p, i)
+                mine = true
+            },
+            Reset => {
+                if p.sends[i].state == Sending || p.sends[i].state == Finishing {
+                    let (c, id) = (p.sends[i].conn, p.sends[i].id)
+                    iroh.reset(mut p.e, handle(c), quic.StreamId(id), 0) ?=> |e| bench.label(e)
+                }
+                p.sends[i].state = Gone
+                mine = true
+            },
+            _ => (),
+        }
+    }
+    for i in 0u64 .. list.len(p.receives) {
+        let number = p.receives[i].number
+        if number < s.first || number >= s.first + s.count {
+            continue
+        }
+        match s.act {
+            Drain(bps) => {
+                p.receives[i].bps = bps
+                p.receives[i].tokens = 0
+                p.receives[i].paced = now
+                mine = true
+            },
+            Close => leave(mut p, now, i, Closed)?,
+            Stop => {
+                leave(mut p, now, i, Stopped)?
+                mine = true
+            },
+            _ => (),
+        }
+    }
+    if mine {
+        let at_ns = since(p, now)
+        list.push(mut p.acted, Acted(row, at_ns))
+    }
+    Ok(())
+}
+
+fn over(p: Peer, number: u64) -> bool {
+    for r in p.receives {
+        if r.number == number {
+            return r.end != Unfinished
+        }
+    }
+    false
+}
+
+fn actions(mut p: Peer, now: u64) -> Result[(), String] {
+    let t = since(p, now)
+    while p.next < list.len(p.load.steps) {
+        let s = p.load.steps[p.next]
+        if let Some(number) = s.after {
+            if p.load.client_sends[number] != p.client {
+                list.push(mut p.waits, p.next)
+            }
+        } else if t >= s.at_ns {
+            act(mut p, now, p.next)?
+        } else {
+            break
+        }
+        p.next += 1
+    }
+    if t >= p.load.end_ns && !p.ending {
+        p.ending = true
+        for i in 0u64 .. list.len(p.sends) {
+            finish(mut p, i)
+        }
+        for i in 0u64 .. list.len(p.receives) {
+            p.receives[i].bps = None
+        }
+    }
+    Ok(())
+}
+
+/// Actions that wait for a stream to be read to its end.
+fn followers(mut p: Peer, now: u64) -> Result[(), String] {
+    let mut i = 0u64
+    while i < list.len(p.waits) {
+        let row = p.waits[i]
+        if over(p, option.unwrap_or(p.load.steps[row].after, NEVER)) {
+            let _ = list.swap_remove(mut p.waits, i)
+            act(mut p, now, row)?
+        } else {
+            i += 1
+        }
+    }
+    Ok(())
+}
+
+// ---- receiving -------------------------------------------------------------------------------
+
+/// Gives each arriving stream its place once its header is whole.
+fn arrivals(mut p: Peer, now: u64) -> Result[(), String] {
+    let mut waiting: List[Fresh] = list.new()
+    let mut all = replace(mut p.fresh, list.new())
+    while let Some(take f) = list.pop(mut all) {
+        let mut one = take f
+        if !filled(mut p, mut one)? {
+            list.push(mut waiting, take one)
+            continue
+        }
+        let number: u64 = int.widen((list.word_be(one.head, 1) : u32))
+        let (conn, id) = (number_of(one.conn), stream_number(one.s))
+        if one.head[0] == CALL {
+            if one.fin {
+                return Error("call \(number) carries no request")
+            }
+            map.insert(mut p.roles, (one.conn, one.s), Serves(list.len(p.serving)))
+            list.push(
+                mut p.serving,
+                Serving(
+                    call: number,
+                    conn,
+                    id,
+                    got: 0,
+                    replied: 0,
+                    asked: false,
+                    readable: true,
+                    writable: true,
+                    done: false,
+                ),
+            )
+            continue
+        }
+        let mut at: Option[u64] = None
+        for i in 0u64 .. list.len(p.receives) {
+            if p.receives[i].number == number && p.receives[i].opened == None {
+                at = Some(i)
+            }
+        }
+        let Some(i) = at else {
+            return Error("a stream carries number \(number), which this peer does not await")
+        }
+        map.insert(mut p.roles, (one.conn, one.s), Receives(i))
+        let _ = iroh.write(mut p.e, one.conn, one.s, b"", true) ?=> |e| bench.label(e)
+        p.receives[i].conn = conn
+        p.receives[i].id = id
+        p.receives[i].opened = Some(since(p, now))
+        p.receives[i].readable = !one.fin
+        if let Some(how) = p.receives[i].leaves {
+            leave(mut p, now, i, how)?
+        } else if one.fin {
+            ended(mut p, now, i, Finished)
+        }
+    }
+    p.fresh = take waiting
+    Ok(())
+}
+
+/// Reads and checks what has arrived, within the reader's rate.
+fn read(mut p: Peer, now: u64, i: u64) -> Result[(), String] {
+    loop {
+        let r = p.receives[i]
+        let mut room = READ
+        if let Some(bps) = r.bps {
+            let tokens = std.order.min(r.tokens + (now - r.paced) * bps, BURST_NS * bps)
+            p.receives[i].tokens = tokens
+            p.receives[i].paced = now
+            room = std.order.min(READ, tokens / BIT_NS)
+            if room == 0 {
+                return Ok(())
+            }
+        }
+        // A read fills the buffer's spare capacity, so a paced one gets a buffer of its size.
+        let mut own: Bytes = list.new()
+        let mut buf = replace(mut p.scratch, b"")
+        list.clear(mut buf)
+        if room < READ {
+            own = replace(mut buf, list.with_capacity(room))
+        }
+        let fin = iroh.read(mut p.e, handle(r.conn), quic.StreamId(r.id), mut buf)
+            ?=> |e| bench.label(e)
+        let n = list.len(buf)
+        p.receives[i].bad += wrong(p.table, r.number, r.consumed, buf)
+        p.scratch = if room < READ {
+            take own
+        } else {
+            take buf
+        }
+        p.receives[i].consumed += n
+        if r.bps != None {
+            p.receives[i].tokens -= n * BIT_NS
+        }
+        add(mut p.consumed_bins, p.bins, since(p, now) / p.load.bin_ns, r.number, n)
+        if fin {
+            p.receives[i].readable = false
+            ended(mut p, now, i, Finished)
+            return Ok(())
+        }
+        if n < room {
+            p.receives[i].readable = false
+            return Ok(())
+        }
+    }
+}
+
+fn serve(mut p: Peer, calls: scenario.Calls, i: u64) -> Result[(), String] {
+    let s = p.serving[i]
+    let (c, id) = (handle(s.conn), quic.StreamId(s.id))
+    if s.readable && !s.asked {
+        p.serving[i].readable = false
+        list.clear(mut p.scratch)
+        let fin = iroh.read(mut p.e, c, id, mut p.scratch) ?=> |e| bench.label(e)
+        let got = s.got + list.len(p.scratch)
+        if got > calls.request_bytes
+            || wrong(p.table, s.call, s.got, p.scratch) > 0
+            || (fin && got != calls.request_bytes) {
+            iroh.reset(mut p.e, c, id, 1) ?=> |e| bench.label(e)
+            iroh.stop(mut p.e, c, id, 1) ?=> |e| bench.label(e)
+            p.serving[i].done = true
+            return Ok(())
+        }
+        p.serving[i].got = got
+        p.serving[i].asked = fin
+    }
+    while p.serving[i].asked && p.serving[i].writable && !p.serving[i].done {
+        let at = p.serving[i].replied
+        let want = std.order.min(calls.reply_bytes - at, WRITE)
+        let last = at + want == calls.reply_bytes
+        let n = iroh.write(mut p.e, c, id, pattern(p.table, s.call + 128, at, want), last)
+            ?=> |e| bench.label(e)
+        p.serving[i].replied += n
+        p.serving[i].done = last && n == want
+        p.serving[i].writable = n == want
+    }
+    Ok(())
+}
+
+// ---- sending ---------------------------------------------------------------------------------
+
+/// Opens the bulk streams that were asked for, as the peer's stream limit allows.
+fn admit(mut p: Peer, c: quic.ConnectionHandle) -> Result[(), String] {
+    for i in 0u64 .. list.len(p.sends) {
+        if p.sends[i].state != Asked {
+            continue
+        }
+        match iroh.open(mut p.e, c, true) {
+            Ok(s) => {
+                map.insert(mut p.roles, (c, s), Sends(i))
+                p.sends[i].conn = number_of(c)
+                p.sends[i].id = stream_number(s)
+                p.sends[i].state = Sending
+                p.sends[i].writable = true
+            },
+            Error(Quic(Limit)) => return Ok(()),
+            Error(e) => return Error(bench.label(e)),
+        }
+    }
+    Ok(())
+}
+
+/// Queues one piece of a stream. True if the transport took all of it.
+fn push(mut p: Peer, t: u64, i: u64) -> Result[bool, String] {
+    let s = p.sends[i]
+    let (c, id) = (handle(s.conn), quic.StreamId(s.id))
+    if s.head < HEAD {
+        let head = header(BULK, s.number)
+        let n = iroh.write(mut p.e, c, id, list.slice(head, s.head, HEAD), false)
+            ?=> |e| bench.label(e)
+        p.sends[i].head += n
+        p.sends[i].writable = s.head + n == HEAD
+        return Ok(p.sends[i].writable)
+    }
+    let left = match s.limit {
+        Some(limit) => limit - s.sent,
+        None => NEVER,
+    }
+    if left == 0 && s.hold {
+        p.sends[i].writable = false
+        return Ok(false)
+    }
+    let want = std.order.min(left, WRITE)
+    let last = want == left && !s.hold
+    let n = iroh.write(mut p.e, c, id, pattern(p.table, s.number, s.sent, want), last)
+        ?=> |e| bench.label(e)
+    p.sends[i].sent += n
+    add(mut p.sent_bins, p.bins, t / p.load.bin_ns, s.number, n)
+    if n < want {
+        p.sends[i].writable = false
+    } else if last {
+        p.sends[i].writable = false
+        p.sends[i].state = Finishing
+    }
+    Ok(p.sends[i].writable)
+}
+
+/// One piece of each stream in turn until none can take more, from a new first stream each time.
+fn fill(mut p: Peer, t: u64) -> Result[(), String] {
+    let n = list.len(p.sends)
+    p.turns += 1
+    let mut more = n > 0
+    while more {
+        more = false
+        for k in 0u64 .. n {
+            let i = (p.turns + k) % n
+            if p.sends[i].state == Sending && p.sends[i].writable {
+                if push(mut p, t, i)? {
+                    more = true
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn ask(
+    mut p: Peer,
+    c: quic.ConnectionHandle,
+    t: u64,
+    calls: scenario.Calls,
+    n: u64,
+) -> Result[bool, String] {
+    if p.calls[n].id == None {
+        match iroh.open(mut p.e, c, true) {
+            Ok(s) => {
+                map.insert(mut p.roles, (c, s), Calls(n))
+                p.calls[n].conn = number_of(c)
+                p.calls[n].id = Some(stream_number(s))
+                p.calls[n].writable = true
+            },
+            Error(Quic(Limit)) => return Ok(false),
+            Error(e) => return Error(bench.label(e)),
+        }
+    }
+    let (c, id) = (handle(p.calls[n].conn), quic.StreamId(option.unwrap(p.calls[n].id)))
+    let whole = HEAD + calls.request_bytes
+    if p.calls[n].writable && p.calls[n].sent == None {
+        let mut request = header(CALL, n)
+        list.append(mut request, pattern(p.table, n, 0, calls.request_bytes))
+        let rest = list.slice(request, p.calls[n].at, whole)
+        let took = iroh.write(mut p.e, c, id, rest, true) ?=> |e| bench.label(e)
+        p.calls[n].at += took
+        p.calls[n].writable = false
+        if p.calls[n].at == whole {
+            p.calls[n].sent = Some(t)
+        }
+    }
+    if p.calls[n].readable {
+        p.calls[n].readable = false
+        list.clear(mut p.scratch)
+        let fin = iroh.read(mut p.e, c, id, mut p.scratch) ?=> |e| bench.label(e)
+        let at = p.calls[n].got
+        let got = at + list.len(p.scratch)
+        p.calls[n].got = got
+        if got > calls.reply_bytes || wrong(p.table, n + 128, at, p.scratch) > 0 {
+            p.calls[n].outcome = Mismatch
+        } else if fin {
+            p.calls[n].outcome = if got == calls.reply_bytes {
+                Ok
+            } else {
+                Mismatch
+            }
+            p.calls[n].done = Some(t)
+        }
+    }
+    Ok(true)
+}
+
+/// Makes the calls that are due, in order, and gives up those whose time has run out.
+fn call(
+    mut p: Peer,
+    c: quic.ConnectionHandle,
+    t: u64,
+    calls: scenario.Calls,
+) -> Result[(), String] {
+    loop {
+        let due = next_call(p, calls)
+        if due > t {
+            break
+        }
+        list.push(mut p.open_calls, list.len(p.calls))
+        list.push(
+            mut p.calls,
+            Call(
+                due,
+                conn: 0,
+                id: None,
+                at: 0,
+                got: 0,
+                writable: false,
+                readable: false,
+                sent: None,
+                done: None,
+                outcome: Pending,
+            ),
+        )
+    }
+    let mut room = true
+    let mut still: List[u64] = list.with_capacity(list.len(p.open_calls))
+    let open = replace(mut p.open_calls, list.new())
+    for n in open {
+        let asked = p.calls[n].id != None
+        if p.calls[n].outcome == Pending && (room || asked) {
+            let went = ask(mut p, c, t, calls, n)?
+            room = room && went
+        }
+        if p.calls[n].outcome == Pending {
+            if t < p.calls[n].due + calls.timeout_ms * MS {
+                list.push(mut still, n)
+                continue
+            }
+            p.calls[n].outcome = if p.calls[n].sent == None {
+                Missed
+            } else {
+                Timeout
+            }
+        }
+        if p.calls[n].outcome == Ok {
+            continue
+        }
+        // Either half may already have ended, which leaves nothing to abandon.
+        if let Some(id) = p.calls[n].id {
+            let _ = iroh.reset(mut p.e, handle(p.calls[n].conn), quic.StreamId(id), 0)
+            let _ = iroh.stop(mut p.e, handle(p.calls[n].conn), quic.StreamId(id), 0)
+        }
+    }
+    p.open_calls = take still
+    Ok(())
+}
+
+/// When the next call is due, NEVER after the last.
+fn next_call(p: Peer, calls: scenario.Calls) -> u64 {
+    let due = calls.from_ms * MS + list.len(p.calls) * calls.period_us * 1000
+    if due < calls.to_ms * MS {
+        due
+    } else {
+        NEVER
+    }
+}
+
+// ---- one turn --------------------------------------------------------------------------------
+
+/// Runs the application at `now`: due actions, arrivals, reads, then small calls before bulk.
+fn turn(mut p: Peer, now: u64) -> Result[(), String] {
+    notes(mut p, now)?
+    let (Some(zero), Some(c)) = (p.zero, p.main) else {
+        return Ok(())
+    }
+    if now < zero {
+        return Ok(())
+    }
+    let t = now - zero
+    actions(mut p, now)?
+    arrivals(mut p, now)?
+    for i in 0u64 .. list.len(p.receives) {
+        if p.receives[i].opened != None
+            && p.receives[i].end == Unfinished
+            && p.receives[i].readable {
+            read(mut p, now, i)?
+        }
+    }
+    followers(mut p, now)?
+    if let Some(calls) = p.load.calls {
+        for i in 0u64 .. list.len(p.serving) {
+            if !p.serving[i].done {
+                serve(mut p, calls, i)?
+            }
+        }
+    }
+    admit(mut p, c)?
+    if let Some(calls) = p.load.calls {
+        if p.client {
+            call(mut p, c, t, calls)?
+        }
+    }
+    fill(mut p, t)?
+    if !p.client && !p.left && finished(p) {
+        p.left = true
+        note(mut p, c, BYE, t)?
+    }
+    Ok(())
+}
+
+/// When the application next has something to do without new input.
+fn next_look(p: Peer, now: u64) -> u64 {
+    let mut at = now + SLICE_NS
+    let Some(zero) = p.zero else {
+        return at
+    }
+    if now < zero {
+        return std.order.min(at, zero)
+    }
+    if p.next < list.len(p.load.steps) {
+        at = std.order.min(at, zero + p.load.steps[p.next].at_ns)
+    }
+    if !p.ending {
+        at = std.order.min(at, zero + p.load.end_ns)
+    }
+    if let Some(calls) = p.load.calls {
+        let due = next_call(p, calls)
+        if p.client && due != NEVER {
+            at = std.order.min(at, zero + due)
+        }
+    }
+    for r in p.receives {
+        if r.readable && r.end == Unfinished && r.opened != None {
+            if let Some(bps) = r.bps {
+                if bps > 0 {
+                    at = std.order.min(at, now + PACE_NS)
+                }
+            }
+        }
+    }
+    std.order.max(at, now)
+}
+
+/// Whether everything the case asks of this peer has happened.
+fn finished(p: Peer) -> bool {
+    if !p.ending
+        || p.next < list.len(p.load.steps)
+        || !list.is_empty(p.waits)
+        || !list.is_empty(p.open_calls) {
+        return false
+    }
+    for s in p.sends {
+        if s.state != Gone {
+            return false
+        }
+    }
+    for r in p.receives {
+        if r.end == Unfinished {
+            return false
+        }
+    }
+    true
+}
+
+fn facts(take p: Peer, now: u64) -> Facts {
+    let at = since(p, now)
+    let conn = match p.main {
+        Some(c) => number_of(c),
+        None => 0,
+    }
+    let Peer(
+        rtt,
+        acted: take acted,
+        sends: take sends,
+        receives: take receives,
+        calls: take calls,
+        serving: take serving,
+        bins,
+        sent_bins: take sent_bins,
+        consumed_bins: take consumed_bins,
+        ..,
+    ) = take p
+    Facts(
+        conn,
+        rtt_ns: rtt,
+        acted: take acted,
+        sends: take sends,
+        receives: take receives,
+        calls: take calls,
+        served: take serving,
+        bins,
+        sent_bins: take sent_bins,
+        consumed_bins: take consumed_bins,
+        end_ns: at,
+    )
+}
+
+// ---- over UDP --------------------------------------------------------------------------------
+
+type Job: cross {
+    client: bool,
+    clock: Clock,
+    r: Random,
+    sock: UdpSocket,
+    key: Secret[Bytes],
+    public: Bytes,
+    other: Bytes,
+    server_at: Addr,
+    load: scenario.Load
+}
+
+/// Drives one peer until both are done, or until the tail has passed. What had not ended by
+/// then is unfinished in the facts.
+fn drive(take job: Job) -> Result[Facts, String] waits {
+    let Job(
+        client,
+        clock,
+        r,
+        sock: take given,
+        key: take key,
+        public: take public,
+        other: take other,
+        server_at,
+        load: take load,
+    ) = take job
+    let mut sock = take given
+    let made = iroh.from_key_with(r, exchange.ALPN, take key, public, settings(load))
+        ?=> |e| bench.label(e)
+    let mut p = peer(client, take made, load)
+    let begun = host.mono_ns(clock)
+    if client {
+        p.main = Some(iroh.dial(mut p.e, begun, server_at, other) ?=> |e| bench.label(e))
+    } else {
+        iroh.allow(mut p.e, other) ?=> |e| bench.label(e)
+    }
+    let mut events: List[quic.Event] = list.new()
+    let mut until = begun
+    loop {
+        iroh.drive(mut p.e, clock, mut sock, mut events, until) ?=> |e| bench.label(e)
+        let now = host.mono_ns(clock)
+        let closed = heard(mut p, now, mut events)?
+        if closed {
+            if client || !finished(p) {
+                return Error("the other peer closed the connection early")
+            }
+            return Ok(facts(take p, now))
+        }
+        turn(mut p, now)?
+        let last = match p.zero {
+            Some(z) => z + load.end_ns + load.tail_ns,
+            None => begun + SETUP_NS,
+        }
+        let done = client && p.bye && finished(p)
+        let patience = if client || !finished(p) {
+            0
+        } else {
+            GRACE_NS
+        }
+        if done || now > last + patience {
+            if p.zero == None {
+                return Error("the peers did not agree on a start")
+            }
+            if let Some(c) = p.main {
+                iroh.close(mut p.e, c, 0)
+                bench.flush(mut p.e, clock, mut sock)
+            }
+            return Ok(facts(take p, now))
+        }
+        until = next_look(p, now)
+    }
+}
+
+/// Runs a case between two endpoints in their own units, the server bound to `server`.
+/// Returns the client's facts, then the server's.
+pub fn run(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+    r: Random,
+    server: Ip,
+    load: scenario.Load,
+) -> Result[(Facts, Facts), String] waits {
+    let mtu = settings(load).max_mtu
+    let options = iroh.udp_options(net.udp_defaults(), mtu)
+    let (
+        take far,
+        server_at,
+    ) = host.udp_bind(n, Addr(ip: server, port: 0), clone(options))
+        ?=> |_| "cannot bind the server's address"
+    let (
+        take near,
+        _,
+    ) = host.udp_bind(n, std.net.localhost(0), take options)
+        ?=> |_| "cannot bind the client's address"
+    let mut client_id: Bytes = list.with_capacity(iroh.ID_BYTES)
+    let mut server_id: Bytes = list.with_capacity(iroh.ID_BYTES)
+    let uses = "sign(ed25519) tls_serve"
+    let client_key = secret.sign_key(Ed25519, r, uses, mut client_id) ?=> |_| "cannot make a key"
+    let server_key = secret.sign_key(Ed25519, r, uses, mut server_id) ?=> |_| "cannot make a key"
+    let ours = Job(
+        client: true,
+        clock,
+        r,
+        sock: take near,
+        key: take client_key,
+        public: clone(client_id),
+        other: clone(server_id),
+        server_at,
+        load: clone(load),
+    )
+    let theirs = Job(
+        client: false,
+        clock,
+        r,
+        sock: take far,
+        key: take server_key,
+        public: take server_id,
+        other: take client_id,
+        server_at,
+        load: clone(load),
+    )
+    let Ok(take serving) = task.spawn_unit(tasks, bytes PEER_BYTES, take theirs, drive) else {
+        return Error("no room for the server")
+    }
+    let Ok(take calling) = task.spawn_unit(tasks, bytes PEER_BYTES, take ours, drive) else {
+        return Error("no room for the client")
+    }
+    let first = joined(take calling)
+    let second = joined(take serving)
+    match (take first, take second) {
+        (Ok(take a), Ok(take b)) => Ok((take a, take b)),
+        (Error(a), Error(b)) => Error("client: \(a); server: \(b)"),
+        (Error(a), _) => Error("client: \(a)"),
+        (_, Error(b)) => Error("server: \(b)"),
+    }
+}
+
+fn joined(take t: Task[Result[Facts, String]]) -> Result[Facts, String] waits {
+    match task.join(take t) {
+        Ok(take r) => take r,
+        Error(_) => Error("the peer's task failed"),
+    }
+}
