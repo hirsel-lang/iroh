@@ -212,10 +212,10 @@ jobs:
         hirsel.ai/relay@1/laws/v3_login_binds_the_canonical_url_and_keeps_later_frames
         hirsel.ai/relay@1/laws/version_refusals_come_before_signing
         hirsel.ai/relay_transport@1/laws/another_endpoint_cannot_use_the_login
-        hirsel.ai/relay_transport@1/laws/blocked_relay_drive_faults_within_one_write_budget
+        hirsel.ai/relay_transport@1/laws/blocked_relay_drive_returns_and_faults_at_the_write_deadline
         hirsel.ai/relay_transport@1/laws/blocked_relay_write_faults_once_beside_a_direct_stream
+        hirsel.ai/relay_transport@1/laws/blocked_relay_write_leaves_direct_pings_and_timers_running
         hirsel.ai/relay_transport@1/laws/dead_relay_leaves_direct_udp_working
-        hirsel.ai/relay_transport@1/laws/drive_write_budget_caps_successive_writes
         hirsel.ai/relay_transport@1/laws/keepalive_notices_a_silent_relay
         hirsel.ai/relay_transport@1/laws/one_stream_moves_between_relay_and_direct_paths
         hirsel.ai/relay_transport@1/laws/relabeled_datagrams_are_refused
@@ -230,6 +230,7 @@ jobs:
         hirsel.ai/relay_transport@1/laws/stripped_ecn_bits_fail_validation
         hirsel.ai/relay_transport@1/laws/ungranted_peer_never_reaches_the_endpoint
         hirsel.ai/relay_transport@1/laws/wire_survives_loss_on_approved_paths
+        hirsel.ai/relay_transport@1/laws/write_wait_is_shared_by_successive_writes
         hirsel.ai/relay_transport@1/relay_transport/only_issued_addresses_route
         hirsel.ai/relay_transport@1/relay_transport/reused_slots_never_route_stale_addresses
         hirsel.ai/relay_wire@1/laws/batch_datagrams
@@ -355,7 +356,7 @@ jobs:
         hirsel.ai/path_keys@1/laws/second_update_before_answer_is_key_update_error
         hirsel.ai/path_keys@1/laws/stale_update_number_is_key_update_error
         hirsel.ai/path_keys@1/laws/vectors_and_path_zero_parity
-      floors: '{"bench --grant Clock --grant Random --grant Tasks --grant Net":15,"examples/peer":8,"examples/transfer --grant Random --grant Clock --grant Net":13,"iroh --grant Random --grant Clock --grant Net":22,"libs/blake3":12,"libs/exchange":10,"libs/nat_traversal":13,"libs/packet_relay/service --grant Fs --grant Tasks --grant Stdout":14,"libs/path_driver --grant Clock --grant Net":2,"libs/paths":26,"libs/relay --grant Clock --grant Tasks --grant Net":12,"libs/relay_transport --grant Random --grant Clock --grant Tasks --grant Net":21,"libs/relay_wire":19,"tests/direct --grant Clock --grant Random --grant Tasks --grant Net":10,"tests/network_lab --grant Clock --grant Random --grant Net":67,"tests/relay_ledger/udp --grant Fs --grant Clock --grant Random --grant Stdout --grant Net":1,"libs/multipath":16,"libs/path_keys":6}'
+      floors: '{"bench --grant Clock --grant Random --grant Tasks --grant Net":15,"examples/peer":8,"examples/transfer --grant Random --grant Clock --grant Net":13,"iroh --grant Random --grant Clock --grant Net":22,"libs/blake3":12,"libs/exchange":10,"libs/nat_traversal":13,"libs/packet_relay/service --grant Fs --grant Tasks --grant Stdout":14,"libs/path_driver --grant Clock --grant Net":2,"libs/paths":26,"libs/relay --grant Clock --grant Tasks --grant Net":12,"libs/relay_transport --grant Random --grant Clock --grant Tasks --grant Net":22,"libs/relay_wire":19,"tests/direct --grant Clock --grant Random --grant Tasks --grant Net":10,"tests/network_lab --grant Clock --grant Random --grant Net":67,"tests/relay_ledger/udp --grant Fs --grant Clock --grant Random --grant Stdout --grant Net":1,"libs/multipath":16,"libs/path_keys":6}'
       corpus: |-
         libs/blake3 --exact hirsel.ai/blake3@1/laws/official_hash_vectors
         libs/blake3 --exact hirsel.ai/blake3@1/laws/official_keyed_hash_vectors

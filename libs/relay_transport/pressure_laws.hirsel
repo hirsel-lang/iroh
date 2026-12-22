@@ -14,9 +14,8 @@ const PONG_FRAME: u64 = 15
 /// leave are lost from the count or written again; or the direct stream stops behind the
 /// blocked relay.
 /// oracle: The kernel's TCP buffers: a relay that reads nothing makes a write block once the
-/// Pongs the client wrote fill them. The TLS layer takes the message that fills the path at
-/// its deadline and the next write fails at its own, so drives wait out one or two
-/// `write_ms`, only after the stall, and the drive that faults waits at least one. The
+/// Pongs the client wrote fill them. The frame that fills the path has `write_ms` to leave,
+/// so the fault comes at least that long after the stall. The
 /// relay's count of Pings it sent bounds the Pongs. The socket's count of what left, plus
 /// what was written to the relay, plus what was dropped, equals every datagram committed. The
 /// direct receiver reads exactly the bytes written, through FIN, with the second half written
@@ -77,6 +76,7 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
     let mut stalled = false
     let mut faults = 0u64
     let mut blocked = 0u64
+    let mut stalled_at = 0u64
     let mut waited = 0u64
     let mut answered = 0u64
     let deadline = host.mono_ns(c) + 30 * SECOND
@@ -104,7 +104,7 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
                     fail("a relay write timed out while the relay was reading")
                 }
                 faults += 1
-                blocked = took
+                blocked = host.mono_ns(c) - stalled_at
                 answered = relay_transport.pongs(a.t)
                 to_d.released = BYTES
             },
@@ -122,6 +122,7 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
             command(hub, Stall(0))
             command(hub, Flood(0))
             stalled = true
+            stalled_at = host.mono_ns(c)
         }
         if at_d.fin && faults > 0 && relay_transport.drops(a.t, RelayDown) > 0 {
             break
@@ -132,7 +133,7 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
         fail("the direct stream did not deliver its bytes through FIN beside the blocked relay")
     }
     if blocked < WRITE_MS * MS {
-        fail("the faulting drive did not wait out the relay write deadline")
+        fail("the relay write faulted before its deadline")
     }
     if waited >= 3 * WRITE_MS * MS {
         fail("drives waited on the blocked relay longer than two write deadlines")
@@ -160,6 +161,279 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
     assert(committed == ledger.accepted + relayed + down)
 }
 
+/// The relay write deadline for the overlap law: under the second the fixture's flood waits
+/// for the client to read, so the client's own deadline ends the session.
+const LONG_WRITE_MS: u64 = 800
+
+/// Time between the direct peer's pings, and between the dials to a socket that never answers.
+const PING_EVERY: u64 = 5000000
+
+const DIAL_EVERY: u64 = 75000000
+
+/// Dials enough that a probe falls due throughout the first seconds after the stall.
+const DIALS: u64 = 30
+
+/// RFC 9002 6.2.2: with no RTT sample the first probe is due 333 + 4 * 166.5 ms after the
+/// Initial it repeats.
+const FIRST_PTO: u64 = 999000000
+
+/// Scheduling slack kept clear of each end of the blocked window.
+const EDGE: u64 = 50000000
+
+type PeerJob: send {
+    net: Net,
+    clock: Clock,
+    random: Random,
+    client: Bytes,
+    deadline: u64,
+    ready: Sender[(Bytes, Addr, Addr)],
+    stop: Receiver[()]
+}
+
+/// When each 8-byte ping was written and its echo read, and when each datagram reached the
+/// silent socket with the connection ID it was sent to.
+type Observed: send {
+    sent: List[u64],
+    echoed: List[u64],
+    initials: List[(Bytes, u64)]
+}
+
+/// A direct peer on its own task, so its clock runs while the client is inside a drive. It
+/// writes one ping every `PING_EVERY` whether or not earlier ones were answered.
+fn observe(take job: PeerJob) -> Observed waits {
+    let PeerJob(
+        net: n,
+        clock: c,
+        random: r,
+        client: take client,
+        deadline,
+        ready: take ready,
+        stop: take stop,
+    ) = take job
+    let (take sock, at) = bound(n)
+    let mut udp = take sock
+    let (take quiet, quiet_at) = bound(n)
+    let mut silent = take quiet
+    let mut e = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+    result.unwrap(iroh.allow(mut e, client))
+    let _ = channel.send(ready, (iroh.id(e), at, quiet_at))
+    let mut o = Observed(sent: list.new(), echoed: list.new(), initials: list.new())
+    let mut events: List[quic.Event] = list.new()
+    let mut stream: Option[(quic.ConnectionHandle, quic.StreamId)] = None
+    let mut got: Bytes = list.with_capacity(65536)
+    let mut buf: Bytes = list.with_capacity(131072)
+    let mut packets: List[UdpPacket] = list.with_capacity(32)
+    let mut due = 0u64
+    while host.mono_ns(c) < deadline {
+        if let Ok(()) = channel.try_receive(stop) {
+            break
+        }
+        result.unwrap(iroh.drive(mut e, c, mut udp, mut events, host.mono_ns(c) + MS))
+        for ev in events {
+            match ev {
+                Connected(c: h, ..) => {
+                    stream = Some((h, result.unwrap(iroh.open(mut e, h, true))))
+                },
+                Closed(..) => fail("the direct connection closed beside the blocked relay"),
+                _ => {},
+            }
+        }
+        list.clear(mut events)
+        let now = host.mono_ns(c)
+        if let Some((h, s)) = stream {
+            let _ = result.unwrap(iroh.read(mut e, h, s, mut got))
+            while list.len(o.echoed) < list.len(got) / 8 {
+                let i = list.len(o.echoed)
+                let echoed: u64 = list.word_le(got, i * 8)
+                if echoed != i {
+                    fail("the direct echo lost, repeated or reordered a ping")
+                }
+                list.push(mut o.echoed, now)
+            }
+            if now >= due {
+                let mut word: Bytes = list.with_capacity(8)
+                let i: u64 = list.len(o.sent)
+                list.put_word_le(mut word, i)
+                if result.unwrap(iroh.write(mut e, h, s, word, false)) != 8 {
+                    fail("a ping did not fit the send budget")
+                }
+                list.push(mut o.sent, now)
+                due = now + PING_EVERY
+            }
+        }
+        list.clear(mut buf)
+        list.clear(mut packets)
+        let _ = result.unwrap(host.udp_try_recv(mut silent, mut buf, mut packets))
+        for p in packets {
+            let UdpPacket(at: start, ..) = p
+            let id_len: u64 = int.widen(buf[start + 5])
+            let id = clone(list.slice(buf, start + 6, start + 6 + id_len))
+            list.push(mut o.initials, (take id, now))
+        }
+    }
+    o
+}
+
+/// bug: While a relay write waits for a relay that takes nothing, the combined drive neither
+/// reads its UDP socket nor runs the endpoint's timers, so a direct ping that arrived during
+/// the write and a probe that fell due during it both wait for the relay's write timeout.
+/// oracle: The write that faulted the session had `write_ms` to finish and no byte left in
+/// that time, so the relay was blocked from the fault back to the last relay write that
+/// returned, for `write_ms` at least. The peer writes pings from its own task and clock; every
+/// ping written inside that window must be echoed before the fault. RFC 9002 6.2.2 puts the
+/// first probe of an unanswered dial 999 ms after its Initial; every one due inside the window
+/// must reach the silent socket before the fault.
+@test
+fn blocked_relay_write_leaves_direct_pings_and_timers_running(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    let hub = start_relay(n, c, tasks, 1, 20000)
+    let mut s = relay_transport.defaults()
+    s.write_ms = int.truncate(LONG_WRITE_MS)
+    s.receive = 1024
+    let mut a = node(n, c, r, hub, take s)
+    let (take sock, _) = bound(n)
+    let mut a_udp = take sock
+    let (
+        take ready_tx,
+        take ready,
+    ): (Sender[(Bytes, Addr, Addr)], Receiver[(Bytes, Addr, Addr)]) = channel.new(1)
+    let (take stop, take stop_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let peer = task.spawn(
+        tasks,
+        bytes 33554432,
+        PeerJob(
+            net: n,
+            clock: c,
+            random: r,
+            client: iroh.id(a.e),
+            deadline: host.mono_ns(c) + 15 * SECOND,
+            ready: take ready_tx,
+            stop: take stop_rx,
+        ),
+        observe,
+    )
+    let Ok((take peer_id, peer_at, silent_at)) = channel.receive(ready) else {
+        fail("the direct peer did not start")
+    }
+    let _ = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), peer_at, peer_id))
+    let mut far: Bytes = list.with_capacity(32)
+    let _ = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut far))
+    let mut stream: Option[(quic.ConnectionHandle, quic.StreamId)] = None
+    let mut echo: Bytes = list.with_capacity(65536)
+    let mut echoed = 0u64
+    let mut answered = 0u64
+    let mut wrote_at = 0u64
+    let mut fault_at = 0u64
+    let mut faults = 0u64
+    let mut dialed = 0u64
+    let start = host.mono_ns(c)
+    let mut stalled = false
+    let deadline = start + 10 * SECOND
+    while host.mono_ns(c) < deadline {
+        let now = host.mono_ns(c)
+        if dialed < DIALS && now >= start + dialed * DIAL_EVERY {
+            let _ = result.unwrap(iroh.dial(mut a.e, now, silent_at, far))
+            dialed += 1
+        }
+        if !stalled && now >= start + SECOND {
+            command(hub, Stall(0))
+            command(hub, Flood(0))
+            stalled = true
+        }
+        match relay_transport.drive_udp(mut a.t, mut a.e, c, mut a_udp, mut a.events, now + MS) {
+            Ok(()) => {},
+            Error(Relay(Socket(Network(TimedOut)))) => {
+                faults += 1
+                fault_at = host.mono_ns(c)
+            },
+            Error(_) => fail("a combined drive failed other than by a relay write timeout"),
+        }
+        if relay_transport.pongs(a.t) != answered && fault_at == 0 {
+            answered = relay_transport.pongs(a.t)
+            wrote_at = host.mono_ns(c)
+        }
+        for ev in a.events {
+            if let Opened(c: h, s: id, ..) = ev {
+                stream = Some((h, id))
+            }
+        }
+        list.clear(mut a.events)
+        if let Some((h, id)) = stream {
+            let _ = result.unwrap(iroh.read(mut a.e, h, id, mut echo))
+            if echoed < list.len(echo) {
+                let rest = list.slice(echo, echoed, list.len(echo))
+                echoed += result.unwrap(iroh.write(mut a.e, h, id, rest, false))
+            }
+        }
+        if fault_at != 0 && host.mono_ns(c) >= fault_at + 100 * MS {
+            break
+        }
+    }
+    let _ = channel.send(stop, ())
+    let o = match task.join(take peer) {
+        Ok(take o) => take o,
+        Error(_) => fail("the direct peer failed"),
+    }
+    let seen = stop_relay(take hub)
+    assert(faults == 1 && seen[0].trouble == None)
+    if answered * PONG_FRAME < 65536 {
+        fail("a relay write blocked before the unread Pongs could fill a TCP buffer")
+    }
+    let from = order.max(wrote_at, fault_at - LONG_WRITE_MS * MS) + EDGE
+    let to = fault_at - EDGE
+    if to < from + LONG_WRITE_MS * MS / 2 {
+        fail("the relay was not blocked for long enough before the fault")
+    }
+    let mut pings = 0u64
+    let mut late = 0u64
+    let mut worst = 0u64
+    for i in 0 .. list.len(o.sent) {
+        if o.sent[i] >= from && o.sent[i] < to {
+            pings += 1
+            if i >= list.len(o.echoed) || o.echoed[i] >= fault_at {
+                late += 1
+            }
+            if i < list.len(o.echoed) {
+                worst = order.max(worst, o.echoed[i] - o.sent[i])
+            }
+        }
+    }
+    let mut timers = 0u64
+    let mut missed = 0u64
+    for i in 0 .. list.len(o.initials) {
+        let (id, first) = o.initials[i]
+        let mut earlier = false
+        for j in 0 .. i {
+            earlier = earlier || o.initials[j].0 == id
+        }
+        let due = first + FIRST_PTO
+        if earlier || due < from || due >= to {
+            continue
+        }
+        timers += 1
+        let mut fired = false
+        for j in i + 1 .. list.len(o.initials) {
+            let (other, at) = o.initials[j]
+            fired = fired || (other == id && at >= first + FIRST_PTO / 2 && at < fault_at)
+        }
+        if !fired {
+            missed += 1
+        }
+    }
+    if pings < 20 || timers == 0 {
+        fail("no direct ping or no probe fell inside the blocked relay write")
+    }
+    if late > 0 || missed > 0 {
+        fail(
+            "\(late) of \(pings) direct pings (worst \(worst / 1000) us) and \(missed) of \(timers) probes waited for the blocked relay write",
+        )
+    }
+}
+
 type DelayedPing: send {
     clock: Clock,
     at: u64,
@@ -176,15 +450,14 @@ fn send_delayed_ping(take p: DelayedPing) -> Sender[Command] waits {
     take commands
 }
 
-/// bug: Successive relay writes in one drive each get a fresh `write_ms` deadline, so partial
-/// stalls or a write that commits at its deadline let one drive wait out multiple `write_ms`;
-/// or non-write time between writes drains the budget and faults healthy writes.
-/// oracle: the drive write-budget contract: one drive starts with `write_ms` of write budget,
+/// bug: Successive relay writes in one drive each wait afresh, so partial stalls hold the
+/// socket for a multiple of the drive's bound; or time between writes counts against it.
+/// oracle: the drive's bound on relay writes: it starts with a fixed wait,
 /// each write gets `now + remaining` (saturating at `u64` max), only time elapsed inside the
 /// write reduces the remaining budget, equal or backward timestamps leave it intact, and once
-/// exhausted the deadline is `now` so the next write fails immediately without another wait.
+/// exhausted the deadline is `now` so the next write does not wait.
 @test
-fn drive_write_budget_caps_successive_writes() -> Result[(), ()] {
+fn write_wait_is_shared_by_successive_writes() -> Result[(), ()] {
     let budget0 = WRITE_MS * MS
     let t0 = 1000 * SECOND
     assert(relay_transport.write_deadline(t0, budget0) == t0 + budget0)
@@ -209,16 +482,16 @@ fn drive_write_budget_caps_successive_writes() -> Result[(), ()] {
     Ok(())
 }
 
-/// bug: A drive that blocks on one relay write gives the next write in the same drive a fresh
-/// `write_ms` deadline, so a single blocked drive waits at least `2 * write_ms` (and more if
-/// writes trickle); or a read wait longer than `write_ms` consumes the write budget and faults
-/// a healthy Pong reply.
+/// bug: A drive waits out a blocked relay write, so the endpoint's timers do not run; each
+/// drive that resumes the write gives it a fresh `write_ms`, so it never faults; or a read
+/// wait longer than `write_ms` counts against the write and faults a healthy Pong reply.
 /// oracle: A Ping arriving after a read wait exceeding `write_ms` is answered cleanly on the
 /// same drive without faulting. Once the relay stops reading and floods Pings until the TCP
-/// path fills, the faulting drive waits out at least one `write_ms` and strictly less than
-/// two `write_ms`, faults with `Socket(Network(TimedOut))`, and stops answering Pings.
+/// path fills, every drive returns in less than one `write_ms`. The fault comes at least one
+/// `write_ms` after the stall and less than two after the last Pong was accepted, is
+/// `Socket(Network(TimedOut))`, and stops the answers to Pings.
 @test
-fn blocked_relay_drive_faults_within_one_write_budget(
+fn blocked_relay_drive_returns_and_faults_at_the_write_deadline(
     n: Net,
     c: Clock,
     r: Random,
@@ -273,24 +546,27 @@ fn blocked_relay_drive_faults_within_one_write_budget(
     }
     command(hub, Stall(0))
     command(hub, Flood(0))
+    let stalled_at = host.mono_ns(c)
     let mut faults = 0u64
-    let mut blocked = 0u64
-    let mut waited = 0u64
-    let mut answered = 0u64
-    let deadline = host.mono_ns(c) + 30 * SECOND
+    let mut answered = relay_transport.pongs(a.t)
+    let mut answered_at = stalled_at
+    let mut longest = 0u64
+    let mut faulted_at = 0u64
+    let deadline = stalled_at + 30 * SECOND
     while host.mono_ns(c) < deadline {
         let start = host.mono_ns(c)
         let driven = relay_transport.drive(mut a.t, mut a.e, c, mut a.events, start + 5 * MS)
-        let took = host.mono_ns(c) - start
-        if took >= WRITE_MS * MS {
-            waited += took
+        let end = host.mono_ns(c)
+        longest = order.max(longest, end - start)
+        if relay_transport.pongs(a.t) > answered {
+            answered = relay_transport.pongs(a.t)
+            answered_at = end
         }
         match driven {
             Ok(()) => {},
             Error(Relay(Socket(Network(TimedOut)))) => {
                 faults += 1
-                blocked = took
-                answered = relay_transport.pongs(a.t)
+                faulted_at = end
                 break
             },
             Error(_) => fail("the relay-only drive failed other than by a relay write timeout"),
@@ -298,14 +574,14 @@ fn blocked_relay_drive_faults_within_one_write_budget(
     }
     let seen = stop_relay(take hub)
     assert(faults == 1)
-    if blocked < WRITE_MS * MS {
-        fail("the faulting drive did not wait out the relay write budget")
+    if longest >= WRITE_MS * MS {
+        fail("a drive waited out the blocked relay write")
     }
-    if blocked >= 2 * WRITE_MS * MS {
-        fail("a single faulting drive waited longer than one write budget")
+    if faulted_at - stalled_at < WRITE_MS * MS {
+        fail("the relay write faulted before its deadline")
     }
-    if waited >= 3 * WRITE_MS * MS {
-        fail("drives waited on the blocked relay longer than two write deadlines")
+    if faulted_at - answered_at >= 2 * WRITE_MS * MS {
+        fail("the blocked relay write outlived its deadline")
     }
     match relay_transport.fault(a.t) {
         Some(Socket(Network(TimedOut))) => {},
