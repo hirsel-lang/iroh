@@ -45,7 +45,8 @@ pub type Error =
 
 /// A datagram the transport discarded, by reason. Each is counted.
 pub type Drop: key =
-/// Bound for the relay while no session was attached, or in a message whose write failed.
+/// Bound for the relay while no session was attached and still held after 3 s or pushed out
+/// by a newer one, or in a message whose write failed.
     RelayDown
     /// Bound for a relayed address whose route was forgotten or never bound.
     | Unrouted
@@ -111,6 +112,19 @@ const US: u64 = 1000
 const DOUBT_MS: u32 = 1000
 
 const PONG_AT_LEAST: u64 = 3000 * MS
+
+/// How long a datagram bound for the relay waits for a new session. The next login mostly
+/// lands sooner than QUIC's next probe, and by then QUIC has sent newer copies of older ones.
+const HOLD_NS: u64 = 3000 * MS
+
+const HOLD_MOST: u64 = 64
+
+type Held {
+    to: Addr,
+    ecn: u8,
+    since: u64,
+    data: Bytes,
+}
 
 type Probe {
     data: u64,
@@ -201,6 +215,8 @@ pub opaque type Transport {
     last_status: Option[u8],
     counts: Counts,
     pending: Option[Pending],
+    /// Datagrams bound for the relay while no session is up, oldest first.
+    held: List[Held],
     /// When the write of the posted relay frame times out.
     unsent: Option[u64],
     out: Bytes,
@@ -256,6 +272,7 @@ pub fn attach(
         last_status: None,
         counts: counts(),
         pending: None,
+        held: list.new(),
         unsent: None,
         out: list.with_capacity(batch * mtu),
         tx: list.with_capacity(batch + 1),
@@ -268,7 +285,8 @@ pub fn attach(
 }
 
 /// Replace the session with a new login to the same relay as the same endpoint. Routes,
-/// connections and counters carry over; the keepalive and relay notices start again.
+/// connections and counters carry over; the keepalive and relay notices start again. The next
+/// drive first sends the datagrams held while no session was up.
 pub fn reattach(mut t: Transport, take c: relay.Relay, now: u64) -> Result[(), Error] {
     let relay.Relay(session: take session, url: take url, endpoint: take own) = take c
     if own != t.own {
@@ -362,6 +380,11 @@ pub fn carried(t: Transport) -> (u64, u64, u64) {
 /// passed to `iroh.committed`.
 pkg fn committed(t: Transport) -> u64 {
     t.counts.committed
+}
+
+/// Datagrams reported as gone that wait for the next session.
+pkg fn held(t: Transport) -> u64 {
+    list.len(t.held)
 }
 
 /// Relay Pings answered.

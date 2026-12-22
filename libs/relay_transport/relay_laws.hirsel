@@ -412,7 +412,7 @@ fn relay_control_frames_take_effect(n: Net, c: Clock, r: Random, tasks: Tasks) w
         Error(Relay(Displaced)) => {},
         _ => fail("a relay-only drive without a session did not fail"),
     }
-    assert(relay_transport.drops(a.t, RelayDown) > 0)
+    assert(unsent(a.t) > 0)
     let seen = stop_relay(take hub)
     assert(list.len(seen[0].pongs) == 1 && seen[0].pongs[0] == 0x0102030405060708)
     assert(seen[0].trouble == None && seen[0].datagrams == 0)
@@ -537,7 +537,7 @@ fn dead_relay_leaves_direct_udp_working(n: Net, c: Clock, r: Random, tasks: Task
         result.unwrap(iroh.drive(mut direct, c, mut c_udp, mut direct_events, host.mono_ns(c) + MS))
         step(mut x, mut a.e, mut a.events, mut direct, mut direct_events)
         if let Some(_) = x.reply {
-            if faulted(a.t) && relay_transport.drops(a.t, RelayDown) > 0 {
+            if faulted(a.t) && unsent(a.t) > 0 {
                 break
             }
         }
@@ -549,9 +549,103 @@ fn dead_relay_leaves_direct_udp_working(n: Net, c: Clock, r: Random, tasks: Task
         fail("the direct echo differs from the message")
     }
     assert(faults == 1)
-    assert(relay_transport.drops(a.t, RelayDown) > 0)
+    assert(unsent(a.t) > 0)
     assert(relay_transport.drops(a.t, Spoofed) == 0 && relay_transport.drops(a.t, NoUdp) == 0)
     iroh.close(mut a.e, relayed, 0)
     let seen = stop_relay(take hub)
     assert(seen[0].trouble == None)
+}
+
+/// Datagrams the endpoint gave up for the relay that did not leave: counted or still held.
+fn unsent(t: relay_transport.Transport) -> u64 {
+    relay_transport.drops(t, RelayDown) + relay_transport.held(t)
+}
+
+/// Dial `peers` peers without a session, log in again after `down_ms` and drive once.
+/// Returns the datagrams the endpoint gave up, those dropped and those the relay received.
+fn sent_after_login(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    peers: u64,
+    down_ms: u64,
+) -> (u64, u64, u64) waits {
+    let hub = start_relay(n, c, tasks, 2, 20000)
+    let mut public: Bytes = list.with_capacity(32)
+    let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut public))
+    let mut logins: List[relay.Relay] = list.new()
+    for _ in 0u64 .. 2 {
+        let by = host.mono_ns(c) + 5 * SECOND
+        match relay.connect(n, c, r, Roots(clone(hub.roots)), hub.url, key, by) {
+            Ok(take l) => list.push(mut logins, take l),
+            Error(_) => fail("the fixture refused a login"),
+        }
+    }
+    let mut settings = iroh.defaults()
+    settings.connections = 80
+    settings.window = 65536
+    settings.stream_window = 65536
+    let mut e = result.unwrap(iroh.from_key_with(r, iroh.ECHO_ALPN, take key, public, settings))
+    let next = list.remove(mut logins, 1)
+    let first = list.remove(mut logins, 0)
+    let mut t = match relay_transport.attach(
+        r,
+        take first,
+        host.mono_ns(c),
+        relay_transport.defaults(),
+    ) {
+        Ok(take t) => take t,
+        Error(_) => fail("attach refused a v3 login"),
+    }
+    let mut events: List[quic.Event] = list.new()
+    command(hub, Cut(0))
+    let deadline = host.mono_ns(c) + 5 * SECOND
+    while relay_transport.is_up(t) && host.mono_ns(c) < deadline {
+        let _ = relay_transport.drive(mut t, mut e, c, mut events, host.mono_ns(c) + MS)
+    }
+    assert(!relay_transport.is_up(t))
+    for _ in 0 .. peers {
+        let mut far: Bytes = list.with_capacity(32)
+        let _ = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut far))
+        if let Error(_) = relay_transport.dial(mut t, mut e, host.mono_ns(c), far) {
+            fail("a dial was refused while the relay was down")
+        }
+    }
+    let _ = relay_transport.drive(mut t, mut e, c, mut events, host.mono_ns(c) + MS)
+    let until = host.mono_ns(c) + down_ms * MS
+    while host.mono_ns(c) < until {
+        let _ = relay_transport.drive(mut t, mut e, c, mut events, host.mono_ns(c) + MS)
+        host.sleep_until(c, order.min(until, host.mono_ns(c) + 5 * MS))
+    }
+    if let Error(_) = relay_transport.reattach(mut t, take next, host.mono_ns(c)) {
+        fail("reattach refused the second login")
+    }
+    let sending = host.mono_ns(c) + 5 * SECOND
+    loop {
+        if let Error(_) = relay_transport.drive(mut t, mut e, c, mut events, host.mono_ns(c) + MS) {
+            fail("a drive failed with the new session up")
+        }
+        if relay_transport.held(t) == 0 || host.mono_ns(c) >= sending {
+            break
+        }
+    }
+    let seen = stop_relay(take hub)
+    assert(seen[0].datagrams == 0 && seen[1].trouble == None)
+    (relay_transport.committed(t), relay_transport.drops(t, RelayDown), seen[1].datagrams)
+}
+
+/// bug: What an endpoint sends while the relay session is down waits for QUIC's next probe
+/// after the new login, or a login after a long outage delivers it stale, or a crowd of peers
+/// makes the transport hold without bound, or what was dropped goes uncounted.
+/// oracle: The relay's own count of what arrived. A dial's first flight is one datagram, and
+/// its first repeat is due 999 ms later (RFC 9002, 6.2.1 with the initial RTT of 333 ms).
+@test
+fn a_new_login_sends_what_the_outage_held(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let (given, dropped, arrived) = sent_after_login(n, c, r, tasks, 1, 0)
+    assert(given >= 1 && dropped == 0 && arrived == given)
+    let (given, dropped, arrived) = sent_after_login(n, c, r, tasks, 70, 0)
+    assert(given >= 70 && dropped == given - 64 && arrived == 64)
+    let (given, dropped, arrived) = sent_after_login(n, c, r, tasks, 1, 3100)
+    assert(dropped >= 1 && arrived == given - dropped)
 }

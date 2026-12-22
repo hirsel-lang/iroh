@@ -14,7 +14,7 @@ const ROUNDS: u64 = 8
 /// before they send anything else, each waiting at most `slice_us`, and fail with
 /// `Relay(fault)` once it is `write_ms` old. Datagrams behind it stay with the endpoint.
 /// Appends admitted events only. Fails with `Relay(fault)` while no session is attached,
-/// after the drive has run the endpoint's timers and counted what it could not send.
+/// after the drive has run the endpoint's timers and held what it could not send.
 pub fn drive(
     mut t: Transport,
     mut e: iroh.Endpoint,
@@ -36,6 +36,7 @@ pub fn drive(
         hold(mut t, mut e, mut events, from)
         return verdict(mut t, true)
     }
+    release(mut t, clock, mut wait)?
     loop {
         rounds += 1
         let (deadline, staged) = stage(mut t, mut e, clock)
@@ -96,7 +97,7 @@ pub fn drive(
 /// posted and later drives finish it beside the socket; until then relay-bound datagrams are
 /// counted as `relay_down`, and once it is `write_ms` old the relay faults. Appends admitted
 /// events only. A relay fault fails the drive it happens in once; later drives carry on over
-/// UDP and count each relay-bound datagram.
+/// UDP and hold relay-bound datagrams for up to 3 s.
 pub fn drive_udp(
     mut t: Transport,
     mut e: iroh.Endpoint,
@@ -119,6 +120,7 @@ pub fn drive_udp(
     if option.is_some(t.unsent) {
         let _ = settle(mut t, clock, now + POLL)
     }
+    release(mut t, clock, mut wait)?
     loop {
         rounds += 1
         let (deadline, staged) = stage(mut t, mut e, clock)
@@ -374,7 +376,7 @@ fn relayed_out(
         return Ok(k + 1)
     }
     if !is_up(t) {
-        t.counts.relay_down += 1
+        keep(mut t, host.mono_ns(clock), to, at, len, ecn)
         return Ok(1)
     }
     let mut k = 0u64
@@ -402,6 +404,35 @@ fn relayed_out(
     }
     t.pending = Some(Pending(batch: b, slot: slot))
     Ok(k)
+}
+
+/// Hold `t.out[at ..]` for the next session, in place of the oldest when too many wait.
+fn keep(mut t: Transport, now: u64, to: Addr, at: u64, len: u64, ecn: u8) {
+    if list.len(t.held) == HOLD_MOST {
+        let _ = list.remove(mut t.held, 0)
+        t.counts.relay_down += 1
+    }
+    list.push(mut t.held, Held(to, ecn, since: now, data: clone(list.slice(t.out, at, at + len))))
+}
+
+/// Drop what was held too long, then send the rest if the session is free to write.
+fn release(mut t: Transport, clock: Clock, mut wait: u64) -> Result[(), Error] waits {
+    if list.len(t.held) == 0 {
+        return Ok(())
+    }
+    let now = host.mono_ns(clock)
+    while list.len(t.held) > 0 && now - t.held[0].since > HOLD_NS {
+        let _ = list.remove(mut t.held, 0)
+        t.counts.relay_down += 1
+    }
+    while list.len(t.held) > 0 && is_up(t) && option.is_none(t.unsent) {
+        let h = list.remove(mut t.held, 0)
+        list.clear(mut t.out)
+        list.append(mut t.out, h.data)
+        let _ = relayed_out(mut t, clock, h.to, 0, list.len(h.data), h.ecn, mut wait)?
+    }
+    let _ = close_message(mut t, clock, mut wait)
+    Ok(())
 }
 
 /// Send the message being filled. Returns its datagrams: sent, or counted as RelayDown when

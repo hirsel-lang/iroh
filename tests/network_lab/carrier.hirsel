@@ -84,6 +84,16 @@ const PONG_TRIPS: u64 = 5
 
 const WRITE_WITHIN: u64 = 5 * SECOND
 
+const HOLD: u64 = 3 * SECOND
+
+const HOLD_MOST: u64 = 64
+
+/// A datagram the device offered while no session was up.
+type Held {
+    at: u64,
+    parcel: Parcel,
+}
+
 /// TCP, TLS, WebSocket and relay headers beyond the UDP ones that every parcel is charged.
 const CARRIER_OVERHEAD: u64 = 88
 
@@ -441,7 +451,11 @@ fn offer_segment(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
 /// The kernel queues twice the window. The relay queues more before it drops.
 fn carry(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
     if net.session.state != Up {
-        net.relay_down += 1
+        if outbound {
+            keep(mut net, now, take p)
+        } else {
+            net.relay_down += 1
+        }
         return
     }
     let (queued, window) = if outbound {
@@ -467,6 +481,32 @@ fn carry(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
         net.session.unheard = Some(now)
     }
     offer_segment(mut net, outbound, now, take p)
+}
+
+/// Hold a datagram for the next session, as the relay transport does.
+fn keep(mut net: Access, now: u64, take p: Parcel) {
+    expire(mut net, now)
+    if list.len(net.held) == HOLD_MOST {
+        let _ = list.remove(mut net.held, 0)
+        net.relay_down += 1
+    }
+    list.push(mut net.held, Held(at: now, parcel: take p))
+}
+
+fn expire(mut net: Access, now: u64) {
+    while list.len(net.held) > 0 && now - net.held[0].at > HOLD {
+        let _ = list.remove(mut net.held, 0)
+        net.relay_down += 1
+    }
+}
+
+/// A session is up again: send what still waits.
+fn release(mut net: Access, now: u64) {
+    expire(mut net, now)
+    while list.len(net.held) > 0 {
+        let Held(parcel: take p, ..) = list.remove(mut net.held, 0)
+        carry(mut net, true, now, take p)
+    }
 }
 
 fn is_plain(t: Tcp) -> bool {
@@ -737,6 +777,7 @@ fn handed(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
                 net.session.state = Up
                 net.session.why = None
                 relay_transport.redialed(mut net.session.redialer, now)
+                release(mut net, now)
             } else {
                 let next = control(net, Hello(n + 1))
                 offer_segment(mut net, !outbound, now, take next)

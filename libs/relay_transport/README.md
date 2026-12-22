@@ -29,7 +29,7 @@ Create `redialer(random)` beside the transport and call `redial` after each driv
 | The URL, the key, the protocol version or the authorization was refused | `Halted(Refused(e))`. A repeat would be refused again. |
 | The application called `detach` | `Halted(Detached)`. |
 
-Datagrams for the relay are dropped and counted as `RelayDown` while no session is up, and QUIC sends their contents again. The QUIC connection survives until its idle timeout. See [when a connection ends](../../iroh/README.md#when-a-connection-ends) for what follows. `redial_after` takes the fault and restart notice of a session held outside a `Transport`.
+While no session is up, the transport holds datagrams for the relay: the newest 64, each for up to 3 s. The first drive after `reattach` sends them. Any others are counted as `RelayDown`, and QUIC sends their contents again. The QUIC connection survives until its idle timeout. See [when a connection ends](../../iroh/README.md#when-a-connection-ends) for what follows. `redial_after` takes the fault and restart notice of a session held outside a `Transport`.
 
 ## How the drivers share time
 

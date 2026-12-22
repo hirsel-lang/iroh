@@ -588,7 +588,7 @@ fn stalled_relay_leaves_a_direct_stream_flowing(n: Net, c: Clock, r: Random, tas
             command(hub, Mute(0))
             muted = true
         }
-        if at_d.fin && relay_transport.drops(a.t, RelayDown) > 0 {
+        if at_d.fin && unsent(a.t) > 0 {
             break
         }
     }
@@ -598,7 +598,7 @@ fn stalled_relay_leaves_a_direct_stream_flowing(n: Net, c: Clock, r: Random, tas
     }
     let committed = relay_transport.committed(a.t)
     let (_, relayed, _) = relay_transport.carried(a.t)
-    let down = relay_transport.drops(a.t, RelayDown)
+    let down = unsent(a.t)
     assert(down > 0)
     assert(relay_transport.drops(a.t, Unrouted) == 0)
     assert(relay_transport.drops(a.t, NoUdp) == 0)

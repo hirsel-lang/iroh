@@ -124,7 +124,7 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
             stalled = true
             stalled_at = host.mono_ns(c)
         }
-        if at_d.fin && faults > 0 && relay_transport.drops(a.t, RelayDown) > 0 {
+        if at_d.fin && faults > 0 && unsent(a.t) > 0 {
             break
         }
     }
@@ -144,7 +144,7 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
     }
     let committed = relay_transport.committed(a.t)
     let (_, relayed, _) = relay_transport.carried(a.t)
-    let down = relay_transport.drops(a.t, RelayDown)
+    let down = unsent(a.t)
     assert(down > 0)
     assert(relay_transport.drops(a.t, Unrouted) == 0)
     assert(relay_transport.drops(a.t, NoUdp) == 0)
