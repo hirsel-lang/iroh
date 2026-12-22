@@ -206,6 +206,55 @@ fn abandoned_fetches_free_server_state(r: Random) {
     assert(found == 1 && cancelled == 2)
 }
 
+/// bug: A response cut short because the peer's connection credit is used up is dropped, resumed
+/// at the wrong byte, or never resumed.
+/// oracle: Each block fits its stream's window and the server's send memory, but the client
+/// grants 64 KiB for the whole connection and reads nothing at first, so the server can finish
+/// neither the first response nor the ones behind it. SHA-256 from std checks what arrives.
+@test
+fn blocks_resume_after_the_connection_credit_runs_out(r: Random) {
+    let mut h = hub(result.unwrap(iroh.create(r, iroh.BLOCK_ALPN)), 5000)
+    let mut s = iroh.defaults()
+    s.window = 64 * KIB
+    s.stream_window = 1024 * KIB
+    let p = result.unwrap(iroh.create_with(r, iroh.BLOCK_ALPN, s))
+    let who = iroh.id(p)
+    result.unwrap(iroh.allow(mut h.e, who))
+    let _ = join(mut h, take p, 5001)
+    let to = h.addr
+    let id = iroh.id(h.e)
+    let _ = result.unwrap(iroh.dial(mut h.peers[0].e, h.now, to, id))
+    let mut b = iroh.blocks(4 * KIB * KIB)
+    let mut jobs: List[Job] = list.new()
+    let mut wants: List[Bytes] = list.new()
+    for i in 0u64 .. 4 {
+        let data = pattern(20 + i, 700 * KIB + i)
+        let d = result.unwrap(iroh.put(mut b, clone(data)))
+        iroh.grant_read(mut b, who, d)
+        list.push(mut jobs, job(0, d, 1024 * KIB))
+        list.push(mut wants, take data)
+    }
+    let mut srv = iroh.block_server()
+    // Send every request once, then read nothing while the server fills what it can.
+    for _ in 0u64 .. 2000 {
+        block_round(mut h, mut srv, b)
+        if let Some(_) = connected_handle(h.peers[0].events) {
+            break
+        }
+    }
+    assert(step_jobs(mut h, mut jobs) == 4)
+    for _ in 0u64 .. 500 {
+        block_round(mut h, mut srv, b)
+    }
+    assert(iroh.block_requests(srv) == 4)
+    assert(iroh.block_counts(srv) == (0, 0, 0, 0, 0))
+    run_jobs(mut h, mut srv, b, mut jobs)
+    for i in 0u64 .. 4 {
+        expect_block(jobs[i], wants[i])
+    }
+    assert(iroh.block_counts(srv) == (4, 0, 0, 0, 0))
+}
+
 /// bug: Concurrent streams on one connection interleave, lose, or swap bytes, or the
 /// stream limit or flow-control windows stall below 32 streams in flight.
 /// oracle: Each stream carries a distinct generated pattern; every reply must be its own.
