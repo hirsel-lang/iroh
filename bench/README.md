@@ -61,7 +61,8 @@ the largest sample, so it prints as `unresolved, needs <n> samples`. P50 needs 2
 10, P95 20 and P99 100.
 
 ```sh
-hirsel run bench --frozen --package-store vendor -- --small-requests 300 --download-size 256M
+hirsel build bench --release --frozen --package-store vendor -o iroh-bench
+./iroh-bench --small-requests 300 --download-size 256M
 ```
 
 These numbers describe one loopback run. They are not a qualified comparison.
@@ -89,7 +90,7 @@ on the IPv4 and IPv6 loopback addresses, and file access below the working direc
 
 ```sh
 hirsel check bench --frozen
-hirsel test bench --all --frozen --rerun
+hirsel test bench --all --frozen --rerun --grant Clock --grant Random --grant Tasks --grant Net
 hirsel run bench --frozen --package-store vendor -- --clients 2 --streams 8 --max-streams 4 --upload-size 1M --download-size 100M
 ```
 
@@ -104,8 +105,11 @@ and end when the case says, beside small calls on the same connection. This diff
 `--small-requests`, whose exchanges run on a second peer's connection.
 
 ```sh
-hirsel run bench --frozen --package-store vendor -- --scenario scenario.json --case budget --trace trace.json
+hirsel build bench --release --frozen --package-store vendor -o mux
+./mux --scenario scenario.json --case budget --trace trace.json
 ```
+
+Time only a `--release` build. `hirsel run` makes a development build, which is much slower.
 
 The scenario file and the judge that reads the trace are in `tools/perf/portable/mixed` of the
 Hirsel repository. Paths are relative to the working directory. `--server-address` picks the
@@ -120,6 +124,9 @@ on its own. `--revision` goes into the trace.
 - The client measures the round trip before the start. The trace says `emulated-wan` only if that
   is within a tenth of the case's, and otherwise `loopback`, which the judge reports as a check of
   the driver and not a result.
+- Each socket asks for 4 MiB buffers and keeps the host's default if `net.core.rmem_max` or
+  `net.core.wmem_max` is lower. With the default, a fast run loses datagrams in the receiver's
+  socket, which `RcvbufErrors` in `/proc/net/snmp` counts.
 - `received` and `discarded` are known only for a stream read to its end. The endpoint does not
   report credit, buffer or blocked-time figures, so these are null.
 

@@ -179,6 +179,10 @@ const SETUP_NS: u64 = 10000000000
 /// How long the server waits for the client's close after the tail.
 const GRACE_NS: u64 = 2000000000
 
+/// Each socket buffer. Linux's default 208 KiB overflows between two turns of the receiver at
+/// 1 Gbit/s, and the sender takes the drops for congestion. Upstream iroh asks for 7 MiB.
+const SOCKET_BYTES: u32 = 4194304
+
 const PEER_BYTES: u64 = 402653184
 
 /// The endpoints' sizes for a case. A budget bounds the connection's receive window. One
@@ -1237,6 +1241,23 @@ fn drive(take job: Job) -> Result[Facts, String] waits {
     }
 }
 
+/// A socket with `SOCKET_BYTES` each way, or the host's default where its limit is lower.
+fn bind(n: Net, at: Addr, mtu: u16) -> Result[(UdpSocket, Addr), NetError] waits {
+    let UdpOptions(slots, slot_bytes, busy_poll_us, stamps: take stamps, ..) = net.udp_defaults()
+    let large = UdpOptions(
+        slots,
+        slot_bytes,
+        recv_bytes: SOCKET_BYTES,
+        send_bytes: SOCKET_BYTES,
+        busy_poll_us,
+        stamps: take stamps,
+    )
+    match host.udp_bind(n, at, iroh.udp_options(take large, mtu)) {
+        Error(Exhausted) => host.udp_bind(n, at, iroh.udp_options(net.udp_defaults(), mtu)),
+        take bound => take bound,
+    }
+}
+
 /// Runs a case between two endpoints in their own units, the server bound to `server`.
 /// Returns the client's facts, then the server's.
 pub fn run(
@@ -1248,17 +1269,14 @@ pub fn run(
     load: scenario.Load,
 ) -> Result[(Facts, Facts), String] waits {
     let mtu = settings(load).max_mtu
-    let options = iroh.udp_options(net.udp_defaults(), mtu)
     let (
         take far,
         server_at,
-    ) = host.udp_bind(n, Addr(ip: server, port: 0), clone(options))
-        ?=> |_| "cannot bind the server's address"
+    ) = bind(n, Addr(ip: server, port: 0), mtu) ?=> |_| "cannot bind the server's address"
     let (
         take near,
         _,
-    ) = host.udp_bind(n, std.net.localhost(0), take options)
-        ?=> |_| "cannot bind the client's address"
+    ) = bind(n, std.net.localhost(0), mtu) ?=> |_| "cannot bind the client's address"
     let mut client_id: Bytes = list.with_capacity(iroh.ID_BYTES)
     let mut server_id: Bytes = list.with_capacity(iroh.ID_BYTES)
     let uses = "sign(ed25519) tls_serve"
