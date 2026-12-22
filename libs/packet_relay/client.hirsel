@@ -22,7 +22,7 @@ pub fn installed(raw: Bytes, version: u8, mtu: u64) -> Result[Client, Refusal] {
     if pool != 1 && pool != 2 {
         return Error(BadFrame)
     }
-    for offset in [8u64, 16, 24] {
+    for offset in [8u64, 16u64, 24u64] {
         let value: u64 = list.word_be(raw, offset)
         if value == 0 {
             return Error(BadFrame)
