@@ -328,6 +328,10 @@ fn login(
     }
 }
 
+/// How long Stop reads each client for frames written before it: they are already at the
+/// socket, so this only has to outlast a descheduled relay task.
+const DRAIN: u64 = 10000000
+
 fn serve(take job: Job) -> List[Seen] waits {
     let Job(
         listener: take listener,
@@ -369,6 +373,7 @@ fn serve(take job: Job) -> List[Seen] waits {
     let mut cache = relay_wire.id_cache(16)
     let mut bleach = false
     let mut outbox: List[(u64, Bytes)] = list.new()
+    let mut stopping = false
     while host.mono_ns(clock) < deadline {
         loop {
             match channel.try_receive(commands) {
@@ -391,9 +396,17 @@ fn serve(take job: Job) -> List[Seen] waits {
                 Ok(Cut(i)) => {
                     let _ = replace(mut clients[i], None)
                 },
-                Ok(Stop) => return take seen_by,
+                Ok(Stop) => {
+                    stopping = true
+                    break
+                },
                 Error(_) => break,
             }
+        }
+        let slice = if stopping {
+            DRAIN
+        } else {
+            MS / 4
         }
         for i in 0 .. list.len(clients) {
             if muted[i] || stalled[i] {
@@ -401,11 +414,15 @@ fn serve(take job: Job) -> List[Seen] waits {
             }
             let mut ended = false
             if let Some(mut c) = clients[i] {
-                ended = pump(mut c, mut seen_by[i], i, labels, mut cache, bleach, mut outbox, clock)
+                let until = At(clock, host.mono_ns(clock) + slice)
+                ended = pump(mut c, mut seen_by[i], i, labels, mut cache, bleach, mut outbox, until)
             }
             if ended {
                 let _ = replace(mut clients[i], None)
             }
+        }
+        if stopping {
+            return take seen_by
         }
         for (j, body) in outbox {
             if muted[j] {
@@ -441,7 +458,7 @@ fn serve(take job: Job) -> List[Seen] waits {
     take seen_by
 }
 
-/// Read what client `i` sent within a short slice and act on each message. True when the
+/// Read what client `i` sends before `until` and act on each message. True when the
 /// client's connection ended.
 fn pump(
     mut c: Client,
@@ -451,9 +468,8 @@ fn pump(
     mut cache: relay_wire.IdCache,
     bleach: bool,
     mut outbox: List[(u64, Bytes)],
-    clock: Clock,
+    until: Until,
 ) -> bool waits {
-    let until = At(clock, host.mono_ns(clock) + MS / 4)
     loop {
         match std.websocket.next(mut c.decoder, c.buffer, mut c.at) {
             Need => {
