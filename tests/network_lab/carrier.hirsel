@@ -17,6 +17,12 @@ type Session {
     ping: Option[u64],
     round_trip: Option[u64],
     full: Option[u64],
+    /// The first UDP datagram sent since UDP was last heard, and whether that silence had its Ping.
+    quiet: Option[u64],
+    asked: bool,
+    /// The Ping that is out is that one.
+    brief: bool,
+    direct_heard: Option[u64],
 }
 
 type SessionState: key =
@@ -81,6 +87,10 @@ const DOUBT_AFTER: u64 = 1000 * MS
 const PONG_AT_LEAST: u64 = 3000 * MS
 
 const PONG_TRIPS: u64 = 5
+
+const QUIET_AFTER: u64 = 1000 * MS
+
+const QUIET_PONG: u64 = 2000 * MS
 
 const WRITE_WITHIN: u64 = 5 * SECOND
 
@@ -148,6 +158,10 @@ fn session(internet: bool, rtt: u64, now: u64, seed: u64) -> Session {
         ping: None,
         round_trip: None,
         full: None,
+        quiet: None,
+        asked: false,
+        brief: false,
+        direct_heard: None,
     )
 }
 
@@ -586,7 +600,18 @@ fn pong_due(s: Session, at: u64) -> u64 {
         return at + PONG_WITHIN
     }
     match s.round_trip {
-        Some(rtt) => at + order.min(PONG_WITHIN, order.max(PONG_AT_LEAST, PONG_TRIPS * rtt)),
+        Some(rtt) => at
+            + order.min(
+                PONG_WITHIN,
+                order.max(
+                    if s.brief && s.quiet != None {
+                        QUIET_PONG
+                    } else {
+                        PONG_AT_LEAST
+                    },
+                    PONG_TRIPS * rtt,
+                ),
+            ),
         None => at + PONG_WITHIN,
     }
 }
@@ -600,7 +625,7 @@ fn session_alarm(net: Access) -> Option[(u64, Option[(bool, Alarm)])] {
             match net.session.ping {
                 Some(at) => Some(pong_due(net.session, at)),
                 None => earliest(
-                    Some(net.session.heard + PING_AFTER),
+                    earliest(Some(net.session.heard + PING_AFTER), quiet_due(net.session)),
                     match net.session.unheard {
                         Some(at) => Some(
                             at
@@ -689,6 +714,10 @@ fn ring(mut net: Access, now: u64, what: Option[(bool, Alarm)]) {
             } else if overdue(net.session.full, WRITE_WITHIN, now) {
                 fault(mut net, now, Socket(Network(TimedOut)))
             } else {
+                net.session.brief = net.session.quiet != None && !net.session.asked
+                if net.session.brief {
+                    net.session.asked = true
+                }
                 net.session.ping = Some(now)
                 let ping = control(net, Ping)
                 offer_segment(mut net, true, now, take ping)
@@ -841,4 +870,12 @@ pub fn relay_deliveries(condition: Condition, seed: u64, count: u64, gap: u64) -
         now = later(now, next_due(net), wake)
     }
     Deliveries(arrived: take out, refused: net.relay_full + net.relay_down, ended: net.relay_faults)
+}
+
+/// When the Ping of a UDP silence is due.
+fn quiet_due(s: Session) -> Option[u64] {
+    match s.quiet {
+        Some(at) if !s.asked => Some(order.max(at, s.heard) + QUIET_AFTER),
+        _ => None,
+    }
 }

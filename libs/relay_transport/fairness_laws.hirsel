@@ -143,59 +143,61 @@ const SLICE: u64 = 1000000
 /// The default poll window: 50 microseconds.
 const WINDOW: u64 = 50000
 
-/// bug: A relay read waits past the drive's deadline, the earliest of `until`, the endpoint's
-/// timer and the keepalive's, even one already passed; a drive with work ready waits on the
-/// relay though it had a full poll within `slice_us`; or a read that a passed or near
-/// deadline cut short counts as a full poll, so the next busy drive skips the poll it owes.
-/// oracle: the drive contract: no read waits past its deadline; with work ready the relay
-/// gets one poll of the shorter of 50 microseconds and `slice_us` per `slice_us`; a zero
-/// slice never waits. Values derived by hand from those rules.
+/// bug: A drive waits on the relay past `until`, or past its timers when it had a full poll
+/// within `slice_us`; a drive with work ready waits on the relay though it had one; a timer due
+/// in every drive denies the relay its poll; or a poll that `until` cut short counts as a full
+/// one, so the next drive skips the poll it owes.
+/// oracle: the drive contract: the relay gets a poll of the shorter of 50 microseconds and
+/// `slice_us` per `slice_us`, which only `until` cuts short; without one owed, a drive with work
+/// ready does not wait and one without waits until its earliest deadline; a zero slice never
+/// waits past it. Values derived by hand from those rules.
 @test
 fn relay_reads_never_wait_past_their_deadline() -> Result[(), ()] {
     let starved = NOW - SLICE
     let fresh = NOW - SLICE + 1
-    for limit in [
-        0u64,
-        NOW - 1,
-        NOW,
-        NOW + 1,
-        NOW + WINDOW - 1,
-        NOW + WINDOW,
-        NOW + WINDOW + 1,
-        NOW + 5 * MS,
-    ] {
-        for polled in [starved, fresh, NOW] {
-            for ready in [false, true] {
-                let (at, last) = relay_transport.read_deadline(polled, 1000, limit, ready, NOW)
-                assert(at <= limit)
-                if !ready {
-                    assert(at == limit)
-                } else if polled == starved {
-                    assert(at == order.min(limit, NOW + WINDOW))
-                } else {
-                    assert(at <= NOW)
-                }
-                if at >= NOW + WINDOW {
-                    assert(last == NOW)
-                } else {
-                    assert(last == polled)
+    let times: List[
+        u64,
+    ] = [0, NOW - 1, NOW, NOW + 1, NOW + WINDOW - 1, NOW + WINDOW, NOW + WINDOW + 1, NOW + 5 * MS]
+    for until in times {
+        for timer in times {
+            let limit = order.min(until, timer)
+            for polled in [starved, fresh, NOW] {
+                for ready in [false, true] {
+                    let (
+                        at,
+                        last,
+                    ) = relay_transport.read_deadline(polled, 1000, limit, until, ready, NOW)
+                    assert(at <= until)
+                    if polled == starved {
+                        let poll = order.min(until, NOW + WINDOW)
+                        assert(at >= poll && at <= order.max(poll, limit))
+                        assert(!ready || at == poll)
+                    } else if ready {
+                        assert(at == order.min(limit, NOW))
+                    } else {
+                        assert(at == limit)
+                    }
+                    if at >= NOW + WINDOW {
+                        assert(last == NOW)
+                    } else {
+                        assert(last == polled)
+                    }
                 }
             }
         }
     }
-    let (at, last) = relay_transport.read_deadline(starved, 1000, NOW + 10, true, NOW)
+    let late = NOW + 5 * MS
+    let (at, last) = relay_transport.read_deadline(starved, 1000, NOW + 10, NOW + 10, true, NOW)
     assert(at == NOW + 10 && last == starved)
-    let (at, last) = relay_transport.read_deadline(last, 1000, NOW + 5 * MS, true, NOW + 10)
+    let (at, last) = relay_transport.read_deadline(last, 1000, late, late, true, NOW + 10)
     assert(at == NOW + 10 + WINDOW && last == NOW + 10)
-    let (at, last) = relay_transport.read_deadline(NOW, 10, NOW + 5 * MS, true, NOW + 10000)
+    let (at, last) = relay_transport.read_deadline(NOW, 10, late, late, true, NOW + 10000)
     assert(at == NOW + 20000 && last == NOW + 10000)
-    let (at, _) = relay_transport.read_deadline(starved, 10, NOW + 5000, true, NOW)
-    assert(at == NOW + 5000)
     for polled in [0u64, NOW] {
         for ready in [false, true] {
-            let (at, _) = relay_transport.read_deadline(polled, 0, NOW, ready, NOW)
+            let (at, _) = relay_transport.read_deadline(polled, 0, NOW, late, ready, NOW)
             assert(at == NOW)
-            let (at, _) = relay_transport.read_deadline(polled, 0, NOW + 5 * MS, true, NOW)
+            let (at, _) = relay_transport.read_deadline(polled, 0, late, late, true, NOW)
             assert(at == NOW)
         }
     }

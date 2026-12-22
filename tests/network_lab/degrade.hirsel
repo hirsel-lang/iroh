@@ -271,11 +271,18 @@ fn submit(
     } else {
         source(net.server_locals, to)
     }
+    let outbound = client == net.impaired_client
+    if !relay
+        && outbound
+        && net.session.quiet == None
+        && overdue(net.session.direct_heard, 100 * MS, now) {
+        net.session.quiet = Some(now)
+        net.session.asked = false
+    }
     let Some(from) = origin else {
         net.filtered += 1
         return
     }
-    let outbound = client == net.impaired_client
     let mut p = Parcel(
         at: now,
         serial: 0,
@@ -408,6 +415,10 @@ fn collect(mut net: Access, now: u64) -> Option[Parcel] {
             net.relay_mtu = order.max(net.relay_mtu, len)
         } else {
             net.direct_bytes += len
+            if !p.outbound {
+                net.session.quiet = None
+                net.session.direct_heard = Some(due)
+            }
             net.direct_mtu = order.max(net.direct_mtu, len)
         }
         return Some(take p)

@@ -1,0 +1,157 @@
+// The keepalive's judgement of a relay that has gone quiet: dead, or alive with its answer
+// unread or its reads held up.
+
+/// bug: A Ping counts as unanswered because its time is up while the Pong waits at the socket
+/// unread, alone or behind more messages than one drive reads: after a pause between drives, or
+/// a write that blocked and kept the drives from reading.
+/// oracle: The relay read the Ping and wrote its Pong while the client was away, so the session
+/// is alive and answers every relay Ping written before that Pong.
+@test
+fn an_unread_answer_keeps_the_session(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let backlogs: List[u64] = [0, 200]
+    for backlog in backlogs {
+        let hub = start_relay(n, c, tasks, 1, 20000)
+        let mut s = relay_transport.defaults()
+        s.pong_ms = 100
+        let mut a = node(n, c, r, hub, take s)
+        for i in 0 .. backlog {
+            ping(hub, i)
+        }
+        let absent = iroh.id(result.unwrap(iroh.create(r, iroh.ECHO_ALPN)))
+        let conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), absent) {
+            Ok(h) => h,
+            Error(_) => fail("the relayed dial was refused"),
+        }
+        let past = host.mono_ns(c) - 1
+        if let Error(_) = relay_transport.drive(mut a.t, mut a.e, c, mut a.events, past) {
+            fail("the first drive failed with the relay up")
+        }
+        iroh.close(mut a.e, conn, 0)
+        host.sleep_until(c, host.mono_ns(c) + 400 * MS)
+        let until = host.mono_ns(c) + 300 * MS
+        while host.mono_ns(c) < until {
+            if let Error(_) = relay_transport.drive(mut a.t, mut a.e, c, mut a.events, until) {
+                fail("the session was given up with its answer at the socket")
+            }
+        }
+        assert(relay_transport.pongs(a.t) == backlog)
+        let seen = stop_relay(take hub)
+        assert(seen[0].pings >= 1 && seen[0].trouble == None)
+    }
+}
+
+type Quiet: key =
+/// The relay is gone too.
+    Dead
+    /// The relay stops reading for `STALL` in the middle of an upload.
+    | Uploading
+
+/// Longer than the check of a silence takes, 1 s and then 2 s.
+const STALL: u64 = 3500 * MS
+
+/// bug: When UDP and the relay fall silent together, as they do when the device changes
+/// networks, the relay is still trusted for as long as after silence on the relay alone; or
+/// that shorter wait gives up a relay that is slow to read an upload but still delivers.
+/// oracle: The relay is asked 1 s after both fell silent and has 2 s to answer. UDP counts as
+/// silent from the first datagram sent 100 ms after the last one heard, and one leaves here
+/// every 10 ms. The relayed peer's own packets still arrive through the relay that stopped
+/// reading, and once it reads again it carries the whole upload.
+@test
+fn a_silent_device_drops_a_dead_relay_not_a_busy_one(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) waits {
+    for quiet in [Dead, Uploading] {
+        silence(n, c, r, tasks, quiet)
+    }
+}
+
+fn silence(n: Net, c: Clock, r: Random, tasks: Tasks, quiet: Quiet) waits {
+    let hub = start_relay(n, c, tasks, 2, 40000)
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    let (take a_sock, _) = bound(n)
+    let mut a_udp = take a_sock
+    let (take d_sock, d_addr) = bound(n)
+    let mut d_udp = take d_sock
+    let mut d = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+    let mut d_events: List[quic.Event] = list.new()
+    result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
+    result.unwrap(iroh.allow(mut d, iroh.id(a.e)))
+    let b_conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(b.e)) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let d_conn = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), d_addr, iroh.id(d)))
+    let mut to_b = upload(b_conn, 0x0b0b0b0b, 1024)
+    if quiet == Uploading {
+        for _ in 0 .. 3u64 {
+            let again = clone(to_b.data)
+            list.append(mut to_b.data, again)
+        }
+        to_b.released = list.len(to_b.data)
+    }
+    let mut to_d = upload(d_conn, 0x0d0d0d0d, 1024)
+    let mut at_b = download()
+    list.reserve(mut at_b.got, list.len(to_b.data) + 4096)
+    let mut at_d = download()
+    let mut heard = 0u64
+    let mut stalled = false
+    let mut fault_at = 0u64
+    let deadline = host.mono_ns(c) + 10 * SECOND
+    while host.mono_ns(c) < deadline && fault_at == 0 && !at_b.fin {
+        let now = host.mono_ns(c)
+        match relay_transport.drive_udp(mut a.t, mut a.e, c, mut a_udp, mut a.events, now + MS) {
+            Ok(()) => {},
+            Error(Relay(Unanswered)) => {
+                fault_at = host.mono_ns(c)
+            },
+            Error(_) => fail("a combined drive failed other than by a missing answer"),
+        }
+        drive(mut b, c)
+        sender(mut a, mut to_b, mut to_d)
+        receiver(mut at_b, mut b.e, mut b.events)
+        if heard == 0 {
+            result.unwrap(iroh.drive(mut d, c, mut d_udp, mut d_events, host.mono_ns(c) + MS))
+            receiver(mut at_d, mut d, mut d_events)
+            let ready = if quiet == Dead {
+                1024u64
+            } else {
+                2 * BYTES
+            }
+            if list.len(at_d.got) >= 1024 && list.len(at_b.got) >= ready {
+                heard = host.mono_ns(c)
+                command(
+                    hub,
+                    if quiet == Dead {
+                        Mute(0)
+                    } else {
+                        Stall(0)
+                    },
+                )
+                stalled = true
+            }
+        } else {
+            to_d.released = order.min(BYTES, 1024 + (now - heard) / (10 * MS) * 16)
+            if stalled && quiet == Uploading && now >= heard + STALL {
+                command(hub, Resume(0))
+                stalled = false
+            }
+        }
+    }
+    let seen = stop_relay(take hub)
+    assert(heard > 0 && seen[0].trouble == None)
+    if quiet == Dead {
+        if fault_at < heard + 2 * SECOND || fault_at > heard + 3700 * MS {
+            fail(
+                "a relay that fell silent with UDP was given up after \((fault_at - heard) / MS) ms",
+            )
+        }
+    } else if fault_at > 0 {
+        fail("a stalled upload lost its relay after \((fault_at - heard) / MS) ms")
+    } else {
+        assert(!stalled && at_b.fin && at_b.got == to_b.data)
+    }
+}

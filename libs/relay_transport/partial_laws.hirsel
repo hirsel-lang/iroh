@@ -26,6 +26,8 @@ type Refusal: send =
     Address(Addr, NetError)
     /// Every datagram longer than `limit` bytes, once `after` such datagrams have left.
     | Interface(limit: u64, after: u64)
+    /// Every datagram, for want of room, once `after` have left.
+    | Full(after: u64)
 
 /// A datagram the real socket received: `len` bytes long, of which `data` were kept.
 type Held: send {
@@ -138,6 +140,11 @@ fn send(
             Address(bad, err) => {
                 k = sendable(offered, bad, err)
                 why = err
+            },
+            Full(after) => {
+                if ledger.accepted >= after {
+                    k = 0
+                }
             },
             Interface(limit, after) => {
                 k = count
@@ -702,6 +709,72 @@ fn a_small_interface_costs_only_the_datagrams_over_it(
             fail("a datagram too large for the interface failed a combined drive")
         }
     }
+}
+
+/// bug: While the UDP socket takes nothing, the direct connection's timer is due in every drive
+/// and cuts off every relay read, so the relay's frames stay unread and the relay is given up.
+/// oracle: iroh-relay v3: a Ping is answered by a Pong. This one is sent after the ledger's
+/// socket last took a datagram, while a direct stream and a relayed one both have data to send.
+@test
+fn a_full_socket_leaves_the_relay_read(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+    let hub = start_relay(n, c, tasks, 2, 40000)
+    let mut a = node(n, c, r, hub, relay_transport.defaults())
+    let mut b = node(n, c, r, hub, relay_transport.defaults())
+    let (full, take served) = provide.net(bytes 4194304)
+    let proxy = task.spawn(
+        tasks,
+        bytes 8388608,
+        Shorting(real: n, clock: c, port: take served, refuse: Some(Full(after: 40))),
+        shorting,
+    )
+    let (take a_sock, _) = bound(full)
+    let mut a_udp = take a_sock
+    let (take d_sock, d_addr) = bound(n)
+    let mut d_udp = take d_sock
+    let mut d = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
+    let mut d_events: List[quic.Event] = list.new()
+    result.unwrap(iroh.allow(mut b.e, iroh.id(a.e)))
+    result.unwrap(iroh.allow(mut d, iroh.id(a.e)))
+    let d_conn = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), d_addr, iroh.id(d)))
+    let b_conn = match relay_transport.dial(mut a.t, mut a.e, host.mono_ns(c), iroh.id(b.e)) {
+        Ok(h) => h,
+        Error(_) => fail("the relayed dial was refused"),
+    }
+    let mut to_b = upload(b_conn, 0x0b0b0b0b, BYTES)
+    let mut to_d = upload(d_conn, 0x0d0d0d0d, BYTES)
+    let mut at_b = download()
+    let mut at_d = download()
+    let start = host.mono_ns(c)
+    let mut asked = false
+    while host.mono_ns(c) < start + 3 * SECOND && relay_transport.pongs(a.t) == 0 {
+        if !asked && host.mono_ns(c) >= start + SECOND {
+            ping(hub, 1)
+            asked = true
+        }
+        let driven = turn(
+            mut a,
+            mut a_udp,
+            mut b,
+            mut d,
+            mut d_udp,
+            mut d_events,
+            c,
+            mut to_b,
+            mut to_d,
+            mut at_b,
+            mut at_d,
+        )
+        if let Error(_) = driven {
+            fail("a combined drive failed beside a full UDP socket")
+        }
+    }
+    if relay_transport.pongs(a.t) != 1 {
+        fail("a relay Ping went unanswered while the UDP socket took nothing")
+    }
+    drop(take a_udp)
+    let ledger = joined(take proxy)
+    let seen = stop_relay(take hub)
+    assert(ledger.refused > 0 && !at_d.fin && seen[0].trouble == None)
 }
 
 /// bug: A relay that stops answering mid-stream stalls the endpoint's direct traffic, fails

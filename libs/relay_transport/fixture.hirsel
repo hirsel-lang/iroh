@@ -21,6 +21,8 @@ type Command: send =
     | Mute(u64)
     /// Stop reading from client `i`, still sending it what is addressed to it.
     | Stall(u64)
+    /// Read from client `i` again after Stall.
+    | Resume(u64)
     /// Send client `i` relay Pings carrying 0, 1, 2 and so on, as fast as it takes them,
     /// until its connection ends.
     | Flood(u64)
@@ -389,6 +391,9 @@ fn serve(take job: Job) -> List[Seen] waits {
                 },
                 Ok(Stall(i)) => {
                     stalled[i] = true
+                },
+                Ok(Resume(i)) => {
+                    stalled[i] = false
                 },
                 Ok(Flood(i)) => {
                     flooding[i] = true

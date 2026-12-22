@@ -6,15 +6,14 @@
 /// Staging rounds one drive sends at most before it returns to receiving.
 const ROUNDS: u64 = 8
 
-/// One round for an endpoint reachable only through the relay: due timers, sends, the
-/// keepalive, then relay messages until the endpoint's next deadline, the keepalive's or
-/// `until`, whichever comes first; no read waits past it. With work ready it polls the relay
-/// as the combined drive does. All relay writes in one drive together wait at most
-/// `slice_us`. A message the relay has not taken by then stays posted: later drives finish it
-/// before they send anything else, each waiting at most `slice_us`, and fail with
-/// `Relay(fault)` once it is `write_ms` old. Datagrams behind it stay with the endpoint.
-/// Appends admitted events only. Fails with `Relay(fault)` while no session is attached,
-/// after the drive has run the endpoint's timers and held what it could not send.
+/// One round for an endpoint reachable only through the relay: due timers, sends, the keepalive,
+/// then relay messages until the endpoint's next deadline, the keepalive's or `until`, whichever
+/// comes first. It polls the relay as the combined drive does. All relay writes in one drive
+/// together wait at most `slice_us`. A message the relay has not taken by then stays posted:
+/// later drives finish it before they send anything else, each waiting at most `slice_us`, and
+/// fail with `Relay(fault)` once it is `write_ms` old. Datagrams behind it stay with the
+/// endpoint. Appends admitted events only. Fails with `Relay(fault)` while no session is
+/// attached, after the drive has run the endpoint's timers and held what it could not send.
 pub fn drive(
     mut t: Transport,
     mut e: iroh.Endpoint,
@@ -76,29 +75,29 @@ pub fn drive(
             break
         }
     }
-    keepalive(mut t, clock, mut wait)
+    keepalive(mut t, mut e, clock, mut events, mut wait)
     let ready = busy || list.len(events) > from
-    let at = relay_read(mut t, ceiling(t, next, until), ready, host.mono_ns(clock))
+    let at = relay_read(mut t, ceiling(t, next, until), until, ready, host.mono_ns(clock))
     if settle(mut t, clock, at) {
-        receive_relay(mut t, mut e, clock, mut events, at, mut wait)
+        let _ = receive_relay(mut t, mut e, clock, mut events, at, mut wait)
     }
     hold(mut t, mut e, mut events, from)
     verdict(mut t, true)
 }
 
-/// One round for an endpoint with a UDP socket beside the relay: due timers, sends split
-/// between the socket and the relay, the keepalive, then datagrams from both until the
-/// endpoint's next deadline, the keepalive's or `until`, whichever comes first; no read waits
-/// past it. While a relay session is attached the wait to read from it lasts at most
-/// `slice_us` before the socket is read again; without one the drive waits on the socket
-/// alone. A drive with work ready still polls the relay for up to 50 microseconds, within
-/// that deadline, once `slice_us` has passed without a full poll. All relay writes in one
-/// drive together wait at most `slice_us`. A message the relay has not taken by then stays
-/// posted and later drives finish it beside the socket; until then relay-bound datagrams are
-/// counted as `relay_down`, and once it is `write_ms` old the relay faults. Appends admitted
-/// events only. A relay fault fails the drive it happens in once; later drives carry on over
-/// UDP and hold relay-bound datagrams for up to 3 s. A datagram the socket cannot send to its
-/// address, or that is too large for the interface, is dropped, counted as `Unsendable` and
+/// One round for an endpoint with a UDP socket beside the relay: due timers, sends split between
+/// the socket and the relay, the keepalive, then datagrams from both until the endpoint's next
+/// deadline, the keepalive's or `until`, whichever comes first. While a relay session is attached
+/// the wait to read from it lasts at most `slice_us` before the socket is read again; without one
+/// the drive waits on the socket alone. Once `slice_us` has passed without a full poll, a drive
+/// polls the relay for up to 50 microseconds before `until`, whatever else is due. Before it
+/// gives up an unanswered Ping it reads the relay for up to 5 ms, even past `until`. All relay
+/// writes in one drive together wait at most `slice_us`. A message the relay has not taken by
+/// then stays posted and later drives finish it beside the socket; until then relay-bound
+/// datagrams are counted as `relay_down`, and once it is `write_ms` old the relay faults. Appends
+/// admitted events only. A relay fault fails the drive it happens in once; later drives carry on
+/// over UDP and hold relay-bound datagrams for up to 3 s. A datagram the socket cannot send to
+/// its address, or that is too large for the interface, is dropped, counted as `Unsendable` and
 /// left to QUIC's loss recovery. Any other socket error fails the drive with `Net`.
 pub fn drive_udp(
     mut t: Transport,
@@ -177,7 +176,7 @@ pub fn drive_udp(
         }
     }
     if let None = failed {
-        keepalive(mut t, clock, mut wait)
+        keepalive(mut t, mut e, clock, mut events, mut wait)
         let (got, err) = receive_udp(mut t, mut e, clock, mut sock, mut events, None)
         failed = err
         let ready = busy || got > 0 || list.len(events) > from
@@ -185,9 +184,9 @@ pub fn drive_udp(
         let now = host.mono_ns(clock)
         if let None = failed {
             if is_up(t) {
-                let at = relay_read(mut t, order.min(limit, now + slice(t)), ready, now)
+                let at = relay_read(mut t, order.min(limit, now + slice(t)), until, ready, now)
                 if settle(mut t, clock, at) {
-                    receive_relay(mut t, mut e, clock, mut events, at, mut wait)
+                    let _ = receive_relay(mut t, mut e, clock, mut events, at, mut wait)
                 }
                 let (_, err) = receive_udp(mut t, mut e, clock, mut sock, mut events, None)
                 failed = err
@@ -330,30 +329,35 @@ fn ceiling(t: Transport, next: Option[u64], until: u64) -> u64 {
 /// The longest a drive with work ready waits for relay input.
 const POLL: u64 = 50 * US
 
-fn relay_read(mut t: Transport, limit: u64, ready: bool, now: u64) -> u64 {
-    let (at, polled) = read_deadline(t.polled, t.s.slice_us, limit, ready, now)
+fn relay_read(mut t: Transport, limit: u64, until: u64, ready: bool, now: u64) -> u64 {
+    let (at, polled) = read_deadline(t.polled, t.s.slice_us, limit, until, ready, now)
     t.polled = polled
     at
 }
 
-/// The deadline for one relay read, never later than `limit`, and when the relay last had a
-/// full poll. A drive without work ready reads until `limit`. One with work ready reads only
-/// what the session has decoded, unless `slice_us` has passed since the last full poll; then
-/// it polls for up to 50 microseconds or `slice_us`, whichever is shorter. A read counts as a
-/// full poll only when `limit` left it that whole window, so a drive whose `limit` has passed
-/// or is near leaves the next drive owing the poll. The session reads its socket only before
-/// the deadline: without polls a frame already there would wait for as long as every drive
-/// finds work ready.
-pkg fn read_deadline(polled: u64, slice_us: u32, limit: u64, ready: bool, now: u64) -> (u64, u64) {
+/// The deadline for one relay read and when the relay last had a full poll. A drive without
+/// work ready reads until `limit`, one with work ready reads only what the session has decoded.
+/// Once `slice_us` has passed since the last full poll, either polls for 50 microseconds or
+/// `slice_us`, whichever is shorter. Only the caller's `until` cuts that poll short: the
+/// session reads its socket only before the deadline, so a timer that is due in every drive
+/// would otherwise leave the relay unread. A read cut short does not count as a full poll.
+pkg fn read_deadline(
+    polled: u64,
+    slice_us: u32,
+    limit: u64,
+    until: u64,
+    ready: bool,
+    now: u64,
+) -> (u64, u64) {
     let slice = int.widen(slice_us) * US
     let window = order.min(POLL, slice)
-    let mut at = limit
-    if ready {
-        at = if now >= polled + slice {
-            order.min(limit, now + window)
-        } else {
-            order.min(limit, now)
-        }
+    let mut at = if ready {
+        order.min(limit, now)
+    } else {
+        limit
+    }
+    if now >= polled + slice {
+        at = order.max(at, order.min(until, now + window))
     }
     if at >= now + window {
         return (at, now)
@@ -505,9 +509,10 @@ fn settle(mut t: Transport, clock: Clock, until: u64) -> bool waits {
         Ok(true) => {
             t.unsent = None
             // A relay cannot answer a Ping before its last byte leaves.
-            if let Some(p) = t.ping {
+            if let Some(mut p) = t.ping {
                 if !p.written {
-                    t.ping = Some(Probe(data: p.data, sent: host.mono_ns(clock), written: true))
+                    p.sent = host.mono_ns(clock)
+                    p.written = true
                 }
             }
             true
@@ -545,6 +550,13 @@ fn flush_udp(
     clock: Clock,
     deadline: u64,
 ) -> (u64, Option[NetError]) waits {
+    let now = host.mono_ns(clock)
+    if let Some(heard) = t.direct.heard {
+        if t.direct.silent == None && now >= heard + ANSWERING {
+            t.direct.silent = Some(now)
+            t.direct.asked = false
+        }
+    }
     let all = list.len(t.udp)
     let mut gone = 0u64
     match host.udp_send(mut sock, t.out, t.udp, At(clock, deadline)) {
@@ -586,25 +598,46 @@ fn flush_udp(
 fn keepalive_at(t: Transport) -> u64 {
     if let Some(p) = t.ping {
         let most = p.sent + int.widen(t.s.pong_ms) * MS
-        return match t.round_trip {
-            Some(
-                rtt,
-            ) if t.last_rx <= p.sent => order.min(most, p.sent + order.max(PONG_AT_LEAST, 5 * rtt)),
-            _ => most,
+        let Some(rtt) = t.round_trip else {
+            return most
+        }
+        if t.last_rx > p.sent {
+            return most
+        }
+        let least = if p.first && option.is_some(t.direct.silent) {
+            PONG_IN_SILENCE
+        } else {
+            PONG_AT_LEAST
+        }
+        return order.min(most, p.sent + order.max(least, 5 * rtt))
+    }
+    let doubt = int.widen(order.min(DOUBT_MS, t.s.ping_ms)) * MS
+    let mut at = t.last_rx + int.widen(t.s.ping_ms) * MS
+    if let Some(sent) = t.unheard {
+        at = if t.round_trip == None {
+            sent
+        } else {
+            order.min(at, sent + doubt)
         }
     }
-    let idle = t.last_rx + int.widen(t.s.ping_ms) * MS
-    let Some(at) = t.unheard else {
-        return idle
+    if let Some(silent) = t.direct.silent {
+        if !t.direct.asked {
+            at = order.min(at, order.max(silent, t.last_rx) + doubt)
+        }
     }
-    if t.round_trip == None {
-        return at
-    }
-    order.min(idle, at + int.widen(order.min(DOUBT_MS, t.s.ping_ms)) * MS)
+    at
 }
 
-/// Fault an unanswered Ping, or send the one that is owed.
-fn keepalive(mut t: Transport, clock: Clock, mut wait: u64) waits {
+/// Fault an unanswered Ping, or send the one that is owed. The answer may have come while no
+/// drive read the relay, so the fault takes a read that finds nothing. After one that finds
+/// other messages, the answer may be behind them, and the next drive looks again.
+fn keepalive(
+    mut t: Transport,
+    mut e: iroh.Endpoint,
+    clock: Clock,
+    mut events: List[quic.Event],
+    mut wait: u64,
+) waits {
     if !is_up(t) || option.is_some(t.unsent) {
         return
     }
@@ -613,7 +646,11 @@ fn keepalive(mut t: Transport, clock: Clock, mut wait: u64) waits {
         return
     }
     if let Some(_) = t.ping {
-        retire(mut t, Unanswered)
+        let look = now + LAST_LOOK
+        if receive_relay(mut t, mut e, clock, mut events, look, mut wait)
+            && host.mono_ns(clock) >= keepalive_at(t) {
+            retire(mut t, Unanswered)
+        }
         return
     }
     let mut draw: Bytes = list.with_capacity(8)
@@ -626,13 +663,15 @@ fn keepalive(mut t: Transport, clock: Clock, mut wait: u64) waits {
     }
     if write(mut t, clock, mut wait) {
         t.pings += 1
-        t.ping = Some(Probe(data: data, sent: now, written: option.is_none(t.unsent)))
+        let first = option.is_some(t.direct.silent) && !t.direct.asked
+        t.ping = Some(Probe(data, sent: now, written: option.is_none(t.unsent), first))
+        t.direct.asked = true
     }
     list.clear(mut t.msg)
 }
 
 /// Receive relay messages: the first may wait until `wake`, the rest only drain what has
-/// already arrived, up to `receive` messages.
+/// already arrived, up to `receive` messages. True when none came by `wake`.
 fn receive_relay(
     mut t: Transport,
     mut e: iroh.Endpoint,
@@ -640,13 +679,13 @@ fn receive_relay(
     mut events: List[quic.Event],
     wake: u64,
     mut wait: u64,
-) waits {
+) -> bool waits {
     let mut deadline = wake
-    for _ in 0 .. t.s.receive {
+    for n in 0 .. t.s.receive {
         let got = if let Some(mut s) = t.session {
             std.websocket.receive(mut s, clock, t.random, deadline)
         } else {
-            return
+            return false
         }
         match got {
             Ok(Binary(take m)) => {
@@ -658,23 +697,24 @@ fn receive_relay(
             Ok(Pong(_)) => {},
             Ok(Text(_)) => {
                 retire(mut t, TextMessage)
-                return
+                return false
             },
             Ok(PeerClose(take b)) => {
                 retire(mut t, PeerClosed(take b))
-                return
+                return false
             },
-            Error(Network(TimedOut)) => return,
+            Error(Network(TimedOut)) => return n == 0,
             Error(take err) => {
                 retire(mut t, Socket(take err))
-                return
+                return false
             },
         }
         if option.is_some(t.unsent) {
-            return
+            return false
         }
         deadline = host.mono_ns(clock)
     }
+    false
 }
 
 fn on_message(
@@ -799,6 +839,10 @@ fn receive_udp(
         Error(err) => Some(err),
     }
     let now = host.mono_ns(clock)
+    if list.len(packets) > 0 {
+        t.direct.heard = Some(now)
+        t.direct.silent = None
+    }
     for p in packets {
         let UdpPacket(peer, at: start, len, truncated, ecn, ..) = p
         if truncated {

@@ -79,16 +79,18 @@ pub type Settings {
     /// taken by the socket, over as many drives as it needs, before the session is faulted.
     write_ms: u32,
     /// Silence after which the client pings the relay. It also pings with a session's first
-    /// datagrams, and later a second after sending any if the relay was not heard since.
+    /// datagrams, a second after sending any later ones if the relay was not heard since, and
+    /// once in a UDP silence, a second after neither UDP nor the relay was heard.
     ping_ms: u32,
     /// Time a Ping has to be answered before the session is faulted. A relay not heard at
-    /// all since the Ping has five round trips, at least three seconds and at most this long.
+    /// all since the Ping has five round trips, at least three seconds and at most this long,
+    /// or at least two seconds for the first Ping while UDP is silent as well.
     pong_ms: u32,
     /// In a drive with a UDP socket, the longest wait to read from the relay before UDP is
     /// read again. In either drive, the longest all its relay writes wait. A drive that finds
     /// other work ready still polls the relay for up to 50 microseconds, or this long if
     /// shorter, once this long has passed without a full poll; the poll never passes the
-    /// drive's deadline. Zero turns that poll off.
+    /// drive's `until`. Zero turns that poll off.
     slice_us: u32,
     /// Endpoint IDs remembered as checked on the curve.
     id_cache: u64
@@ -114,7 +116,18 @@ const US: u64 = 1000
 
 const DOUBT_MS: u32 = 1000
 
+/// UDP sent this long after UDP was last heard waits for an answer. Sooner, it may be one.
+const ANSWERING: u64 = 100 * MS
+
+/// The least time for the answer to the first Ping of a UDP silence. Both carriers are silent
+/// then, which mostly means that the device's network changed.
+const PONG_IN_SILENCE: u64 = 2000 * MS
+
 const PONG_AT_LEAST: u64 = 3000 * MS
+
+/// How long the last read before a fault may wait. The session reads its socket only before
+/// the deadline, so this must outlast a descheduled thread.
+const LAST_LOOK: u64 = 5 * MS
 
 /// How long a datagram bound for the relay waits for a new session. The next login mostly
 /// lands sooner than QUIC's next probe, and by then QUIC has sent newer copies of older ones.
@@ -134,6 +147,18 @@ type Probe {
     sent: u64,
     /// Whether its last byte has left. Until then no answer can be due.
     written: bool,
+    /// Whether it is the first Ping of a UDP silence.
+    first: bool,
+}
+
+/// UDP as the drives last saw it.
+type Direct {
+    heard: Option[u64],
+    /// The first datagram offered to the socket since then, from `ANSWERING` later on. UDP that
+    /// was never heard is not silent: it may not work here at all.
+    silent: Option[u64],
+    /// Whether the relay had a Ping in this silence.
+    asked: bool,
 }
 
 /// The relay's advisory restart notice and when it arrived.
@@ -212,6 +237,7 @@ pub opaque type Transport {
     last_rx: u64,
     /// The first datagram batch sent since the relay was last heard.
     unheard: Option[u64],
+    direct: Direct,
     round_trip: Option[u64],
     /// When a drive last let a relay read wait the full poll window.
     polled: u64,
@@ -270,6 +296,7 @@ pub fn attach(
         pings: 0,
         last_rx: now,
         unheard: None,
+        direct: Direct(heard: None, silent: None, asked: false),
         round_trip: None,
         polled: now,
         restart: None,
