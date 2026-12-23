@@ -58,24 +58,8 @@ type Parts {
     extra: bool
 }
 
-fn letter(c: u8) -> bool noalloc {
-    c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z'
-}
-
-fn digit(c: u8) -> bool noalloc {
-    c >= b'0' && c <= b'9'
-}
-
 fn hex_digit(c: u8) -> bool noalloc {
-    digit(c) || c >= b'a' && c <= b'f'
-}
-
-fn lower(c: u8) -> u8 noalloc {
-    if c >= b'A' && c <= b'Z' {
-        c + 32
-    } else {
-        c
-    }
+    int.is_ascii_digit(c) || c >= b'a' && c <= b'f'
 }
 
 fn scheme_is(url: String, s: std.http1.Span, name: Bytes) -> bool noalloc {
@@ -102,17 +86,17 @@ fn domain(raw: String) -> Result[String, Error] {
                 return Error(BadUrl)
             }
             label = i + 1
-        } else if !(letter(c) || digit(c) || c == b'-' || c == b'_') {
+        } else if !(int.is_ascii_alpha(c) || int.is_ascii_digit(c) || c == b'-' || c == b'_') {
             return Error(BadUrl)
         }
-        list.push(mut out, lower(c))
+        list.push(mut out, int.to_ascii_lower(c))
     }
     if label == end {
         return Error(BadUrl)
     }
     let mut numeric = true
     for i in label .. end {
-        numeric = numeric && digit(out[i])
+        numeric = numeric && int.is_ascii_digit(out[i])
     }
     let mut hexadecimal = end - label >= 2 && out[label] == b'0' && out[label + 1] == b'x'
     for i in label + 2 .. end {
@@ -197,7 +181,10 @@ fn dot_segment(s: Bytes) -> bool noalloc {
         if s[i] == b'.' {
             dots += 1
             i += 1
-        } else if i + 3 <= n && s[i] == b'%' && s[i + 1] == b'2' && lower(s[i + 2]) == b'e' {
+        } else if i + 3 <= n
+            && s[i] == b'%'
+            && s[i + 1] == b'2'
+            && int.to_ascii_lower(s[i + 2]) == b'e' {
             dots += 1
             i += 3
         } else {
@@ -318,53 +305,22 @@ pub fn target(url: String) -> Result[Target, Error] {
 
 // A QUIC variable-length frame type and the offset of the body after it.
 fn frame_type(m: Bytes) -> Result[(u64, u64), Error] noalloc {
-    if list.len(m) == 0 {
-        return Error(Malformed(None))
-    }
-    let class = m[0] / 64
-    let width: u64 = if class == 0 {
-        1
-    } else if class == 1 {
-        2
-    } else if class == 2 {
-        4
-    } else {
-        8
-    }
-    if list.len(m) < width {
-        return Error(Malformed(None))
-    }
-    let mut tag: u64 = int.widen(m[0] % 64)
-    for i in 1 .. width {
-        tag = tag * 256 + int.widen(m[i])
-    }
-    Ok((tag, width))
+    let mut c = std.cursor.new(m)
+    let tag = std.cursor.quic_varint(mut c) ?=> |_| Malformed(None)
+    Ok((tag, list.len(m) - std.cursor.remaining(c)))
 }
 
 // The body of a denial is a minimal LEB128 length and exactly that much UTF-8.
 fn denial(m: Bytes, at: u64) -> Error {
     let n = list.len(m)
-    let mut i = at
-    let mut scale = 1u64
-    let mut len = 0u64
-    loop {
-        if i == n || i - at == 9 {
-            return Malformed(Some(SERVER_DENIES_AUTH))
-        }
-        let byte = m[i]
-        i += 1
-        len += int.widen(byte % 128) * scale
-        if byte < 128 {
-            if byte == 0 && i - at > 1 {
-                return Malformed(Some(SERVER_DENIES_AUTH))
-            }
-            break
-        }
-        scale *= 128
-    }
-    if n - i != len {
+    let mut body = std.cursor.new(list.slice(m, at, n))
+    let Ok(len) = std.cursor.uleb(mut body) else {
         return Malformed(Some(SERVER_DENIES_AUTH))
     }
+    if std.cursor.remaining(body) != len {
+        return Malformed(Some(SERVER_DENIES_AUTH))
+    }
+    let i = n - len
     match string.from_utf8(clone(list.slice(m, i, n))) {
         Ok(take reason) => AuthDenied(take reason),
         Error(_) => Malformed(Some(SERVER_DENIES_AUTH)),

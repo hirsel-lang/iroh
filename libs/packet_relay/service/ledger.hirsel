@@ -1,5 +1,4 @@
-// One already partitioned allowance per service directory. T0 observes the
-// owner-local specialization of the reservation schema at 1340b128.
+// One already partitioned allowance per service directory.
 pub type Pool: codec + key + send = Transit(u64) | Relay(u64)
 
 pub type State: codec + key + send = Available | Reserved | Spent | Stranded

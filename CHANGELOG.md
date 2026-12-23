@@ -1,5 +1,9 @@
 # Changelog
 
+## relay 1.0.1 and packet_relay_service 1.0.1
+
+Relay URLs, frame types and denial lengths are read with the standard library. Every accepted and refused input is the same.
+
 ## iroh 1.0.22, path_driver 1.0.22 and relay_transport 1.0.22
 
 Use QUIC 1.9.42, which returns a request slot in the packet that ends the reply. Connection behavior is otherwise unchanged.
