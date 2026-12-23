@@ -49,7 +49,7 @@ pub type Settings {
     send_bytes: u64
 }
 
-/// Room for concurrent workloads: 64 bidirectional streams with 1 MiB stream windows in a
+/// Room for concurrent workloads: 1,024 bidirectional streams with 1 MiB stream windows in a
 /// 4 MiB connection window, which the peer's reads slide forward.
 pub fn defaults() -> Settings {
     Settings(
@@ -59,7 +59,7 @@ pub fn defaults() -> Settings {
         max_idle_ms: 30000,
         window: 4194304,
         stream_window: 1048576,
-        max_streams_bidi: 64,
+        max_streams_bidi: 1024,
         max_streams_uni: 16,
         max_datagram_frame: 1452,
         datagram_bytes: 1048576,
