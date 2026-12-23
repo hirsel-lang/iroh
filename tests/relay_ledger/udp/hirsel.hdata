@@ -19,8 +19,8 @@ pkg_v1.Package(
             ("network_lab", Path(package: "local/network_lab", major: 1,
                 path: "../../network_lab", authority: [Net, Clock, Random, Secret])),
             ("quic", Published(package: "hirsel.ai/quic", major: 1,
-                root: "sha256:5c77c5eaa8e997275d762669920be058bf508965d880f2bd513f2515f6eb29e2",
-                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "106757f5318809a86223968a9a183304400c4100", reference: None, dir: None), authority: [Net, Clock, Random, Secret])),
+                root: "sha256:fb2b31c992391c97ef7b5b39129e9a871bb4d05587c4abdb10cf816b90f81a08",
+                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "dcedd01b3e5d1e8cb9ac2b7dcb556c21c844ee93", reference: None, dir: None), authority: [Net, Clock, Random, Secret])),
         ]),
         root_limit: Some(268435456),
         grants: [
