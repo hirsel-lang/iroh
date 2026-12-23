@@ -1,5 +1,9 @@
 # Changelog
 
+## iroh 1.0.22, path_driver 1.0.22 and relay_transport 1.0.22
+
+Use QUIC 1.9.42, which returns a request slot in the packet that ends the reply. Connection behavior is otherwise unchanged.
+
 ## path_driver 1.0.21 and paths 1.0.1
 
 Shorten comments. Behavior is unchanged.
