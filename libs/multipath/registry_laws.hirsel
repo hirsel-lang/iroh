@@ -900,7 +900,6 @@ fn issue_max_path_id_and_reordered_delivery() -> Result[(), ()] {
         Error(MaxPathIdReached) => {},
         _ => fail("client must block before MAX_PATH_ID arrives"),
     }
-    // Now deliver delayed MAX_PATH_ID(2).
     let _ = deliver_wire_to(mut client, pkt_max)
     ack_all_sent(mut server, sent_max)
 
@@ -1206,7 +1205,7 @@ fn control_frame_loss_ack_and_delayed_path_cids_blocked() -> Result[(), ()] {
     // Must NOT trigger PROTOCOL_VIOLATION!
     let _ = deliver_wire_to(mut server, stale_cids_blocked)
 
-    // Test PATHS_BLOCKED loss & retransmission (paths_blocked_retransmission).
+    // PATHS_BLOCKED loss & retransmission (paths_blocked_retransmission).
     let p2 = result.unwrap(multipath.allocate_path_id(mut client))
     if p2 != 2 {
         fail("expected path 2")
@@ -1250,7 +1249,7 @@ fn control_frame_loss_ack_and_delayed_path_cids_blocked() -> Result[(), ()] {
         fail("acked PATHS_BLOCKED must not re-queue on spurious loss")
     }
 
-    // Test PATH_NEW_CONNECTION_ID and PATH_RETIRE_CONNECTION_ID loss, ack, and tight cap packing.
+    // PATH_NEW_CONNECTION_ID and PATH_RETIRE_CONNECTION_ID loss, ack, and tight cap packing.
     let _ = result.unwrap(multipath.switch_remote_cid(mut client, 0))
     let _ = fulfill_all_cid_needs(mut client, 0xc1, mut c_counter, 50)
     // Cap too small for PATH_NEW_CONNECTION_ID (~30 bytes) still packs PATH_RETIRE_CONNECTION_ID (4 bytes).
@@ -1337,7 +1336,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
     let s_init = make_cid_bytes(0x5e, 0, 0)
     let cfg = multipath.registry_default_config(5)
 
-    // 1. Non-multipath negotiation refused.
+    // Non-multipath negotiation refused.
     let non_mp = result
         .unwrap(multipath.negotiate(
         Client,
@@ -1351,7 +1350,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         _ => fail("non-multipath negotiation must fail"),
     }
 
-    // 2. Zero-length CIDs refused.
+    // Zero-length CIDs refused.
     let mp = mp_negotiated(Client, 3, 3)
     match multipath.registry_new(mp, cfg, b"", s_init, None, 0) {
         Error(Wire(ZeroLengthCidWithMultipath)) => {},
@@ -1362,7 +1361,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         _ => fail("zero-length remote CID must fail"),
     }
 
-    // 3. Invalid config bounds refused.
+    // Invalid config bounds refused.
     let mut bad_cfg = cfg
     bad_cfg.local_cid_limit = 1
     match multipath.registry_new(mp, bad_cfg, c_init, s_init, None, 0) {
@@ -1386,7 +1385,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
     let mut server = result
         .unwrap(multipath.registry_new(mp_negotiated(Server, 3, 3), cfg, s_init, c_init, None, 0))
 
-    // 4. Role refusals.
+    // Role refusals.
     match multipath.allocate_path_id(mut server) {
         Error(ServerCannotOpenPath) => {},
         _ => fail("server must not allocate path IDs"),
@@ -1396,7 +1395,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         _ => fail("client must not accept remote-initiated paths"),
     }
 
-    // 5. Packet space refusals (Initial/Handshake/ZeroRtt).
+    // Packet space refusals (Initial/Handshake/ZeroRtt).
     let mut dummy_out: Bytes = list.new()
     let mut dummy_sent: List[multipath.SentControlFrame] = list.new()
     match multipath.write_control_frames(
@@ -1418,7 +1417,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         _ => fail("on_recv_frame outside OneRtt must fail"),
     }
 
-    // 6. Upstream cid_state.rs: retiring a queued (unsent) local CID is PROTOCOL_VIOLATION.
+    // Upstream cid_state.rs: retiring a queued (unsent) local CID is PROTOCOL_VIOLATION.
     let _ = result
         .unwrap(multipath.supply_local_cid(
         mut client,
@@ -1478,7 +1477,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         _ => fail("retiring queued unsent CID must fail"),
     }
 
-    // 7. PATH_CIDS_BLOCKED sequence & path_id limit violations.
+    // PATH_CIDS_BLOCKED sequence & path_id limit violations.
     match multipath.on_recv_frame(
         mut client,
         OneRtt,
@@ -1516,7 +1515,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         _ => fail("PATH_CIDS_BLOCKED excessive next_seq must fail"),
     }
 
-    // 8. PATHS_BLOCKED & PATH_NEW_CONNECTION_ID limit / conflict / retire-flood refusals.
+    // PATHS_BLOCKED & PATH_NEW_CONNECTION_ID limit / conflict / retire-flood refusals.
     match multipath.on_recv_frame(mut client, OneRtt, multipath.PathsBlocked(max_path_id: 3)) {
         Error(e) => {
             if multipath.registry_error_code(e) != Some(multipath.ERR_PROTOCOL_VIOLATION) {
@@ -1617,7 +1616,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         _ => fail("retire flood must fail"),
     }
 
-    // 9. Local supply guards: wrong length, duplicate CID across paths, unhandled frame.
+    // Local supply guards: wrong length, duplicate CID across paths, unhandled frame.
     match multipath.supply_local_cid(
         mut client,
         1,
@@ -1651,7 +1650,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         _ => fail("non-CID/path-ID frame must return UnhandledFrame"),
     }
 
-    // 10. PATH_CIDS_BLOCKED with next_seq > 0 before any CID is issued for an active path is refused.
+    // PATH_CIDS_BLOCKED with next_seq > 0 before any CID is issued for an active path is refused.
     match multipath.on_recv_frame(
         mut client,
         OneRtt,

@@ -337,8 +337,6 @@ fn add(mut cells: List[u32], bins: u64, bin: u64, number: u64, n: u64) {
     }
 }
 
-// ---- agreeing on the start and the end -------------------------------------------------------
-
 fn note(mut p: Peer, c: quic.ConnectionHandle, tag: u8, value: u64) -> Result[(), String] {
     let mut out: Bytes = list.with_capacity(NOTE)
     list.push(mut out, tag)
@@ -414,8 +412,6 @@ fn notes(mut p: Peer, now: u64) -> Result[(), String] {
     p.notes = take waiting
     Ok(())
 }
-
-// ---- events ----------------------------------------------------------------------------------
 
 fn role(p: Peer, c: quic.ConnectionHandle, s: quic.StreamId) -> Option[Role] {
     match map.get(p.roles, (c, s)) {
@@ -601,8 +597,6 @@ fn since(p: Peer, now: u64) -> u64 {
     }
 }
 
-// ---- the case's actions ----------------------------------------------------------------------
-
 /// The reader leaves: it asks the sender to stop and reads no more.
 fn leave(mut p: Peer, now: u64, i: u64, how: End) -> Result[(), String] {
     let r = p.receives[i]
@@ -731,8 +725,6 @@ fn followers(mut p: Peer, now: u64) -> Result[(), String] {
     }
     Ok(())
 }
-
-// ---- receiving -------------------------------------------------------------------------------
 
 /// Gives each arriving stream its place once its header is whole.
 fn arrivals(mut p: Peer, now: u64) -> Result[(), String] {
@@ -870,8 +862,6 @@ fn serve(mut p: Peer, calls: scenario.Calls, i: u64) -> Result[(), String] {
     }
     Ok(())
 }
-
-// ---- sending ---------------------------------------------------------------------------------
 
 /// Opens the bulk streams that were asked for, as the peer's stream limit allows.
 fn admit(mut p: Peer, c: quic.ConnectionHandle) -> Result[(), String] {
@@ -1075,8 +1065,6 @@ fn next_call(p: Peer, calls: scenario.Calls) -> u64 {
     }
 }
 
-// ---- one turn --------------------------------------------------------------------------------
-
 /// Runs the application at `now`: due actions, arrivals, reads, then small calls before bulk.
 fn turn(mut p: Peer, now: u64) -> Result[(), String] {
     notes(mut p, now)?
@@ -1208,8 +1196,6 @@ fn facts(take p: Peer, now: u64) -> Facts {
         end_ns: at,
     )
 }
-
-// ---- over UDP --------------------------------------------------------------------------------
 
 type Job: cross {
     client: bool,

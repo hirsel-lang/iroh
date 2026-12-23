@@ -77,7 +77,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/path_driver@1", LockRow(
             kind: Member(
-                version: "1.0.20",
+                version: "1.0.21",
                 dir: "libs/path_driver",
             ),
             edges: ["hirsel.ai/multipath@1", "hirsel.ai/nat_traversal@1", "hirsel.ai/paths@1", "hirsel.ai/quic@1", "std@1"],
@@ -92,7 +92,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/paths@1", LockRow(
             kind: Member(
-                version: "1.0.0",
+                version: "1.0.1",
                 dir: "libs/paths",
             ),
             edges: ["std@1"],

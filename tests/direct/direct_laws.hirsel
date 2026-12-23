@@ -1231,7 +1231,7 @@ fn block_granted_and_denied_over_udp(
         _ => fail("granted block fetch did not return expected payload"),
     }
 
-    // Verify wire framing (status byte, BE length, payload) and stream FIN directly.
+    // Wire framing (status byte, BE length, payload) and stream FIN directly.
     let raw_s = result.unwrap(iroh.open(mut peer_a, ca, true))
     let mut req_sent: u64 = 0
     let mut req_done = false

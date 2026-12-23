@@ -342,7 +342,7 @@ fn max_size_bounds_and_packet_streaming() -> Result[(), ()] {
         fail("multi-frame 4 mismatch")
     }
 
-    // Verify decode_frame_into rolls back scratch on error.
+    // decode_frame_into rolls back scratch on error.
     let before_err = list.len(scratch)
     let bad_ack = b"\x3e\x01\x05\x00\x01\x00\x06\x00"
     if let Error(
@@ -354,7 +354,7 @@ fn max_size_bounds_and_packet_streaming() -> Result[(), ()] {
         fail("decode_frame_into did not roll back ack_ranges on error")
     }
 
-    // Verify write_path_ack_ranges budget check is exact and atomic.
+    // write_path_ack_ranges' budget check is exact and atomic.
     let ack_len = result.unwrap(multipath.path_ack_encoded_len(7, 10, sample_ack_ranges(), None))
     let mut ack_out: Bytes = b"\xee"
     if let Error(
@@ -385,7 +385,6 @@ fn max_size_bounds_and_packet_streaming() -> Result[(), ()] {
         fail("write_path_ack_ranges exact budget write failed")
     }
 
-    // Verify frame classification helpers.
     if multipath.is_ack_eliciting(f2)
         || !multipath.is_ack_eliciting(f0)
         || !multipath.is_ack_eliciting(f4) {
@@ -764,14 +763,14 @@ fn transport_parameter_vectors_and_errors() -> Result[(), ()] {
     }
 
     // Invalid parameter encodings:
-    // 1. N0NatTraversal = 0 -> IllegalParameterValue
+    // N0NatTraversal = 0 -> IllegalParameterValue
     let nat_zero = b"\xc0\x00\x3d\x7f\x91\x12\x04\x01\x01\x00"
     if let Error(
         IllegalParameterValue(0x3d7f91120401),
     ) = multipath.decode_parameters(nat_zero, 0, list.len(nat_zero)) {} else {
         fail("N0NatTraversal=0 was not rejected with IllegalParameterValue")
     }
-    // 2. N0NatTraversal length != 1 -> MalformedParameter
+    // N0NatTraversal length != 1 -> MalformedParameter
     let nat_len0 = b"\xc0\x00\x3d\x7f\x91\x12\x04\x01\x00"
     if let Error(
         MalformedParameter(0x3d7f91120401),
@@ -784,28 +783,28 @@ fn transport_parameter_vectors_and_errors() -> Result[(), ()] {
     ) = multipath.decode_parameters(nat_len2, 0, list.len(nat_len2)) {} else {
         fail("N0NatTraversal len=2 not rejected")
     }
-    // 3. InitialMaxPathId non-minimal varint (len != varint_len) -> MalformedParameter
+    // InitialMaxPathId non-minimal varint (len != varint_len) -> MalformedParameter
     let mp_non_min = b"\x3e\x02\x40\x07"
     if let Error(
         MalformedParameter(0x3e),
     ) = multipath.decode_parameters(mp_non_min, 0, list.len(mp_non_min)) {} else {
         fail("non-minimal InitialMaxPathId not rejected")
     }
-    // 4. InitialMaxPathId trailing byte -> MalformedParameter
+    // InitialMaxPathId trailing byte -> MalformedParameter
     let mp_trailing = b"\x3e\x02\x07\x00"
     if let Error(
         MalformedParameter(0x3e),
     ) = multipath.decode_parameters(mp_trailing, 0, list.len(mp_trailing)) {} else {
         fail("trailing byte in InitialMaxPathId not rejected")
     }
-    // 5. InitialMaxPathId > u32::MAX (2^32) -> IllegalParameterValue
+    // InitialMaxPathId > u32::MAX (2^32) -> IllegalParameterValue
     let mp_overflow = b"\x3e\x08\xc0\x00\x00\x01\x00\x00\x00\x00"
     if let Error(
         IllegalParameterValue(0x3e),
     ) = multipath.decode_parameters(mp_overflow, 0, list.len(mp_overflow)) {} else {
         fail("InitialMaxPathId=2^32 not rejected")
     }
-    // 6. Duplicates (known and unknown IDs) -> DuplicateParameter
+    // Duplicates (known and unknown IDs) -> DuplicateParameter
     let dup_mp = b"\x3e\x01\x01\x3e\x01\x02"
     if let Error(
         DuplicateParameter(0x3e),
@@ -825,7 +824,7 @@ fn transport_parameter_vectors_and_errors() -> Result[(), ()] {
     ) = multipath.decode_parameters(dup_unknown, 0, list.len(dup_unknown)) {} else {
         fail("duplicate unknown TP not rejected")
     }
-    // 7. Encode-side refusal of Some(0) NAT traversal leaves output untouched.
+    // Encode-side refusal of Some(0) NAT traversal leaves output untouched.
     let mut out_guard: Bytes = b"\x01"
     if let Error(
         IllegalParameterValue(0x3d7f91120401),

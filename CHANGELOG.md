@@ -1,5 +1,9 @@
 # Changelog
 
+## path_driver 1.0.21 and paths 1.0.1
+
+Shorten comments. Behavior is unchanged.
+
 ## iroh 1.0.21, path_driver 1.0.20 and relay_transport 1.0.21
 
 Use QUIC 1.9.41, which moves to bitpack 1.1.2. Connection behavior is unchanged.

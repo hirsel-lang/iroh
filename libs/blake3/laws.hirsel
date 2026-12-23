@@ -351,7 +351,7 @@ fn context_and_mode_separation() -> Result[(), ()] {
         let ctx = make_test_input(clen)
         let d = blake3.derive_key(ctx, input)
         assert(list.len(d) == 32)
-        // Verify streaming start_derive_key matches one-shot for long contexts too.
+        // Streaming start_derive_key matches one-shot for long contexts too.
         let mut hd = blake3.start_derive_key(ctx)
         blake3.add_slice(mut hd, input, 0, 7)
         blake3.add_slice(mut hd, input, 7, list.len(input))

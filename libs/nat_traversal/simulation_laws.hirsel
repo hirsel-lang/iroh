@@ -233,7 +233,7 @@ fn sim_both_firewalls_holepunch_with_challenge_on_response() -> Result[(), ()] {
         _ => fail("expected ReachOutHandled"),
     }
 
-    // Step 1: both emit probes. Client probe punches client FW (blocked by server FW);
+    // Both emit probes. Client probe punches client FW (blocked by server FW);
     // server probe punches server FW and reaches client!
     let mut token = 100u64
     let mut queue: List[SimPacket] = list.new()
@@ -265,7 +265,7 @@ fn sim_both_firewalls_holepunch_with_challenge_on_response() -> Result[(), ()] {
     assert(next_queue[0].response != None)
     assert(next_queue[0].challenge != None)
 
-    // Step 2: server receives client's PATH_RESPONSE + PATH_CHALLENGE and echoes PATH_RESPONSE.
+    // Server receives client's PATH_RESPONSE + PATH_CHALLENGE and echoes PATH_RESPONSE.
     let mut step3: List[SimPacket] = list.new()
     now += 10 * SIM_MS_NS
     for pkt in next_queue {
@@ -286,7 +286,7 @@ fn sim_both_firewalls_holepunch_with_challenge_on_response() -> Result[(), ()] {
     assert(nat_traversal.retry_delay_ns(server) == None)
     assert(list.len(step3) == 1)
 
-    // Step 3: client receives server's PATH_RESPONSE and indicates path open.
+    // Client receives server's PATH_RESPONSE and indicates path open.
     let mut step4: List[SimPacket] = list.new()
     now += 10 * SIM_MS_NS
     for pkt in step3 {

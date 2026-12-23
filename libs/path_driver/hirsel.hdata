@@ -1,6 +1,6 @@
 pkg_v1.Package(
     name: "hirsel.ai/path_driver",
-    version: "1.0.20",
+    version: "1.0.21",
     min_hirsel: "0.6.0",
     description: Some(
         "Bounded path scheduling and guarded writes for caller-owned QUIC endpoints.",

@@ -1858,7 +1858,6 @@ fn handle_policy_updated(
 fn handle_timer_tick(mut m: PathManager, now_ns: u64, mut actions: List[Action]) {
     let mut topology_changed = false
 
-    // 1. Validation timeouts on probing paths.
     for ci in 0u64 .. list.len(m.connections) {
         let conn_id = m.connections[ci].id
         let side = m.connections[ci].side
@@ -1911,7 +1910,7 @@ fn handle_timer_tick(mut m: PathManager, now_ns: u64, mut actions: List[Action])
         }
     }
 
-    // 2. Per-path idle expiry (multipath) and connection idle expiry (fixed path or last path).
+    // Per-path idle expiry (multipath) and connection idle expiry (fixed path or last path).
     let mut ci = 0u64
     while ci < list.len(m.connections) {
         let conn_id = m.connections[ci].id
@@ -2022,7 +2021,6 @@ fn handle_timer_tick(mut m: PathManager, now_ns: u64, mut actions: List[Action])
         select_and_apply(mut m, mut actions)
     }
 
-    // 3. Keep-alive pings on validated paths.
     if let Some(interval) = m.config.timings.keep_alive_interval_ns {
         for c_i in 0u64 .. list.len(m.connections) {
             let conn_id = m.connections[c_i].id
@@ -2042,7 +2040,6 @@ fn handle_timer_tick(mut m: PathManager, now_ns: u64, mut actions: List[Action])
         }
     }
 
-    // 4. Scheduled pending path opens.
     if let Some(when) = m.scheduled_open_path_ns {
         if when <= now_ns {
             m.scheduled_open_path_ns = None
@@ -2056,7 +2053,6 @@ fn handle_timer_tick(mut m: PathManager, now_ns: u64, mut actions: List[Action])
         }
     }
 
-    // 5. Scheduled holepunching retry or throttled attempt.
     if let Some(when) = m.scheduled_holepunch_ns {
         if when <= now_ns {
             m.scheduled_holepunch_ns = None
@@ -2064,7 +2060,7 @@ fn handle_timer_tick(mut m: PathManager, now_ns: u64, mut actions: List[Action])
         }
     }
 
-    // 6. Periodic upgrade check (60s default).
+    // Periodic upgrade check (60s default).
     if let Some(when) = m.next_upgrade_check_ns {
         if when <= now_ns {
             if has_granted_client_multipath(m) {
