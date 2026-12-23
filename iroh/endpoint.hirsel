@@ -163,7 +163,7 @@ pub fn from_key_with(
     let mut q = quic.endpoint(r, endpoint_config(r, s)?, take profiles) ?=> Quic
     quic.set_keep_alive(mut q, Some(KEEP_ALIVE_NS)) ?=> Quic
     if let Some(take k) = take serve_key {
-        quic.listen_raw(mut q, alpn, public, take k) ?=> Quic
+        quic.listen_raw(mut q, alpn, public, k) ?=> Quic
     }
     Ok(Endpoint(
         q: take q,
@@ -298,7 +298,7 @@ pub fn dial(
     }
     let own = clone(e.id)
     let t = clone(e.transport)
-    let c = quic.connect_raw(mut e.q, now, to, peer, own, take key, take t) ?=> Quic
+    let c = quic.connect_raw(mut e.q, now, to, peer, own, key, take t) ?=> Quic
     map.insert(mut e.admission.dialed, c, clone(peer))
     Ok(c)
 }
