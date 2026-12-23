@@ -478,13 +478,12 @@ fn carry(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
         (list.len(net.session.down.queue), net.session.down.window)
     }
     let room = 2 * order.max(window, FIRST_WINDOW)
-    if queued
-        >= room
-            + if outbound {
-                0
-            } else {
-                RELAY_QUEUE
-            } {
+    let extra = if outbound {
+        0
+    } else {
+        RELAY_QUEUE
+    }
+    if queued >= room + extra {
         net.relay_full += 1
         if outbound && net.session.full == None {
             net.session.full = Some(now)
