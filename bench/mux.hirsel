@@ -570,6 +570,18 @@ fn heard(mut p: Peer, now: u64, mut events: List[quic.Event]) -> Result[bool, St
     Ok(closed)
 }
 
+/// Whether the case's connection closed, with every other event dropped.
+fn hung_up(p: Peer, mut events: List[quic.Event]) -> bool {
+    let mut closed = false
+    for ev in events {
+        if let Closed(c, _) = ev {
+            closed = closed || p.main == Some(c)
+        }
+    }
+    list.clear(mut events)
+    closed
+}
+
 fn gone(mut p: Peer, n: u64, how: Outcome) {
     if p.calls[n].outcome == Pending {
         p.calls[n].outcome = how
@@ -1240,17 +1252,26 @@ fn drive(take job: Job) -> Result[Facts, String] waits {
     loop {
         iroh.drive(mut p.e, clock, mut sock, mut events, until) ?=> |e| bench.label(e)
         let now = host.mono_ns(clock)
-        let closed = heard(mut p, now, mut events)?
+        let last = match p.zero {
+            Some(z) => z + load.end_ns + load.tail_ns,
+            None => begun + SETUP_NS,
+        }
+        // The record ends with the tail: what comes later has no bin and changes nothing.
+        let over = now > last
+        let closed = if over {
+            hung_up(p, mut events)
+        } else {
+            heard(mut p, now, mut events)?
+        }
         if closed {
-            if client || !finished(p) {
+            // Past the tail either peer may close first.
+            if p.zero == None || (!over && (client || !finished(p))) {
                 return Error("the other peer closed the connection early")
             }
             return Ok(facts(take p, now))
         }
-        turn(mut p, now)?
-        let last = match p.zero {
-            Some(z) => z + load.end_ns + load.tail_ns,
-            None => begun + SETUP_NS,
+        if !over {
+            turn(mut p, now)?
         }
         let done = client && p.bye && finished(p)
         let patience = if client || !finished(p) {

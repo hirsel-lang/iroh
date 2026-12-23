@@ -47,6 +47,33 @@ fn ran(
     ))
 }
 
+/// The client sends on A until the only phase ends, 200 ms in, and the server reads it at
+/// 1 Mbit/s. There is no tail, so the unread rest is never read. A bin is 10 us, so that any
+/// later read has none.
+fn cut_off(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[trace.Run, String] waits {
+    let load = scenario.Load(
+        steps: [step(0, 0, Open(limit: None, hold: false)), step(0, 0, Drain(Some(1000000)))],
+        client_sends: [true],
+        calls: None,
+        end_ns: 200 * MS,
+        tail_ns: 0,
+        bin_ns: MS / 100,
+        slots: Some(2),
+        budget: Some(262144),
+    )
+    let (take a, take b) = mux.run(tasks, n, clock, r, std.net.localhost(0).ip, load)?
+    Ok(trace.Run(
+        sha256: "",
+        case: "",
+        revision: "",
+        names: ["A"],
+        load: take load,
+        rtt_ms: 0,
+        client: take a,
+        server: take b,
+    ))
+}
+
 fn same(got: List[String], want: List[String]) -> Result[(), String] {
     if got == want {
         return Ok(())
@@ -79,6 +106,11 @@ fn broken_runs_are_refused(
     let mut lost = clone(whole)
     lost.server.receives[0].consumed -= 1
     same(trace.defects(lost), ["A does not account for its bytes"])?
+
+    // bug: a read after the tail counts bytes that no bin holds, or a peer that reaches the
+    // tail first ends the other's run in an error.
+    let cut = cut_off(tasks, n, clock, r)?
+    same(trace.defects(cut), ["A did not end", "nothing overlapped"])?
 
     let serial = ran(tasks, n, clock, r, false)?
     same(trace.defects(serial), ["nothing overlapped"])?
