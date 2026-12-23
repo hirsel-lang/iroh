@@ -27,10 +27,13 @@ fn stage(source: Dir, dest: Dir, role: String) waits {
     let mut main = read(source, "\(pkg)/main.hirsel")
     if role == "negative" {
         let marker = "let d = path_driver.discovery(None)"
-        let Some((before, after)) = string.split_once(main, marker) else {
-            fail("missing discovery call")
+        let updated = {
+            let Some((before, after)) = string.split_once(main, marker) else {
+                fail("missing discovery call")
+            }
+            "\(before)\(marker)\n    let _ = relay.canonical(\"https://example.invalid/\")\(after)"
         }
-        main = "\(before)\(marker)\n    let _ = relay.canonical(\"https://example.invalid/\")\(after)"
+        main = take updated
     }
     result.unwrap(std.file.write(dest, "\(pkg)/main.hirsel", string.as_bytes(main)))
     let libs: List[String] = if direct {
