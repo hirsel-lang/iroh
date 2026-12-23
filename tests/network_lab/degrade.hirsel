@@ -829,7 +829,7 @@ fn accept(mut s: Side, now: u64, take input: path_driver.Input, mut data: Bytes)
         mut s.peer.ep,
         now,
         now,
-        take input,
+        input,
         mut data,
         mut s.peer.events,
     ) {

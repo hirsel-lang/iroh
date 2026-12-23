@@ -261,7 +261,7 @@ fn begin_dial(
     let mut client_key: Bytes = list.with_capacity(32)
     let sk = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut server_key))
     let ck = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut client_key))
-    result.unwrap(quic.listen_raw(mut s, listen.protocol, server_key, take sk))
+    result.unwrap(quic.listen_raw(mut s, listen.protocol, server_key, sk))
     let handle = result
         .unwrap(quic.connect_raw(
         mut c,
