@@ -7,7 +7,12 @@ pkg_v1.Package(
     dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
     tests: Some(Tests(
         sources: [("laws.hirsel", "main")],
-        grants: [ReadOnlyDir("scratch"), Tasks, Exec(policy: "build/isolation.hdata", profiles: ["hirsel"])],
+        grants: [
+            ReadOnlyDir("scratch"),
+            Tasks,
+            Exec(policy: "build/isolation.hdata", profiles: ["hirsel"]),
+        ],
+        runs: [],
         root_limit: Some(67108864),
     )),
     program: Some(Program()),
