@@ -25,6 +25,8 @@ For a checked download, follow the [transfer example](examples/transfer/README.m
 
 Use [relay](libs/relay/README.md) to sign in over a verified WebSocket. The [transport](libs/relay_transport/README.md) drives the endpoint over that session alone or alongside UDP. Inbound grants still apply. The local tests use a relay fixture and two native endpoints.
 
+Keep the default transport limits in `iroh.defaults()` (`window`: 4 MiB, `stream_window`: 1 MiB, `send_bytes`: 1 MiB) on relayed paths; do not raise them to 16 MiB when the relay path can experience packet loss. Over a 150 ms relay with 0.1% loss across three mixed bulk-and-RPC workloads (36 pairs, 99,000 calls per limit), 16 MiB limits lost 6 of 36 sessions and failed 28.4% of calls (10 of 36 and 43.3% in an earlier run), whereas the default limits lost 0 of 36 sessions and failed 0.77% of calls (1.5% in the earlier run).
+
 ## Tests and benchmarks
 
 Use a Hirsel 0.6 development kit with the standard library and workspace support. The [workspace manifest](hirsel.hdata) lists integrated members. To discover the available test definitions, run `hirsel test . --all --workspace --list --frozen --package-store vendor`. Run a package with `hirsel test DIR --all --frozen --package-store vendor` or select a specific definition with `hirsel test . --all --workspace --frozen --package-store vendor --exact DEFINITION`. A listing shows coverage available to run. Check executed test bodies and exit status separately.
