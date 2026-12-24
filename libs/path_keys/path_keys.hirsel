@@ -90,7 +90,9 @@ pub opaque type PathKeys {
     sealed: u64,
     failed: u64,
     initiated: u64,
-    answered: u64
+    answered: u64,
+    /// The empty extra data of every seal and open: an empty literal there allocates each time.
+    nothing: Bytes
 }
 
 /// RFC 9001 §6.6: AES-GCM keys seal at most 2^23 packets and are updated at 2^22, and fail
@@ -163,6 +165,7 @@ pub fn new(take s: schedule.Schedule, max_paths: u64) -> Result[PathKeys, PathKe
         failed: 0,
         initiated: 0,
         answered: 0,
+        nothing: list.new(),
     ))
 }
 
@@ -297,7 +300,7 @@ pub fn seal(
         }
     }
     let sealed = if let Some(mut s) = k.paths[i].sealer {
-        packet.seal(mut s, number, mut buf, aad_at, at, b"")
+        packet.seal(mut s, number, mut buf, aad_at, at, k.nothing)
     } else {
         return Error(Unknown)
     }
@@ -437,13 +440,13 @@ pub fn open(
     let _ = expire(mut k, now)
     let which = select(k, i, number, phase)
     let opened = match which {
-        Current => packet.open(k.opener, path, number, mut buf, aad_at, at, b""),
+        Current => packet.open(k.opener, path, number, mut buf, aad_at, at, k.nothing),
         Previous => match k.previous {
-            Some(o) => packet.open(o, path, number, mut buf, aad_at, at, b""),
+            Some(o) => packet.open(o, path, number, mut buf, aad_at, at, k.nothing),
             None => Error(Tampered),
         },
         Next => match k.next {
-            Some(o) => packet.open(o, path, number, mut buf, aad_at, at, b""),
+            Some(o) => packet.open(o, path, number, mut buf, aad_at, at, k.nothing),
             None => Error(Tampered),
         },
     }
@@ -476,13 +479,13 @@ pub fn open_into(
     let mark = list.len(dst)
     let which = select(k, i, number, phase)
     let opened = match which {
-        Current => packet.open_into(k.opener, path, number, src, aad_at, at, b"", mut dst),
+        Current => packet.open_into(k.opener, path, number, src, aad_at, at, k.nothing, mut dst),
         Previous => match k.previous {
-            Some(o) => packet.open_into(o, path, number, src, aad_at, at, b"", mut dst),
+            Some(o) => packet.open_into(o, path, number, src, aad_at, at, k.nothing, mut dst),
             None => Error(Tampered),
         },
         Next => match k.next {
-            Some(o) => packet.open_into(o, path, number, src, aad_at, at, b"", mut dst),
+            Some(o) => packet.open_into(o, path, number, src, aad_at, at, k.nothing, mut dst),
             None => Error(Tampered),
         },
     }

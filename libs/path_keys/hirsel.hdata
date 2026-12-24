@@ -1,6 +1,6 @@
 pkg_v1.Workspace(members: [], root_package: Some(Package(
     name: "hirsel.ai/path_keys",
-    version: "1.0.0",
+    version: "1.0.1",
     min_hirsel: "0.6.0",
     description: Some("QUIC multipath 1-RTT packet keys: per-path sealers and numbers under one connection key phase."),
     topics: Some(["quic", "multipath", "tls", "key-update", "networking"]),
