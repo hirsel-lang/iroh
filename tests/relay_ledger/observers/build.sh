@@ -8,5 +8,4 @@ git -C "${HL_GIT:?}" archive "$revision" core/programs/{compute,compute_lab,comp
 "$RUNNER" ../stage-observers --hirsel-dir=owners "$PWD" --hirsel-dir=fixture "$here" --
 sha256sum observers/slots.hirsel
 "$RUNNER" "$HIRSEL" lock . --offline --package-store "$PKG_STORE"
-"$RUNNER" "$HIRSEL" build observers --frozen --package-store "$PKG_STORE" --dir quota --grant Stdin --grant Stdout -o pool-observers
-mv pool-observers ../pool-observers
+"$RUNNER" "$HIRSEL" build observers --frozen --package-store "$PKG_STORE" --dir quota --grant Stdin --grant Stdout -o ../pool-observers
