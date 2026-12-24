@@ -27,7 +27,7 @@ pkg_v1.Package(
             "iroh",
             Path(
                 package: "hirsel.ai/iroh",
-                major: 1,
+                major: 2,
                 path: "../iroh",
                 authority: [Net, Clock, Random, Secret],
             ),
@@ -36,9 +36,9 @@ pkg_v1.Package(
             "quic",
             Published(
                 package: "hirsel.ai/quic",
-                major: 1,
-                root: "sha256:7ccd264faa87e4b245c6ce9ed629ae963688514f3bb4ba68ee8c8ac43ebccd79",
-                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "2b974cb91c0f8b6b88727c1ef0844ff724365c26", reference: None, dir: None),
+                major: 3,
+                root: "sha256:56ccf80bd042825c2b898ea7cdc56aa75f4c90465777e3267ac61aa7275420f5",
+                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "617200c4e5128c1e6da8569d0759beed61fd7a3a", reference: None, dir: None),
                 authority: [Net, Clock, Random, Secret],
             ),
         ),

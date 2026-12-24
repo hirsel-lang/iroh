@@ -10,7 +10,7 @@ pkg_v1.Package(
             path: "../../../libs/packet_relay", authority: [])),
         ("service", Path(package: "hirsel.ai/packet_relay_service", major: 1,
             path: "../../../libs/packet_relay/service", authority: [Dir])),
-        ("path_driver", Path(package: "hirsel.ai/path_driver", major: 1,
+        ("path_driver", Path(package: "hirsel.ai/path_driver", major: 2,
             path: "../../../libs/path_driver", authority: [Net, Clock, Random, Secret])),
     ],
     tests: Some(Tests(
@@ -18,9 +18,9 @@ pkg_v1.Package(
         dependencies: Some([
             ("network_lab", Path(package: "local/network_lab", major: 1,
                 path: "../../network_lab", authority: [Net, Clock, Random, Secret])),
-            ("quic", Published(package: "hirsel.ai/quic", major: 1,
-                root: "sha256:7ccd264faa87e4b245c6ce9ed629ae963688514f3bb4ba68ee8c8ac43ebccd79",
-                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "2b974cb91c0f8b6b88727c1ef0844ff724365c26", reference: None, dir: None), authority: [Net, Clock, Random, Secret])),
+            ("quic", Published(package: "hirsel.ai/quic", major: 3,
+                root: "sha256:56ccf80bd042825c2b898ea7cdc56aa75f4c90465777e3267ac61aa7275420f5",
+                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "617200c4e5128c1e6da8569d0759beed61fd7a3a", reference: None, dir: None), authority: [Net, Clock, Random, Secret])),
         ]),
         root_limit: Some(268435456),
         grants: [

@@ -103,29 +103,29 @@ jobs:
         local/iroh_transfer@1/laws/the_fetcher_refuses_a_wrong_payload
         local/iroh_transfer@1/laws/the_provider_refuses_requests_it_does_not_serve
         local/iroh_transfer@1/laws/upstream_requests_parse
-        hirsel.ai/iroh@1/laws/abandoned_fetches_free_server_state
-        hirsel.ai/iroh@1/laws/blocks_resume_after_the_connection_credit_runs_out
-        hirsel.ai/iroh@1/laws/datagrams_up_to_max_mtu_arrive_whole
-        hirsel.ai/iroh@1/laws/default_keep_alive_outlives_the_idle_timeout
-        hirsel.ai/iroh@1/laws/delayed_accept_after_withdrawal_never_opens
-        hirsel.ai/iroh@1/laws/dial_to_wrong_key_never_connects
-        hirsel.ai/iroh@1/laws/echo_over_ipv4_loopback
-        hirsel.ai/iroh@1/laws/echo_over_ipv6_loopback
-        hirsel.ai/iroh@1/laws/edge_requires_pin_pairing_and_approved_path
-        hirsel.ai/iroh@1/laws/granted_peer_reads_verified_blocks
-        hirsel.ai/iroh@1/laws/keep_alive_over_udp_until_the_peer_stops
-        hirsel.ai/iroh@1/laws/key_uses_bound_roles
-        hirsel.ai/iroh@1/laws/largest_ipv4_datagram_arrives_whole
-        hirsel.ai/iroh@1/laws/multipath_needs_both_offers
-        hirsel.ai/iroh@1/laws/one_stream_moves_between_explicit_routes
-        hirsel.ai/iroh@1/laws/paths_need_an_admitted_peer
-        hirsel.ai/iroh@1/laws/pending_dial_has_no_operations
-        hirsel.ai/iroh@1/laws/refusal_and_revocation_isolate_peers
-        hirsel.ai/iroh@1/laws/revoked_pairing_fences_queued_data_and_reopen_after_restart
-        hirsel.ai/iroh@1/laws/slots_fit_every_u16_mtu_and_keep_caller_options
-        hirsel.ai/iroh@1/laws/thirty_two_concurrent_echo_streams
-        hirsel.ai/iroh@1/laws/ungranted_peer_gets_no_delivery
-        hirsel.ai/iroh@1/laws/wire_fin_delivers_tail_then_releases_both_ends
+        hirsel.ai/iroh@2/laws/abandoned_fetches_free_server_state
+        hirsel.ai/iroh@2/laws/blocks_resume_after_the_connection_credit_runs_out
+        hirsel.ai/iroh@2/laws/datagrams_up_to_max_mtu_arrive_whole
+        hirsel.ai/iroh@2/laws/default_keep_alive_outlives_the_idle_timeout
+        hirsel.ai/iroh@2/laws/delayed_accept_after_withdrawal_never_opens
+        hirsel.ai/iroh@2/laws/dial_to_wrong_key_never_connects
+        hirsel.ai/iroh@2/laws/echo_over_ipv4_loopback
+        hirsel.ai/iroh@2/laws/echo_over_ipv6_loopback
+        hirsel.ai/iroh@2/laws/edge_requires_pin_pairing_and_approved_path
+        hirsel.ai/iroh@2/laws/granted_peer_reads_verified_blocks
+        hirsel.ai/iroh@2/laws/keep_alive_over_udp_until_the_peer_stops
+        hirsel.ai/iroh@2/laws/key_uses_bound_roles
+        hirsel.ai/iroh@2/laws/largest_ipv4_datagram_arrives_whole
+        hirsel.ai/iroh@2/laws/multipath_needs_both_offers
+        hirsel.ai/iroh@2/laws/one_stream_moves_between_explicit_routes
+        hirsel.ai/iroh@2/laws/paths_need_an_admitted_peer
+        hirsel.ai/iroh@2/laws/pending_dial_has_no_operations
+        hirsel.ai/iroh@2/laws/refusal_and_revocation_isolate_peers
+        hirsel.ai/iroh@2/laws/revoked_pairing_fences_queued_data_and_reopen_after_restart
+        hirsel.ai/iroh@2/laws/slots_fit_every_u16_mtu_and_keep_caller_options
+        hirsel.ai/iroh@2/laws/thirty_two_concurrent_echo_streams
+        hirsel.ai/iroh@2/laws/ungranted_peer_gets_no_delivery
+        hirsel.ai/iroh@2/laws/wire_fin_delivers_tail_then_releases_both_ends
         hirsel.ai/blake3@1/laws/context_and_mode_separation
         hirsel.ai/blake3@1/laws/finish_is_nondestructive_mid_stream
         hirsel.ai/blake3@1/laws/noalloc_hot_paths_verified
@@ -174,8 +174,8 @@ jobs:
         hirsel.ai/packet_relay_service@1/packet_relay_service/stock_datagrams_cannot_cross_a_live_mapping
         hirsel.ai/packet_relay_service@1/packet_relay_service/test_constraints
         hirsel.ai/packet_relay_service@1/packet_relay_service/test_constraints_cleanup
-        hirsel.ai/path_driver@1/laws/final_guard_and_shutdown
-        hirsel.ai/path_driver@1/laws/ordered_partial_and_failed_writes
+        hirsel.ai/path_driver@2/laws/final_guard_and_shutdown
+        hirsel.ai/path_driver@2/laws/ordered_partial_and_failed_writes
         hirsel.ai/paths@1/laws/abandoned_transitions_and_pending_resolves
         hirsel.ai/paths@1/laws/bounds_monotonic_clock_and_policy_switch
         hirsel.ai/paths@1/laws/client_only_opens_and_redundant_ip_closes
@@ -214,39 +214,39 @@ jobs:
         hirsel.ai/relay@1/laws/upstream_canonical_forms
         hirsel.ai/relay@1/laws/v3_login_binds_the_canonical_url_and_keeps_later_frames
         hirsel.ai/relay@1/laws/version_refusals_come_before_signing
-        hirsel.ai/relay_transport@1/laws/a_blocked_upload_beside_udp_keeps_the_relay_read
-        hirsel.ai/relay_transport@1/laws/a_blocked_upload_keeps_the_relay_read
-        hirsel.ai/relay_transport@1/laws/a_full_socket_leaves_the_relay_read
-        hirsel.ai/relay_transport@1/laws/a_new_login_sends_what_the_outage_held
-        hirsel.ai/relay_transport@1/laws/a_refused_address_costs_only_its_own_datagrams
-        hirsel.ai/relay_transport@1/laws/a_silent_device_drops_a_dead_relay_not_a_busy_one
-        hirsel.ai/relay_transport@1/laws/a_small_interface_costs_only_the_datagrams_over_it
-        hirsel.ai/relay_transport@1/laws/an_unread_answer_keeps_the_session
-        hirsel.ai/relay_transport@1/laws/another_endpoint_cannot_use_the_login
-        hirsel.ai/relay_transport@1/laws/blocked_relay_drive_returns_and_faults_at_the_write_deadline
-        hirsel.ai/relay_transport@1/laws/blocked_relay_write_faults_once_beside_a_direct_stream
-        hirsel.ai/relay_transport@1/laws/blocked_relay_write_leaves_direct_pings_and_timers_running
-        hirsel.ai/relay_transport@1/laws/dead_relay_leaves_direct_udp_working
-        hirsel.ai/relay_transport@1/laws/keepalive_notices_a_silent_relay
-        hirsel.ai/relay_transport@1/laws/one_stream_moves_between_relay_and_direct_paths
-        hirsel.ai/relay_transport@1/laws/one_stream_survives_a_move_to_ipv6_and_back
-        hirsel.ai/relay_transport@1/laws/relabeled_datagrams_are_refused
-        hirsel.ai/relay_transport@1/laws/relay_control_frames_take_effect
-        hirsel.ai/relay_transport@1/laws/relay_frames_are_served_while_udp_stays_busy
-        hirsel.ai/relay_transport@1/laws/relay_reads_never_wait_past_their_deadline
-        hirsel.ai/relay_transport@1/laws/relay_reads_stop_at_an_expired_until
-        hirsel.ai/relay_transport@1/laws/relayed_echo_carries_exact_bytes_ecn_and_proven_ids
-        hirsel.ai/relay_transport@1/laws/relayed_or_reopened_legs_fail_continuity
-        hirsel.ai/relay_transport@1/laws/short_udp_sends_commit_exactly_what_left
-        hirsel.ai/relay_transport@1/laws/stalled_relay_leaves_a_direct_stream_flowing
-        hirsel.ai/relay_transport@1/laws/stripped_ecn_bits_fail_validation
-        hirsel.ai/relay_transport@1/laws/the_relay_carries_what_a_tiny_interface_cannot
-        hirsel.ai/relay_transport@1/laws/ungranted_peer_never_reaches_the_endpoint
-        hirsel.ai/relay_transport@1/laws/wire_survives_loss_on_approved_paths
-        hirsel.ai/relay_transport@1/laws/write_wait_is_shared_by_successive_writes
-        hirsel.ai/relay_transport@1/relay_transport/only_issued_addresses_route
-        hirsel.ai/relay_transport@1/relay_transport/redials_follow_how_the_last_session_and_dial_ended
-        hirsel.ai/relay_transport@1/relay_transport/reused_slots_never_route_stale_addresses
+        hirsel.ai/relay_transport@2/laws/a_blocked_upload_beside_udp_keeps_the_relay_read
+        hirsel.ai/relay_transport@2/laws/a_blocked_upload_keeps_the_relay_read
+        hirsel.ai/relay_transport@2/laws/a_full_socket_leaves_the_relay_read
+        hirsel.ai/relay_transport@2/laws/a_new_login_sends_what_the_outage_held
+        hirsel.ai/relay_transport@2/laws/a_refused_address_costs_only_its_own_datagrams
+        hirsel.ai/relay_transport@2/laws/a_silent_device_drops_a_dead_relay_not_a_busy_one
+        hirsel.ai/relay_transport@2/laws/a_small_interface_costs_only_the_datagrams_over_it
+        hirsel.ai/relay_transport@2/laws/an_unread_answer_keeps_the_session
+        hirsel.ai/relay_transport@2/laws/another_endpoint_cannot_use_the_login
+        hirsel.ai/relay_transport@2/laws/blocked_relay_drive_returns_and_faults_at_the_write_deadline
+        hirsel.ai/relay_transport@2/laws/blocked_relay_write_faults_once_beside_a_direct_stream
+        hirsel.ai/relay_transport@2/laws/blocked_relay_write_leaves_direct_pings_and_timers_running
+        hirsel.ai/relay_transport@2/laws/dead_relay_leaves_direct_udp_working
+        hirsel.ai/relay_transport@2/laws/keepalive_notices_a_silent_relay
+        hirsel.ai/relay_transport@2/laws/one_stream_moves_between_relay_and_direct_paths
+        hirsel.ai/relay_transport@2/laws/one_stream_survives_a_move_to_ipv6_and_back
+        hirsel.ai/relay_transport@2/laws/relabeled_datagrams_are_refused
+        hirsel.ai/relay_transport@2/laws/relay_control_frames_take_effect
+        hirsel.ai/relay_transport@2/laws/relay_frames_are_served_while_udp_stays_busy
+        hirsel.ai/relay_transport@2/laws/relay_reads_never_wait_past_their_deadline
+        hirsel.ai/relay_transport@2/laws/relay_reads_stop_at_an_expired_until
+        hirsel.ai/relay_transport@2/laws/relayed_echo_carries_exact_bytes_ecn_and_proven_ids
+        hirsel.ai/relay_transport@2/laws/relayed_or_reopened_legs_fail_continuity
+        hirsel.ai/relay_transport@2/laws/short_udp_sends_commit_exactly_what_left
+        hirsel.ai/relay_transport@2/laws/stalled_relay_leaves_a_direct_stream_flowing
+        hirsel.ai/relay_transport@2/laws/stripped_ecn_bits_fail_validation
+        hirsel.ai/relay_transport@2/laws/the_relay_carries_what_a_tiny_interface_cannot
+        hirsel.ai/relay_transport@2/laws/ungranted_peer_never_reaches_the_endpoint
+        hirsel.ai/relay_transport@2/laws/wire_survives_loss_on_approved_paths
+        hirsel.ai/relay_transport@2/laws/write_wait_is_shared_by_successive_writes
+        hirsel.ai/relay_transport@2/relay_transport/only_issued_addresses_route
+        hirsel.ai/relay_transport@2/relay_transport/redials_follow_how_the_last_session_and_dial_ended
+        hirsel.ai/relay_transport@2/relay_transport/reused_slots_never_route_stale_addresses
         hirsel.ai/relay_wire@1/laws/batch_datagrams
         hirsel.ai/relay_wire@1/laws/client_batch_fills_to_the_limit
         hirsel.ai/relay_wire@1/laws/client_batch_packs_and_decodes
