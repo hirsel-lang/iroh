@@ -3,22 +3,9 @@
 
 // The frame type and the offset of the body. Any of the four varint widths is accepted.
 fn read_type(msg: Bytes) -> Result[(u64, u64), WireError] noalloc {
-    let n = list.len(msg)
-    if n == 0 {
-        return Error(TypeTruncated)
-    }
-    let first = msg[0]
-    let top: u64 = int.widen(first >> 6)
-    let width = 1u64 << top
-    if n < width {
-        return Error(TypeTruncated)
-    }
-    let mut tag: u64 = int.widen(first & 0x3f)
-    for i in 1u64 .. width {
-        let byte: u64 = int.widen(msg[i])
-        tag = (tag << 8) | byte
-    }
-    Ok((tag, width))
+    let mut c = std.cursor.over(msg, 0, list.len(msg)) ?=> |_| TypeTruncated
+    let tag = std.cursor.quic_varint(mut c) ?=> |_| TypeTruncated
+    Ok((tag, list.len(msg) - std.cursor.remaining(c)))
 }
 
 fn known_type(tag: u64) -> Result[FrameType, WireError] noalloc {

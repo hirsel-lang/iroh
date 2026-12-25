@@ -58,7 +58,7 @@ pub fn download_request(size: u64) -> Bytes {
     let mut body: Bytes = list.with_capacity(BODY_MAX)
     list.push(mut body, 0)
     list.push(mut body, 0)
-    push_varint(mut body, size)
+    bytebuf.append_uleb(mut body, size)
     let mut out: Bytes = list.with_capacity(LENGTH_BYTES + list.len(body))
     let n: u32 = int.narrow(list.len(body))
     list.put_word_be(mut out, n)
@@ -66,38 +66,24 @@ pub fn download_request(size: u64) -> Bytes {
     take out
 }
 
-fn push_varint(mut out: Bytes, x: u64) {
-    let mut v = x
-    while v >= 0x80 {
-        list.push(mut out, int.narrow((v & 0x7f) | 0x80))
-        v = v >> 7
-    }
-    list.push(mut out, int.narrow(v))
-}
-
 /// Reads a minimal LEB128 varint of at most `max` bytes from `b[at..end]`, whose value must
 /// fit in `bits`. Returns the value and the index after it.
 fn varint(b: Bytes, at: u64, end: u64, max: u64, bits: u64) -> Result[(u64, u64), HeaderError] {
-    let mut v = 0u64
-    for i in 0u64 .. max {
-        if at + i >= end {
-            return Error(Truncated)
+    let mut c = std.cursor.over(b, at, end) ?=> |_| Truncated
+    let v = std.cursor.uleb(mut c)
+        ?=> |e| match e {
+            Short => if end - at >= max {
+                Varint
+            } else {
+                Truncated
+            },
+            _ => Varint,
         }
-        let byte = b[at + i]
-        let low: u64 = int.widen(byte & 0x7f)
-        let shift = 7 * i
-        if shift + 7 > bits && (low >> (bits - shift)) != 0 {
-            return Error(Varint)
-        }
-        v = v | (low << shift)
-        if byte & 0x80 == 0 {
-            if i > 0 && byte == 0 {
-                return Error(Varint)
-            }
-            return Ok((v, at + i + 1))
-        }
+    let next = end - std.cursor.remaining(c)
+    if next - at > max || (bits < 64 && (v >> bits) != 0) {
+        return Error(Varint)
     }
-    Error(Varint)
+    Ok((v, next))
 }
 
 /// The request at the front of `b`, the bytes read so far. Ok(None) while the header is

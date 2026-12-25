@@ -13,23 +13,17 @@ pub fn to_ipv6_mapped(ip: Ip) -> Option[Ip] noalloc {
 /// Extracts the embedded IPv4 address from an IPv4-mapped IPv6 address (::ffff:a.b.c.d).
 pub fn to_ipv4_mapped(ip: Ip) -> Option[Ip] noalloc {
     match ip {
-        V6(0, 0, 0, 0, 0, 0xffff, hi, lo) => {
-            let a: u8 = int.narrow(hi >> 8)
-            let b: u8 = int.narrow(hi & 0xff)
-            let c: u8 = int.narrow(lo >> 8)
-            let d: u8 = int.narrow(lo & 0xff)
-            Some(V4(a, b, c, d))
+        V6(..) => match std.net.unmap_v4(ip) {
+            V4(a, b, c, d) => Some(V4(a, b, c, d)),
+            _ => None,
         },
-        _ => None,
+        V4(..) => None,
     }
 }
 
 /// Returns the canonical IP form, unwrapping IPv4-mapped IPv6 addresses to IPv4.
 pub fn canonicalize_ip(ip: Ip) -> Ip noalloc {
-    match to_ipv4_mapped(ip) {
-        Some(v4) => v4,
-        None => ip,
-    }
+    std.net.unmap_v4(ip)
 }
 
 /// Returns the canonical socket address, unwrapping IPv4-mapped IPv6 addresses to IPv4.

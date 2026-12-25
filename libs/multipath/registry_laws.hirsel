@@ -1,20 +1,9 @@
 fn make_cid_bytes(tag: u8, path_id: u32, seq: u64) -> Bytes {
-    let mut b: Bytes = list.new()
+    let mut b: Bytes = list.with_capacity(8)
     list.push(mut b, tag)
-    let p_hi: u8 = int.narrow((path_id >> 8) & 0xff)
-    let p_lo: u8 = int.narrow(path_id & 0xff)
-    list.push(mut b, p_hi)
-    list.push(mut b, p_lo)
-    let s4: u8 = int.narrow((seq >> 32) & 0xff)
-    let s3: u8 = int.narrow((seq >> 24) & 0xff)
-    let s2: u8 = int.narrow((seq >> 16) & 0xff)
-    let s1: u8 = int.narrow((seq >> 8) & 0xff)
-    let s0: u8 = int.narrow(seq & 0xff)
-    list.push(mut b, s4)
-    list.push(mut b, s3)
-    list.push(mut b, s2)
-    list.push(mut b, s1)
-    list.push(mut b, s0)
+    list.put_word_be(mut b, (int.truncate(path_id) : u16))
+    list.push(mut b, int.narrow((seq >> 32) & 0xff))
+    list.put_word_be(mut b, (int.truncate(seq) : u32))
     take b
 }
 

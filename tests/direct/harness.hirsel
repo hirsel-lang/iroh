@@ -137,11 +137,7 @@ pub fn encode_u64(v: u64) -> Bytes {
 
 pub fn decode_u64(b: Bytes) -> u64 {
     assert(list.len(b) == 8)
-    let mut out: u64 = 0
-    for i in 0u64 .. 8 {
-        out = (out << 8) | int.widen(b[i])
-    }
-    out
+    list.word_be(b, 0)
 }
 
 pub fn is_alpn_refusal(reason: quic.CloseReason) -> bool {
@@ -160,11 +156,7 @@ pub fn make_pattern(seed: u64, count: u64) -> Bytes {
 
 pub fn sha256_bytes(data: Bytes) -> Bytes {
     let d = std.sha256.hash(data)
-    let mut out: Bytes = list.with_capacity(iroh.DIGEST_BYTES)
-    for i in 0u64 .. iroh.DIGEST_BYTES {
-        list.push(mut out, d[i])
-    }
-    take out
+    clone(bytebuf.view_inline(d, 0, iroh.DIGEST_BYTES))
 }
 
 pub fn dial_admitted(
