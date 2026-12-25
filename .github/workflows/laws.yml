@@ -20,8 +20,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-4fc037ac
-      seed-sha256: f322eee87edaff6a3b755334ac0e4b366bb0663721168bd46ad524aa42fd65ee
+      seed: bootstrap-ab12d5dd
+      seed-sha256: 23ce11433df3ae93ae920b2cb94e0fe3cc22eb4975c68245c43f48cd35776f5b
       paths: |-
         bench
         examples/peer
