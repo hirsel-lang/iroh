@@ -1342,10 +1342,10 @@ pub fn run(
         server_at,
         load: clone(load),
     )
-    let Ok(take serving) = task.spawn_unit(tasks, bytes PEER_BYTES, take theirs, drive) else {
+    let Ok(take serving) = task.try_spawn_unit(tasks, bytes PEER_BYTES, take theirs, drive) else {
         return Error("no room for the server")
     }
-    let Ok(take calling) = task.spawn_unit(tasks, bytes PEER_BYTES, take ours, drive) else {
+    let Ok(take calling) = task.try_spawn_unit(tasks, bytes PEER_BYTES, take ours, drive) else {
         return Error("no room for the client")
     }
     let first = joined(take calling)
