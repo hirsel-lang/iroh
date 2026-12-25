@@ -1,0 +1,535 @@
+fn prng_next(mut s: u64) -> u64 noalloc {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+fn put_quic_varint_with_width(mut out: Bytes, v: u64, width: u64) {
+    if width == 1 && v < 64 {
+        list.push(mut out, int.truncate(v))
+    } else if width == 2 && v < 16384 {
+        list.push(mut out, int.truncate(0x40u64 | ((v >> 8) & 0x3f)))
+        list.push(mut out, int.truncate(v & 0xff))
+    } else if width == 4 && v < 1073741824 {
+        let w: u32 = int.narrow(0x80000000u64 | v)
+        list.put_word_be(mut out, w)
+    } else {
+        let w: u64 = 0xc000000000000000u64 | (v & 0x3fffffffffffffffu64)
+        list.put_word_be(mut out, w)
+    }
+}
+
+fn make_valid_key(seed: u64) -> Bytes {
+    let mut k = list.filled(32, 0u8)
+    let mut st = seed | 1u64
+    for attempt in 0u64 .. 256 {
+        let mut x = prng_next(mut st)
+        for i in 0u64 .. 32 {
+            if i % 8 == 0 {
+                x = prng_next(mut st)
+            }
+            let _ = list.set(mut k, i, int.truncate(x >> ((i % 8) * 8)))
+        }
+        let _ = list.set(mut k, 0, int.truncate((attempt + seed) & 0xff))
+        if relay_wire.valid_endpoint_id(k) {
+            return take k
+        }
+    }
+    hex(KEY42)
+}
+
+fn make_invalid_key(seed: u64) -> Bytes {
+    let mut k = list.filled(32, 0u8)
+    let mut st = seed | 3u64
+    for attempt in 0u64 .. 256 {
+        let mut x = prng_next(mut st)
+        for i in 0u64 .. 32 {
+            if i % 8 == 0 {
+                x = prng_next(mut st)
+            }
+            let _ = list.set(mut k, i, int.truncate(x >> ((i % 8) * 8)))
+        }
+        let _ = list.set(mut k, 0, int.truncate((attempt + seed) & 0xff))
+        if !relay_wire.valid_endpoint_id(k) {
+            return take k
+        }
+    }
+    hex(OFF_CURVE)
+}
+
+fn random_bytes(mut st: u64, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    let mut x = 0u64
+    for i in 0u64 .. n {
+        if i % 8 == 0 {
+            x = prng_next(mut st)
+        }
+        list.push(mut out, int.truncate(x >> ((i % 8) * 8)))
+    }
+    take out
+}
+
+fn random_ascii(mut st: u64, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        let x = prng_next(mut st)
+        list.push(mut out, int.truncate(0x20u64 + (x % 95)))
+    }
+    take out
+}
+
+fn collect_datagrams_by_splits(contents: Bytes, b: relay_wire.Batch, mut st: u64) -> List[Bytes] {
+    let mut cur = b
+    let mut got: List[Bytes] = list.new()
+    let mut guard = 0u64
+    while cur.len > 0 {
+        guard += 1
+        assert(guard <= 200000)
+        let mode = prng_next(mut st) % 6
+        let take_n: u64 = if mode == 0 {
+            0
+        } else if mode == 1 {
+            1
+        } else if mode == 2 {
+            2
+        } else if mode == 3 {
+            1 + (prng_next(mut st) % 7)
+        } else if mode == 4 {
+            0xffffffffffffffff
+        } else {
+            relay_wire.datagram_count(cur)
+        }
+        let before = cur
+        let part = relay_wire.take_segments(mut cur, take_n)
+        if take_n == 0 {
+            assert(
+                part.len == 0
+                    && part.segment == 0
+                    && part.at == before.at
+                    && part.ecn == before.ecn,
+            )
+            assert(cur == before)
+            continue
+        }
+        assert(part.ecn == b.ecn)
+        let pc = relay_wire.datagram_count(part)
+        assert(pc >= 1)
+        if take_n < 0xffffffffffffffff {
+            assert(pc <= take_n)
+        }
+        assert(pc + relay_wire.datagram_count(cur) == relay_wire.datagram_count(before))
+        for i in 0u64 .. pc {
+            let d = relay_wire.datagram_at(part, i)
+            assert(d.ecn == b.ecn && d.segment == 0)
+            list.push(mut got, span(contents, d.at, d.len))
+        }
+    }
+    assert(relay_wire.datagram_count(cur) == 0)
+    let after = cur
+    let empty_take = relay_wire.take_segments(mut cur, 3)
+    assert(empty_take.len == 0 && cur == after)
+    take got
+}
+
+@test
+fn fuzz_relay_wire_differential_and_batch_oracle() -> Result[(), ()] {
+    let mut st = 0x51a9c3d7b2e4810fu64
+    let mut keys: List[Bytes] = list.new()
+    for i in 0u64 .. 16 {
+        list.push(mut keys, make_valid_key(0x1000u64 + i * 97))
+    }
+    let cache_caps: List[u64] = [0, 1, 4, 16, 64]
+    let versions: List[relay_wire.Version] = [V1, V2, V3]
+    let widths: List[u64] = [1, 2, 4, 8]
+
+    for c_idx in 0u64 .. list.len(cache_caps) {
+        let mut cache = relay_wire.id_cache(cache_caps[c_idx])
+        for round in 0u64 .. 220 {
+            let key = keys[prng_next(mut st) % list.len(keys)]
+            let ver = versions[prng_next(mut st) % 3]
+            let kind = prng_next(mut st) % 9
+
+            if kind == 0 || kind == 1 {
+                let len_pick = prng_next(mut st) % 8
+                let payload_len: u64 = if len_pick == 0 {
+                    0
+                } else if len_pick == 1 {
+                    1
+                } else if len_pick == 2 {
+                    31
+                } else if len_pick == 3 {
+                    36
+                } else if len_pick == 4 {
+                    1200
+                } else if len_pick == 5 {
+                    65500
+                } else if len_pick == 6 {
+                    if kind == 0 {
+                        65502
+                    } else {
+                        65501
+                    }
+                } else {
+                    prng_next(mut st) % 4096
+                }
+                let ecn: u8 = int.truncate(prng_next(mut st) & 3)
+                let seg_mode = prng_next(mut st) % 4
+                let seg: u16 = if seg_mode == 0 || payload_len == 0 || payload_len > 65500 {
+                    0
+                } else if seg_mode == 1 {
+                    1
+                } else if seg_mode == 2 {
+                    int.truncate(order.min(payload_len, 1200u64))
+                } else {
+                    int.truncate(1 + (prng_next(mut st) % order.min(payload_len, 4096u64)))
+                }
+                let pad = prng_next(mut st) % 9
+                let contents = random_bytes(mut st, payload_len + pad)
+                let batch = relay_wire.Batch(ecn, segment: seg, at: pad, len: payload_len)
+
+                let mut wire: Bytes = list.new()
+                if kind == 0 {
+                    ok(relay_wire.put_client_datagrams(mut wire, key, batch, contents))
+                    let decoded = ok(relay_wire.decode_client(wire, mut cache))
+                    assert(reencode_client(wire, decoded) == wire)
+                    match decoded {
+                        Datagrams(dst: dst, batch: b) => {
+                            assert(span(wire, dst, 32) == key)
+                            assert(b.ecn == ecn && b.segment == seg && b.len == payload_len)
+                            assert(span(wire, b.at, b.len) == span(contents, pad, payload_len))
+                            if payload_len <= 4096 {
+                                let direct = datagrams(wire, b)
+                                let split = collect_datagrams_by_splits(wire, b, mut st)
+                                assert(split == direct)
+                            }
+                        },
+                        _ => fail("expected client datagrams"),
+                    }
+                } else {
+                    ok(relay_wire.put_relay_datagrams(mut wire, key, batch, contents))
+                    let decoded = ok(relay_wire.decode_relay(wire, ver, mut cache))
+                    assert(reencode_relay(wire, decoded) == wire)
+                    match decoded {
+                        Datagrams(src: src, batch: b) => {
+                            assert(span(wire, src, 32) == key)
+                            assert(b.ecn == ecn && b.segment == seg && b.len == payload_len)
+                            assert(span(wire, b.at, b.len) == span(contents, pad, payload_len))
+                            if payload_len <= 4096 {
+                                let direct = datagrams(wire, b)
+                                let split = collect_datagrams_by_splits(wire, b, mut st)
+                                assert(split == direct)
+                            }
+                        },
+                        _ => fail("expected relay datagrams"),
+                    }
+                }
+
+                let w = widths[round % 4]
+                let mut wide: Bytes = list.new()
+                let tag_u64: u64 = int.widen(wire[0])
+                put_quic_varint_with_width(mut wide, tag_u64, w)
+                list.append(mut wide, list.slice(wire, 1, list.len(wire)))
+                let ecn_pos = w + 32
+                let orig_ecn = wide[ecn_pos]
+                let high_bits: u8 = int.truncate((prng_next(mut st) << 2) & 0xfcu64)
+                let _ = list.set(mut wide, ecn_pos, orig_ecn | high_bits)
+                if kind == 0 {
+                    if list.len(wide) <= relay_wire.MAX_PACKET_SIZE {
+                        let d2 = ok(relay_wire.decode_client(wide, mut cache))
+                        assert(reencode_client(wide, d2) == wire)
+                    } else {
+                        assert(
+                            relay_wire.decode_client(wide, mut cache)
+                                == Error(FrameTooLarge(list.len(wide))),
+                        )
+                    }
+                } else {
+                    let d2 = ok(relay_wire.decode_relay(wide, ver, mut cache))
+                    assert(reencode_relay(wide, d2) == wire)
+                }
+            } else if kind == 2 {
+                let mut wire: Bytes = list.new()
+                ok(relay_wire.put_endpoint_gone(mut wire, key))
+                let decoded = ok(relay_wire.decode_relay(wire, ver, mut cache))
+                assert(reencode_relay(wire, decoded) == wire)
+                let w = widths[round % 4]
+                let mut wide: Bytes = list.new()
+                put_quic_varint_with_width(mut wide, 8, w)
+                list.append(mut wide, key)
+                assert(relay_wire.decode_relay(wide, ver, mut cache) == Ok(EndpointGone(id: w)))
+            } else if kind == 3 || kind == 4 {
+                let x = prng_next(mut st)
+                let mut wire: Bytes = list.new()
+                if kind == 3 {
+                    ok(relay_wire.put_ping(mut wire, x))
+                    assert(relay_wire.decode_relay(wire, ver, mut cache) == Ok(Ping(x)))
+                    assert(relay_wire.decode_client(wire, mut cache) == Ok(Ping(x)))
+                } else {
+                    ok(relay_wire.put_pong(mut wire, x))
+                    assert(relay_wire.decode_relay(wire, ver, mut cache) == Ok(Pong(x)))
+                    assert(relay_wire.decode_client(wire, mut cache) == Ok(Pong(x)))
+                }
+            } else if kind == 5 {
+                let n = prng_next(mut st) % 256
+                let msg = random_ascii(mut st, n)
+                let mut wire: Bytes = list.new()
+                ok(relay_wire.put_health(mut wire, msg))
+                assert(relay_wire.decode_relay(wire, V1, mut cache) == Ok(Health(at: 1, len: n)))
+                assert(
+                    relay_wire.decode_relay(wire, V2, mut cache) == Error(FrameNotAllowedInVersion),
+                )
+                assert(
+                    relay_wire.decode_relay(wire, V3, mut cache) == Error(FrameNotAllowedInVersion),
+                )
+            } else if kind == 6 {
+                let a: u32 = int.truncate(prng_next(mut st))
+                let b: u32 = int.truncate(prng_next(mut st))
+                let mut wire: Bytes = list.new()
+                ok(relay_wire.put_restarting(mut wire, a, b))
+                assert(
+                    relay_wire.decode_relay(wire, ver, mut cache)
+                        == Ok(Restarting(reconnect_in_ms: a, try_for_ms: b)),
+                )
+            } else if kind == 7 {
+                let raw: u8 = int.truncate(prng_next(mut st))
+                let s = relay_wire.status_of(raw)
+                let mut wire: Bytes = list.new()
+                ok(relay_wire.put_status(mut wire, s))
+                assert(
+                    relay_wire.decode_relay(wire, V1, mut cache) == Error(FrameNotAllowedInVersion),
+                )
+                assert(relay_wire.decode_relay(wire, V2, mut cache) == Ok(RelayStatus(s)))
+                assert(relay_wire.decode_relay(wire, V3, mut cache) == Ok(RelayStatus(s)))
+            } else {
+                let ecn: u8 = int.truncate(prng_next(mut st) & 3)
+                let seg_size: u64 = 1 + (prng_next(mut st) % 1400)
+                let count = 1 + (prng_next(mut st) % 12)
+                let mut out: Bytes = list.new()
+                let mut cb = ok(relay_wire.open_batch(mut out, key, ecn))
+                let mut expected: List[Bytes] = list.new()
+                for idx in 0u64 .. count {
+                    let is_last_short = idx + 1 == count
+                        && seg_size > 1
+                        && (prng_next(mut st) % 2 == 0)
+                    let dlen: u64 = if is_last_short {
+                        1 + (prng_next(mut st) % (seg_size - 1))
+                    } else {
+                        seg_size
+                    }
+                    let d = random_bytes(mut st, dlen)
+                    let added = ok(relay_wire.add_datagram(mut cb, mut out, d, 0, dlen, ecn))
+                    if added {
+                        list.push(mut expected, take d)
+                    } else {
+                        break
+                    }
+                }
+                let n_closed = relay_wire.close_batch(cb, mut out)
+                assert(n_closed == list.len(expected))
+                if n_closed > 0 {
+                    assert(list.len(out) <= relay_wire.MAX_PACKET_SIZE)
+                    match ok(relay_wire.decode_client(out, mut cache)) {
+                        Datagrams(dst: dst, batch: b) => {
+                            assert(span(out, dst, 32) == key)
+                            assert(b.ecn == ecn)
+                            assert(datagrams(out, b) == expected)
+                            assert(collect_datagrams_by_splits(out, b, mut st) == expected)
+                        },
+                        _ => fail("packed client batch must decode"),
+                    }
+                }
+            }
+        }
+    }
+
+    let mut single = relay_wire.Batch(ecn: 2, segment: 0, at: 10, len: 500)
+    let none = relay_wire.take_segments(mut single, 0)
+    assert(none == relay_wire.Batch(ecn: 2, segment: 0, at: 10, len: 0))
+    assert(single == relay_wire.Batch(ecn: 2, segment: 0, at: 10, len: 500))
+
+    let mut short_seg = relay_wire.Batch(ecn: 1, segment: 2000, at: 4, len: 500)
+    let none2 = relay_wire.take_segments(mut short_seg, 0)
+    assert(none2 == relay_wire.Batch(ecn: 1, segment: 0, at: 4, len: 0))
+    assert(short_seg == relay_wire.Batch(ecn: 1, segment: 2000, at: 4, len: 500))
+
+    let huge = relay_wire.Batch(ecn: 0, segment: 65535, at: 0, len: 0xffffffffffffffff)
+    assert(relay_wire.datagram_count(huge) == (0xffffffffffffffffu64 - 1) / 65535 + 1)
+    let mut huge_one = relay_wire.Batch(ecn: 0, segment: 1, at: 0, len: 0xffffffffffffffff)
+    assert(relay_wire.datagram_count(huge_one) == 0xffffffffffffffff)
+    let took_all = relay_wire.take_segments(mut huge_one, 0xffffffffffffffff)
+    assert(took_all.len == 0xffffffffffffffff && huge_one.len == 0)
+    Ok(())
+}
+
+@test
+fn fuzz_relay_wire_adversarial_bytes_and_boundaries() -> Result[(), ()] {
+    let mut st = 0xa73b91f4c082d56eu64
+    let mut cache = relay_wire.id_cache(16)
+    let valid_key = hex(KEY42)
+    let bad_key = make_invalid_key(0x5555)
+    let versions: List[relay_wire.Version] = [V1, V2, V3]
+
+    for tag in 0u64 .. 256 {
+        let mut msg: Bytes = list.new()
+        list.push(mut msg, int.truncate(tag))
+        let _ = relay_wire.decode_client(msg, mut cache)
+        for v in versions {
+            let _ = relay_wire.decode_relay(msg, v, mut cache)
+        }
+        let mut padded: Bytes = list.new()
+        list.push(mut padded, int.truncate(tag))
+        list.append(mut padded, valid_key)
+        list.append(mut padded, b"\x03\x00\x04test")
+        let _ = relay_wire.decode_client(padded, mut cache)
+        for v in versions {
+            let _ = relay_wire.decode_relay(padded, v, mut cache)
+        }
+    }
+
+    let special_tags: List[
+        u64,
+    ] = [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        63,
+        64,
+        16383,
+        16384,
+        0x3fffffff,
+        0x40000000,
+        0xffffffff,
+        0x3fffffffffffffff,
+    ]
+    for tag in special_tags {
+        let mut raw: Bytes = list.new()
+        let w: u64 = if tag < 64 {
+            1
+        } else if tag < 16384 {
+            2
+        } else if tag < 1073741824 {
+            4
+        } else {
+            8
+        }
+        put_quic_varint_with_width(mut raw, tag, w)
+        for cut in 0u64 .. list.len(raw) {
+            let trunc = list.slice(raw, 0, cut)
+            assert(relay_wire.decode_client(trunc, mut cache) == Error(TypeTruncated))
+            assert(relay_wire.decode_relay(trunc, V3, mut cache) == Error(TypeTruncated))
+        }
+        if tag >= 14 {
+            assert(relay_wire.decode_client(raw, mut cache) == Error(UnknownFrameType(tag)))
+            assert(relay_wire.decode_relay(raw, V3, mut cache) == Error(UnknownFrameType(tag)))
+        }
+    }
+
+    for i in 0u64 .. 1600 {
+        let len_mode = i % 10
+        let n: u64 = if len_mode == 0 {
+            0
+        } else if len_mode == 1 {
+            1
+        } else if len_mode == 2 {
+            8 + (prng_next(mut st) % 4)
+        } else if len_mode == 3 {
+            32 + (prng_next(mut st) % 6)
+        } else {
+            prng_next(mut st) % 160
+        }
+        let mut buf = random_bytes(mut st, n)
+        if i % 3 == 0 && n > 0 {
+            let _ = list.set(mut buf, 0, int.truncate(prng_next(mut st) % 16))
+        }
+        if i % 5 == 0 && n >= 34 {
+            for k in 0u64 .. 32 {
+                let _ = list.set(mut buf, 1 + k, valid_key[k])
+            }
+        }
+        let c_res = relay_wire.decode_client(buf, mut cache)
+        if let Ok(m) = c_res {
+            let re = reencode_client(buf, m)
+            assert(list.len(re) <= relay_wire.MAX_PACKET_SIZE)
+            assert(relay_wire.decode_client(re, mut cache) == Ok(m))
+        }
+        let v = versions[i % 3]
+        let r_res = relay_wire.decode_relay(buf, v, mut cache)
+        if let Ok(m) = r_res {
+            let re = reencode_relay(buf, m)
+            assert(list.len(re) <= relay_wire.MAX_PACKET_SIZE + 1)
+            assert(relay_wire.decode_relay(re, v, mut cache) == Ok(m))
+        }
+    }
+
+    let mut collide_cache = relay_wire.id_cache(8)
+    for j in 0u64 .. 128 {
+        let ok_k = make_valid_key(0x9000 + j * 13)
+        let mut twin = clone(ok_k)
+        let _ = list.set(mut twin, 31, twin[31] ^ 0x01)
+        let mut f1: Bytes = list.new()
+        ok(relay_wire.put_endpoint_gone(mut f1, ok_k))
+        assert(relay_wire.decode_relay(f1, V3, mut collide_cache) == Ok(EndpointGone(id: 1)))
+
+        let mut f2: Bytes = list.new()
+        ok(relay_wire.put_endpoint_gone(mut f2, twin))
+        let twin_valid = relay_wire.valid_endpoint_id(twin)
+        let r2 = relay_wire.decode_relay(f2, V3, mut collide_cache)
+        if twin_valid {
+            assert(r2 == Ok(EndpointGone(id: 1)))
+        } else {
+            assert(r2 == Error(InvalidPublicKey))
+        }
+    }
+
+    let mut bad_gone: Bytes = list.new()
+    ok(relay_wire.put_endpoint_gone(mut bad_gone, bad_key))
+    assert(relay_wire.decode_relay(bad_gone, V3, mut cache) == Error(InvalidPublicKey))
+
+    let over_client = list.filled(relay_wire.MAX_PACKET_SIZE + 1, 0x09u8)
+    assert(
+        relay_wire.decode_client(over_client, mut cache)
+            == Error(FrameTooLarge(relay_wire.MAX_PACKET_SIZE + 1)),
+    )
+    let over_relay = list.filled(relay_wire.MAX_PACKET_SIZE + 2, 0x0bu8)
+    assert(
+        relay_wire.decode_relay(over_relay, V1, mut cache)
+            == Error(FrameTooLarge(relay_wire.MAX_PACKET_SIZE + 1)),
+    )
+
+    let mut keep = text("sentinel")
+    assert(relay_wire.put_health(mut keep, b"\xff\xfe") == Error(InvalidHealthText))
+    assert(
+        relay_wire.put_health(mut keep, list.filled(relay_wire.MAX_PACKET_SIZE + 1, b'a'))
+            == Error(FrameTooLarge(relay_wire.MAX_PACKET_SIZE + 1)),
+    )
+    assert(relay_wire.put_endpoint_gone(mut keep, b"short") == Error(InvalidPublicKey))
+    assert(keep == text("sentinel"))
+
+    let mut cb_buf: Bytes = list.new()
+    let mut cb = ok(relay_wire.open_batch(mut cb_buf, valid_key, 0))
+    let small = b"abcd"
+    assert(relay_wire.add_datagram(mut cb, mut cb_buf, small, 0, 0, 0) == Error(EmptyDatagram))
+    assert(relay_wire.add_datagram(mut cb, mut cb_buf, small, 5, 1, 0) == Error(Bounds))
+    assert(relay_wire.add_datagram(mut cb, mut cb_buf, small, 2, 3, 0) == Error(Bounds))
+    assert(
+        relay_wire.add_datagram(mut cb, mut cb_buf, small, 0, 0xffffffffffffffff, 0)
+            == Error(Bounds),
+    )
+    assert(relay_wire.close_batch(cb, mut cb_buf) == 0 && list.len(cb_buf) == 0)
+    Ok(())
+}

@@ -133,9 +133,10 @@ pub type BodyError: key =
 /// Checks `chunk`, arriving after `seen` payload bytes of a `size`-byte download.
 pub fn check_chunk(seen: u64, chunk: Bytes, size: u64) -> Result[(), BodyError] {
     let n = list.len(chunk)
+    let room = int.saturating_sub(size, seen)
     for i in 0u64 .. n {
-        if seen + i >= size {
-            return Error(Long(seen + n))
+        if i >= room {
+            return Error(Long(int.saturating_add(seen, n)))
         }
         if chunk[i] != FILL {
             return Error(Corrupt(seen + i))

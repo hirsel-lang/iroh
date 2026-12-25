@@ -76,6 +76,7 @@ pkg_v1.Package(
             ("fixture.hirsel", "laws"),
             ("route_laws.hirsel", "relay_transport"),
             ("redial_laws.hirsel", "relay_transport"),
+            ("fuzz_laws.hirsel", "relay_transport"),
             ("relay_laws.hirsel", "laws"),
             ("partial_laws.hirsel", "laws"),
             ("pressure_laws.hirsel", "laws"),

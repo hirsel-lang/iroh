@@ -1,0 +1,145 @@
+fn prng_next(mut s: u64) -> u64 noalloc {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+@test
+fn fuzz_transfer_request_chunk_and_size_parsers() -> Result[(), ()] {
+    let mut st = 0x84c17a5e29f30d6bu64
+
+    let boundary_sizes: List[
+        u64,
+    ] = [
+        0,
+        1,
+        127,
+        128,
+        16383,
+        16384,
+        2097151,
+        2097152,
+        268435455,
+        268435456,
+        0xffffffff,
+        0x100000000,
+        0x7fffffffffffffff,
+        0xffffffffffffffff,
+    ]
+    for sz in boundary_sizes {
+        let req = transfer.download_request(sz)
+        let n = list.len(req)
+        assert(n >= transfer.LENGTH_BYTES + 3 && n <= transfer.LENGTH_BYTES + transfer.BODY_MAX)
+        for cut in 0u64 .. n {
+            assert(transfer.parse_request(list.slice(req, 0, cut)) == Ok(None))
+        }
+        assert(transfer.parse_request(req) == Ok(Some((Download(Size(sz)), n))))
+        let mut with_tail = clone(req)
+        list.append(mut with_tail, b"\xab\xcd\xef")
+        assert(transfer.parse_request(with_tail) == Ok(Some((Download(Size(sz)), n))))
+    }
+
+    for _ in 0u64 .. 400 {
+        let shift = prng_next(mut st) % 64
+        let sz = prng_next(mut st) >> shift
+        let req = transfer.download_request(sz)
+        let n = list.len(req)
+        let split = 1 + (prng_next(mut st) % 3)
+        let mut pos = 0u64
+        while pos < n {
+            let next_pos = order.min(n, pos + split)
+            let res = transfer.parse_request(list.slice(req, 0, next_pos))
+            if next_pos < n {
+                assert(res == Ok(None))
+            } else {
+                assert(res == Ok(Some((Download(Size(sz)), n))))
+            }
+            pos = next_pos
+        }
+    }
+
+    for i in 0u64 .. 1800 {
+        let n = prng_next(mut st) % 28
+        let mut buf: Bytes = list.with_capacity(n)
+        for _ in 0u64 .. n {
+            list.push(mut buf, int.truncate(prng_next(mut st)))
+        }
+        if i % 3 == 0 && n >= 4 {
+            let body_len: u32 = int.narrow(prng_next(mut st) % 20)
+            list.set_word_be(mut buf, 0, body_len)
+        }
+        if i % 6 == 0 && n >= 6 {
+            let _ = list.set(mut buf, 4, int.truncate(prng_next(mut st) % 4))
+            let _ = list.set(mut buf, 5, int.truncate(prng_next(mut st) % 4))
+        }
+        match transfer.parse_request(buf) {
+            Ok(None) => {},
+            Ok(Some((req, used))) => {
+                assert(used >= 5 && used <= transfer.LENGTH_BYTES + transfer.BODY_MAX && used <= n)
+                if let Download(Size(sz)) = req {
+                    assert(list.slice(buf, 0, used) == transfer.download_request(sz))
+                }
+            },
+            Error(_) => {},
+        }
+    }
+
+    assert(
+        transfer.check_chunk(0xffffffffffffffff, b"\xab", 0xffffffffffffffff)
+            == Error(Long(0xffffffffffffffff)),
+    )
+    assert(
+        transfer.check_chunk(0xfffffffffffffffe, b"\xab\xab\xab", 0xffffffffffffffff)
+            == Error(Long(0xffffffffffffffff)),
+    )
+    assert(transfer.check_chunk(0xfffffffffffffffe, b"\xab", 0xffffffffffffffff) == Ok(()))
+    assert(
+        transfer.check_chunk(0xfffffffffffffffe, b"\x00", 0xffffffffffffffff)
+            == Error(Corrupt(0xfffffffffffffffe)),
+    )
+    assert(transfer.check_chunk(100, b"\xab", 50) == Error(Long(101)))
+
+    for _ in 0u64 .. 300 {
+        let total = prng_next(mut st) % 512
+        let mut seen = 0u64
+        while seen < total {
+            let chunk_n = order.min(total - seen, 1 + (prng_next(mut st) % 37))
+            let chunk = list.filled(chunk_n, transfer.FILL)
+            assert(transfer.check_chunk(seen, chunk, total) == Ok(()))
+            let mut bad = clone(chunk)
+            let flip = prng_next(mut st) % chunk_n
+            let _ = list.set(mut bad, flip, transfer.FILL ^ 1)
+            assert(transfer.check_chunk(seen, bad, total) == Error(Corrupt(seen + flip)))
+            seen += chunk_n
+        }
+        assert(transfer.check_chunk(seen, b"\xab", total) == Error(Long(total + 1)))
+    }
+
+    let suffixes: List[Bytes] = [b"", b"k", b"K", b"m", b"M", b"g", b"G"]
+    let mults: List[u64] = [1, 1024, 1024, 1048576, 1048576, 1073741824, 1073741824]
+    for _ in 0u64 .. 400 {
+        let sidx = prng_next(mut st) % list.len(suffixes)
+        let mult = mults[sidx]
+        let max_v = cli.MAX_SIZE / mult
+        let v = prng_next(mut st) % (max_v + 1)
+        let mut raw = string.into_bytes("\(v)")
+        list.append(mut raw, suffixes[sidx])
+        assert(cli.parse_size(raw) == Ok(v * mult))
+    }
+
+    for _ in 0u64 .. 600 {
+        let n = prng_next(mut st) % 32
+        let mut raw: Bytes = list.with_capacity(n)
+        for _ in 0u64 .. n {
+            list.push(mut raw, int.truncate(prng_next(mut st)))
+        }
+        if let Ok(sz) = cli.parse_size(raw) {
+            assert(sz <= cli.MAX_SIZE)
+        }
+        let _ = cli.parse_id(raw)
+    }
+    Ok(())
+}

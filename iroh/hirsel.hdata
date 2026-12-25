@@ -35,6 +35,7 @@ pkg_v1.Package(
             ("edge_laws.hirsel", "laws"),
             ("echo_laws.hirsel", "laws"),
             ("block_laws.hirsel", "laws"),
+            ("fuzz_laws.hirsel", "laws"),
             ("socket_laws.hirsel", "laws"),
             ("multipath_laws.hirsel", "laws"),
         ],

@@ -1,0 +1,135 @@
+fn fuzz_ex_next(mut s: u64) -> u64 noalloc {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+@test
+fn fuzz_exchange_payload_size_and_stats_oracle() -> Result[(), ()] {
+    let mut st = 0x19a7e40b8c523d6fu64
+
+    for _ in 0u64 .. 250 {
+        let total = fuzz_ex_next(mut st) % 512
+        let mut inc = exchange.incoming(total)
+        let mut out = exchange.outgoing(total)
+        let mut sent_total = 0u64
+        let mut now = 1u64
+        while !out.closed {
+            let (want, fin) = exchange.piece(out)
+            let take_n = if want == 0 {
+                0
+            } else {
+                1 + (fuzz_ex_next(mut st) % order.min(want, 37u64))
+            }
+            if take_n > 0 {
+                let chunk = list.filled(take_n, exchange.FILL)
+                assert(exchange.accept(mut inc, now, chunk) == Ok(()))
+                now += 1
+            }
+            exchange.wrote(mut out, take_n)
+            sent_total += take_n
+            if want == 0 {
+                assert(fin)
+                break
+            }
+        }
+        assert(sent_total == total && exchange.end(mut inc) == Ok(total))
+
+        if total > 0 {
+            let mut bad_inc = exchange.incoming(total)
+            let bad_pos = fuzz_ex_next(mut st) % total
+            let mut bad_buf = list.filled(total, exchange.FILL)
+            let _ = list.set(mut bad_buf, bad_pos, exchange.FILL ^ 0x01)
+            let mut pos = 0u64
+            let mut got_fault: Option[exchange.Fault] = None
+            while pos < total {
+                let step = 1 + (fuzz_ex_next(mut st) % 19)
+                let end = order.min(total, pos + step)
+                let slice = clone(list.slice(bad_buf, pos, end))
+                match exchange.accept(mut bad_inc, pos, slice) {
+                    Ok(()) => {},
+                    Error(f) => {
+                        got_fault = Some(f)
+                        break
+                    },
+                }
+                pos = end
+            }
+            assert(got_fault == Some(WrongContent(offset: bad_pos, found: exchange.FILL ^ 0x01)))
+            assert(
+                exchange.end(mut bad_inc)
+                    == Error(WrongContent(offset: bad_pos, found: exchange.FILL ^ 0x01)),
+            )
+        }
+    }
+
+    let mut sat = exchange.incoming(0xffffffffffffffff)
+    sat.received = 0xfffffffffffffffe
+    assert(
+        exchange.accept(mut sat, 1, b"\xab\xab\xab")
+            == Error(Overrun(expected: 0xffffffffffffffff, received: 0xffffffffffffffff)),
+    )
+
+    let bad_sizes: List[
+        String,
+    ] = [
+        "",
+        " ",
+        "k",
+        "M",
+        "G",
+        "T",
+        "-1",
+        "+1",
+        "1K",
+        "1m",
+        "1g",
+        "1t",
+        "1P",
+        "1ki",
+        "18446744073709551616",
+        "16777216T",
+        "17179869184G",
+        "1_000",
+        "1.5M",
+        "1\x00k",
+    ]
+    for s in bad_sizes {
+        assert(exchange.parse_size(s) == None)
+    }
+
+    let chars = "0123456789kMGT +-._x\t\n"
+    let clen = string.byte_len(chars)
+    for _ in 0u64 .. 500 {
+        let n = fuzz_ex_next(mut st) % 24
+        let mut s = string.from("")
+        for _ in 0u64 .. n {
+            let idx = fuzz_ex_next(mut st) % clen
+            string.push(mut s, string.slice(chars, idx, idx + 1))
+        }
+        let _ = exchange.parse_size(s)
+    }
+
+    let mut vals: List[u64] = list.new()
+    for _ in 0u64 .. 64 {
+        let v = if (fuzz_ex_next(mut st) % 4) == 0 {
+            0xffffffffffffffff
+        } else {
+            fuzz_ex_next(mut st)
+        }
+        list.push(mut vals, v)
+    }
+    let q0 = exchange.quantile(vals, 0)
+    let q500 = exchange.quantile(vals, 500)
+    let q1000 = exchange.quantile(vals, 1000)
+    let q_over = exchange.quantile(vals, 9999)
+    assert(q0 <= q500 && q500 <= q1000 && q1000 == q_over)
+    let m = exchange.mean(vals)
+    assert(m >= q0 && m <= q1000)
+    assert(exchange.mul_div(0xffffffffffffffff, 0xffffffffffffffff, 0) == 0xffffffffffffffff)
+    assert(exchange.rate(0xffffffffffffffff, 0) == 0xffffffffffffffff)
+    Ok(())
+}

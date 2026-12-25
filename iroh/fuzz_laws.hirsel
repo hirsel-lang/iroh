@@ -1,0 +1,257 @@
+fn block_fuzz_prng(mut s: u64) -> u64 noalloc {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+fn send_raw_response_and_fetch(
+    mut h: Hub,
+    server_c: quic.ConnectionHandle,
+    client_c: quic.ConnectionHandle,
+    digest: Bytes,
+    max: u64,
+    reply: Bytes,
+    chunk_step: u64,
+) -> Result[iroh.Fetched, iroh.FetchFailure] {
+    let mut f = iroh.fetch(client_c, digest, max)
+    let mut srv_stream: Option[quic.StreamId] = None
+    let mut sent = 0u64
+    let reply_len = list.len(reply)
+    let mut fin_sent = false
+
+    for _ in 0u64 .. 4000 {
+        match iroh.fetch_step(mut f, mut h.peers[0].e) {
+            Ok(Some(take v)) => return Ok(take v),
+            Error(take err) => return Error(take err),
+            Ok(None) => {},
+        }
+        round(mut h)
+        let evs = replace(mut h.events, list.new())
+        for ev in evs {
+            if let Opened(c: c, s: s, ..) = ev {
+                if c == server_c {
+                    srv_stream = Some(s)
+                }
+            }
+        }
+        if let Some(s) = srv_stream {
+            if !fin_sent {
+                if reply_len == 0 {
+                    let _ = iroh.write(mut h.e, server_c, s, b"", true)
+                    fin_sent = true
+                } else {
+                    let take_end = order.min(reply_len, sent + chunk_step)
+                    let is_last = take_end == reply_len
+                    match iroh.write(
+                        mut h.e,
+                        server_c,
+                        s,
+                        list.slice(reply, sent, take_end),
+                        is_last,
+                    ) {
+                        Ok(k) => {
+                            sent += k
+                            if sent == reply_len && is_last {
+                                fin_sent = true
+                            }
+                        },
+                        Error(_) => {
+                            fin_sent = true
+                        },
+                    }
+                }
+            }
+        }
+    }
+    fail("adversarial block fetch did not terminate")
+}
+
+fn make_found_frame(announced_size: u64, body: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(9 + list.len(body))
+    list.push(mut out, 0u8)
+    list.put_word_be(mut out, announced_size)
+    list.append(mut out, body)
+    take out
+}
+
+@test
+fn fuzz_block_wire_framing_and_allocation_bounds(r: Random) {
+    let mut st = 0x7a4d2c91e83b506fu64
+    let mut h = hub(result.unwrap(iroh.create(r, iroh.BLOCK_ALPN)), 5200)
+    let p = result.unwrap(iroh.create(r, iroh.BLOCK_ALPN))
+    let pid = iroh.id(p)
+    result.unwrap(iroh.allow(mut h.e, pid))
+    let _ = join(mut h, take p, 5201)
+    let to = h.addr
+    let hid = iroh.id(h.e)
+    let _ = result.unwrap(iroh.dial(mut h.peers[0].e, h.now, to, hid))
+
+    let mut client_c: Option[quic.ConnectionHandle] = None
+    let mut server_c: Option[quic.ConnectionHandle] = None
+    for _ in 0u64 .. 2000 {
+        round(mut h)
+        if client_c == None {
+            client_c = connected_handle(h.peers[0].events)
+        }
+        if server_c == None {
+            server_c = connected_handle(h.events)
+        }
+        if client_c != None && server_c != None {
+            break
+        }
+    }
+    let cc = option.unwrap(client_c)
+    let sc = option.unwrap(server_c)
+    let _ = replace(mut h.events, list.new())
+
+    let sample = pattern(9, 137)
+    let sample_d = iroh.digest(sample)
+    let valid_wire = make_found_frame(list.len(sample), sample)
+    for step in [1u64, 2u64, 7u64, 65536u64] {
+        match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, valid_wire, step) {
+            Ok(Block(got)) => assert(got == sample),
+            _ => fail("valid chunked block response must succeed"),
+        }
+    }
+
+    match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, b"\x01", 1) {
+        Ok(Denied) => {},
+        _ => fail("DENIED status must succeed"),
+    }
+    match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, b"\x02", 1) {
+        Ok(Missing) => {},
+        _ => fail("MISSING status must succeed"),
+    }
+
+    let malformed_cases: List[
+        Bytes,
+    ] = [
+        b"",
+        b"\x01\x00",
+        b"\x02\xff",
+        b"\x03",
+        b"\x04\x00",
+        b"\x7f",
+        b"\xff",
+        b"\x00",
+        b"\x00\x00\x00\x00",
+        b"\x00\x00\x00\x00\x00\x00\x00\x00",
+    ]
+    for wire in malformed_cases {
+        let step = 1 + (block_fuzz_prng(mut st) % 3)
+        match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, wire, step) {
+            Error(Malformed) => {},
+            _ => fail("malformed block frame must return Malformed"),
+        }
+    }
+
+    let zero_over_1 = make_found_frame(0, b"\xaa")
+    let zero_over_2 = make_found_frame(0, b"\xaa\xbb")
+    let zero_over_16 = make_found_frame(0, list.filled(16, 0x55u8))
+    for wire in [zero_over_1, zero_over_2, zero_over_16] {
+        for step in [1u64, 65536u64] {
+            match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, wire, step) {
+                Error(Corrupt) => {},
+                _ => fail(
+                    "overrun past announced zero length must return Corrupt without underflow",
+                ),
+            }
+        }
+    }
+
+    let huge_within_max = make_found_frame(200 * 1024 * 1024, b"short")
+    match send_raw_response_and_fetch(
+        mut h,
+        sc,
+        cc,
+        sample_d,
+        300 * 1024 * 1024,
+        huge_within_max,
+        65536,
+    ) {
+        Error(Corrupt) => {},
+        _ => fail(
+            "huge announced length with short FIN must return Corrupt without pre-allocating",
+        ),
+    }
+
+    let u64max_wire = make_found_frame(0xffffffffffffffff, b"tiny")
+    match send_raw_response_and_fetch(
+        mut h,
+        sc,
+        cc,
+        sample_d,
+        0xffffffffffffffff,
+        u64max_wire,
+        65536,
+    ) {
+        Error(Corrupt) => {},
+        _ => fail("u64::MAX announced length with max=u64::MAX must not overflow or OOM"),
+    }
+
+    let too_long_wire = make_found_frame(1025, b"")
+    match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, too_long_wire, 1) {
+        Error(TooLong(n)) => assert(n == 1025),
+        _ => fail("announced size > max must return TooLong"),
+    }
+
+    let mut flipped = clone(sample)
+    let _ = list.set(mut flipped, 42, flipped[42] ^ 0x01)
+    let bad_digest_wire = make_found_frame(list.len(flipped), flipped)
+    match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, bad_digest_wire, 3) {
+        Error(Corrupt) => {},
+        _ => fail("flipped block payload must fail digest verification with Corrupt"),
+    }
+
+    let mut srv_hub = hub(result.unwrap(iroh.create(r, iroh.BLOCK_ALPN)), 5210)
+    let cp = result.unwrap(iroh.create(r, iroh.BLOCK_ALPN))
+    result.unwrap(iroh.allow(mut srv_hub.e, iroh.id(cp)))
+    let _ = join(mut srv_hub, take cp, 5211)
+    let _ = result
+        .unwrap(iroh.dial(mut srv_hub.peers[0].e, srv_hub.now, srv_hub.addr, iroh.id(srv_hub.e)))
+    let mut bstore = iroh.blocks(4096)
+    let mut srv = iroh.block_server()
+    let mut c2: Option[quic.ConnectionHandle] = None
+    for _ in 0u64 .. 2000 {
+        block_round(mut srv_hub, mut srv, bstore)
+        c2 = connected_handle(srv_hub.peers[0].events)
+        if c2 != None {
+            break
+        }
+    }
+    let conn2 = option.unwrap(c2)
+    let bad_req_lens: List[u64] = [0, 1, 15, 31, 33, 40, 64]
+    for rlen in bad_req_lens {
+        let s = result.unwrap(iroh.open(mut srv_hub.peers[0].e, conn2, true))
+        let payload = list.filled(rlen, 0x42u8)
+        let mut pos = 0u64
+        if rlen == 0 {
+            let _ = iroh.write(mut srv_hub.peers[0].e, conn2, s, b"", true)
+        } else {
+            while pos < rlen {
+                let end = order.min(rlen, pos + 7)
+                let _ = iroh.write(
+                    mut srv_hub.peers[0].e,
+                    conn2,
+                    s,
+                    list.slice(payload, pos, end),
+                    end == rlen,
+                )
+                pos = end
+                block_round(mut srv_hub, mut srv, bstore)
+            }
+        }
+        for _ in 0u64 .. 400 {
+            block_round(mut srv_hub, mut srv, bstore)
+            if iroh.block_requests(srv) == 0 {
+                break
+            }
+        }
+        assert(iroh.block_requests(srv) == 0)
+    }
+    let (_, _, _, bad_cnt, _) = iroh.block_counts(srv)
+    assert(bad_cnt == list.len(bad_req_lens))
+}

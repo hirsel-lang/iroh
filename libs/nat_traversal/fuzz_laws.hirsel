@@ -1,0 +1,336 @@
+fn fuzz_nat_next(mut s: u64) -> u64 noalloc {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+fn fuzz_nat_addr(mut st: u64) -> Addr {
+    let port: u16 = int.truncate(fuzz_nat_next(mut st))
+    let mode = fuzz_nat_next(mut st) % 3
+    if mode == 0 {
+        let bits: u32 = int.truncate(fuzz_nat_next(mut st))
+        Addr(ip: std.net.from_v4_bits(bits), port: port)
+    } else if mode == 1 {
+        let a: u8 = int.truncate(fuzz_nat_next(mut st))
+        let b: u8 = int.truncate(fuzz_nat_next(mut st))
+        let c: u8 = int.truncate(fuzz_nat_next(mut st))
+        let d: u8 = int.truncate(fuzz_nat_next(mut st))
+        v6_mapped_v4(a, b, c, d, port)
+    } else {
+        let hi = fuzz_nat_next(mut st) | 0x2001000000000000u64
+        let lo = fuzz_nat_next(mut st)
+        Addr(ip: std.net.from_v6_bits(hi, lo), port: port)
+    }
+}
+
+fn fuzz_assert_nat_invariants(
+    c: nat_traversal.State,
+    s: nat_traversal.State,
+    cfg: nat_traversal.Config,
+    max_local: u64,
+    max_remote: u64,
+    prev_c_round: u64,
+    prev_s_round: u64,
+) {
+    assert(nat_traversal.current_round(c) >= prev_c_round)
+    assert(nat_traversal.current_round(s) >= prev_s_round)
+    assert(nat_traversal.sent_challenge_count(c) <= int.widen(cfg.max_sent_challenges))
+    assert(nat_traversal.sent_challenge_count(s) <= int.widen(cfg.max_sent_challenges))
+    assert(nat_traversal.pending_path_open_count(c) <= int.widen(cfg.max_pending_path_opens))
+    assert(nat_traversal.pending_path_open_count(s) == 0)
+    assert(list.len(result.unwrap(nat_traversal.local_addresses(c))) <= max_local)
+    assert(list.len(result.unwrap(nat_traversal.remote_addresses(c))) <= max_remote)
+    assert(list.len(result.unwrap(nat_traversal.local_addresses(s))) <= max_remote)
+    assert(!nat_traversal.should_send_challenge_with_response(s, false))
+}
+
+@test
+fn fuzz_nat_traversal_addr_and_state_machine_oracle() -> Result[(), ()] {
+    let mut st = 0x3b84d91a62e57c0fu64
+
+    for _ in 0u64 .. 400 {
+        let a = fuzz_nat_addr(mut st)
+        let canon = nat_traversal.canonicalize_addr(a)
+        assert(nat_traversal.canonicalize_addr(canon) == canon)
+        assert(canon.port == a.port)
+
+        let mapped6 = option.unwrap(nat_traversal.map_addr_to_local_socket_family(a, true))
+        assert(nat_traversal.canonicalize_addr(mapped6) == canon)
+        match mapped6.ip {
+            V6(..) => {},
+            V4(..) => fail("ipv6 socket mapping must produce V6"),
+        }
+
+        match canon.ip {
+            V4(..) => {
+                let v6m = option.unwrap(nat_traversal.to_ipv6_mapped(canon.ip))
+                assert(nat_traversal.to_ipv4_mapped(v6m) == Some(canon.ip))
+                let mapped4 = option.unwrap(nat_traversal.map_addr_to_local_socket_family(a, false))
+                assert(mapped4 == canon)
+            },
+            V6(..) => {
+                assert(nat_traversal.to_ipv6_mapped(canon.ip) == None)
+                assert(nat_traversal.to_ipv4_mapped(canon.ip) == None)
+                assert(nat_traversal.map_addr_to_local_socket_family(a, false) == None)
+            },
+        }
+    }
+
+    let mut cfg = nat_traversal.default_config()
+    cfg.max_probe_attempts = 4
+    cfg.max_sent_challenges = 12
+    cfg.max_pending_path_opens = 4
+    cfg.challenge_ttl_ns = 500
+    cfg.round_ttl_ns = 1500
+    cfg.pending_path_open_ttl_ns = 800
+    cfg.initial_rtt_ns = 100
+    cfg.max_retry_interval_ns = 300
+
+    let (c_neg_p, s_neg_p) = negotiate_pair(4, 4)
+    let mut c_pend = result.unwrap(nat_traversal.from_negotiated(c_neg_p, cfg))
+    let mut s_pend = result.unwrap(nat_traversal.from_negotiated(s_neg_p, cfg))
+    let probe_addr = v4(10, 4000)
+    match nat_traversal.add_local_address(mut c_pend, probe_addr) {
+        Error(AdmissionPending) => {},
+        _ => fail("pending client must refuse add_local_address"),
+    }
+    match nat_traversal.add_local_address(mut s_pend, probe_addr) {
+        Error(AdmissionPending) => {},
+        _ => fail("pending server must refuse add_local_address"),
+    }
+    match nat_traversal.handle_frame(
+        mut c_pend,
+        10,
+        OneRtt,
+        AddAddress(seq_no: 0, addr: probe_addr),
+        true,
+    ) {
+        Error(AdmissionPending) => {},
+        _ => fail("pending client must refuse AddAddress"),
+    }
+    match nat_traversal.handle_frame(
+        mut s_pend,
+        10,
+        OneRtt,
+        ReachOut(round: 1, addr: probe_addr),
+        true,
+    ) {
+        Error(AdmissionPending) => {},
+        _ => fail("pending server must refuse ReachOut"),
+    }
+    assert(
+        nat_traversal.next_probe_addr(c_pend) == None
+            && nat_traversal.next_timeout_ns(c_pend) == None,
+    )
+    assert(!nat_traversal.should_send_challenge_with_response(c_pend, false))
+    result.unwrap(nat_traversal.decide_admission(mut c_pend, Deny))
+    result.unwrap(nat_traversal.decide_admission(mut s_pend, Deny))
+    match nat_traversal.decide_admission(mut c_pend, Allow) {
+        Error(AdmissionAlreadyDecided) => {},
+        _ => fail("decided admission must not change"),
+    }
+    match nat_traversal.initiate_round(mut c_pend, 20, true) {
+        Error(AdmissionDenied) => {},
+        _ => fail("denied client must refuse initiate_round"),
+    }
+
+    let ipv6_modes: List[bool] = [true, false]
+    for is_v6 in ipv6_modes {
+        let (mut c, mut s) = admitted_pair(4, 4, cfg)
+        let mut c_frames: List[multipath.ExtensionFrame] = list.new()
+        let mut s_frames: List[multipath.ExtensionFrame] = list.new()
+        let mut c_challenges: List[(Addr, u64)] = list.new()
+        let mut s_challenges: List[(Addr, u64)] = list.new()
+        let mut next_tok = 100u64
+        let mut now = 1000u64
+        let mut prev_c_round = 0u64
+        let mut prev_s_round = 0u64
+
+        for _ in 0u64 .. 260 {
+            now += 1 + (fuzz_nat_next(mut st) % 240)
+            let op = fuzz_nat_next(mut st) % 16
+
+            if op == 0 {
+                let a = fuzz_nat_addr(mut st)
+                let _ = nat_traversal.add_local_address(mut c, a)
+            } else if op == 1 {
+                let locals = result.unwrap(nat_traversal.local_addresses(c))
+                if list.len(locals) > 0 {
+                    let pick = locals[fuzz_nat_next(mut st) % list.len(locals)]
+                    let _ = nat_traversal.remove_local_address(mut c, pick)
+                }
+            } else if op == 2 {
+                let a = fuzz_nat_addr(mut st)
+                if let Ok(Some(take f)) = nat_traversal.add_local_address(mut s, a) {
+                    if list.len(s_frames) < 16 {
+                        list.push(mut s_frames, take f)
+                    }
+                }
+            } else if op == 3 {
+                let locals = result.unwrap(nat_traversal.local_addresses(s))
+                if list.len(locals) > 0 {
+                    let pick = locals[fuzz_nat_next(mut st) % list.len(locals)]
+                    if let Ok(Some(take f)) = nat_traversal.remove_local_address(mut s, pick) {
+                        if list.len(s_frames) < 16 {
+                            list.push(mut s_frames, take f)
+                        }
+                    }
+                }
+            } else if op == 4 && list.len(s_frames) > 0 {
+                let idx = fuzz_nat_next(mut st) % list.len(s_frames)
+                let last = list.len(s_frames) - 1
+                list.swap(mut s_frames, idx, last)
+                let f = option.unwrap(list.pop(mut s_frames))
+                let mut wire: Bytes = list.new()
+                let _ = result.unwrap(multipath.encode_frame(mut wire, f))
+                let dec = result.unwrap(multipath.decode_frame(wire, 0, list.len(wire)))
+                let _ = nat_traversal.handle_frame(mut c, now, OneRtt, dec.frame, is_v6)
+            } else if op == 5 {
+                if let Ok(init) = nat_traversal.initiate_round(mut c, now, is_v6) {
+                    assert(init.round == prev_c_round + 1)
+                    for rf in init.reach_out_frames {
+                        if list.len(c_frames) < 16 {
+                            list.push(mut c_frames, clone(rf))
+                        }
+                    }
+                }
+            } else if op == 6 && list.len(c_frames) > 0 {
+                let idx = fuzz_nat_next(mut st) % list.len(c_frames)
+                let last = list.len(c_frames) - 1
+                list.swap(mut c_frames, idx, last)
+                let f = option.unwrap(list.pop(mut c_frames))
+                let mut wire: Bytes = list.new()
+                let _ = result.unwrap(multipath.encode_frame(mut wire, f))
+                let dec = result.unwrap(multipath.decode_frame(wire, 0, list.len(wire)))
+                let _ = nat_traversal.handle_frame(mut s, now, OneRtt, dec.frame, is_v6)
+            } else if op == 7 {
+                if let Some(dst) = nat_traversal.next_probe_addr(c) {
+                    next_tok += 1
+                    let tok = next_tok
+                    if let Ok(()) = nat_traversal.mark_probe_sent(mut c, now, dst, tok) {
+                        match nat_traversal.mark_probe_sent(mut c, now, dst, tok) {
+                            Error(DuplicateChallenge) => {},
+                            _ => fail("duplicate challenge must be refused"),
+                        }
+                        if list.len(c_challenges) < 16 {
+                            list.push(mut c_challenges, (dst, tok))
+                        }
+                    }
+                }
+            } else if op == 8 {
+                if let Some(dst) = nat_traversal.next_probe_addr(s) {
+                    next_tok += 1
+                    let tok = next_tok
+                    if let Ok(()) = nat_traversal.mark_probe_sent(mut s, now, dst, tok) {
+                        if list.len(s_challenges) < 16 {
+                            list.push(mut s_challenges, (dst, tok))
+                        }
+                    }
+                }
+            } else if op == 9 && list.len(c_challenges) > 0 {
+                let idx = fuzz_nat_next(mut st) % list.len(c_challenges)
+                let (dst, tok) = c_challenges[idx]
+                let spoof = nat_traversal.four_tuple_remote(v4(250, 12345))
+                let spoof_out = result
+                    .unwrap(nat_traversal.handle_path_response(mut c, now, spoof, tok))
+                if dst != spoof.remote {
+                    assert(!spoof_out.matched && !spoof_out.should_open_path)
+                }
+                let good = nat_traversal.four_tuple_remote(dst)
+                if let Ok(out) = nat_traversal.handle_path_response(mut c, now, good, tok) {
+                    if out.matched {
+                        assert(out.should_open_path)
+                        let replay = result
+                            .unwrap(nat_traversal.handle_path_response(mut c, now, good, tok))
+                        assert(!replay.matched && !replay.should_open_path)
+                    }
+                }
+            } else if op == 10 && list.len(s_challenges) > 0 {
+                let idx = fuzz_nat_next(mut st) % list.len(s_challenges)
+                let (dst, tok) = s_challenges[idx]
+                let good = nat_traversal.four_tuple_remote(dst)
+                let out = result.unwrap(nat_traversal.handle_path_response(mut s, now, good, tok))
+                assert(!out.should_open_path)
+                if out.matched {
+                    let replay = result
+                        .unwrap(nat_traversal.handle_path_response(mut s, now, good, tok))
+                    assert(!replay.matched && !replay.should_open_path)
+                }
+            } else if op == 11 {
+                if let Ok(Some(ft)) = nat_traversal.pop_pending_path_open(mut c, now) {
+                    if (fuzz_nat_next(mut st) & 1) == 0 {
+                        let _ = nat_traversal.push_pending_path_open(mut c, now, ft)
+                    }
+                }
+            } else if op == 12 {
+                let _ = nat_traversal.queue_retries(mut c, now, is_v6)
+                let _ = nat_traversal.queue_retries(mut s, now, is_v6)
+            } else if op == 13 {
+                let _ = nat_traversal.on_timeout(mut c, now, is_v6)
+                let _ = nat_traversal.on_timeout(mut s, now, is_v6)
+            } else if op == 14 {
+                let bad_a = fuzz_nat_addr(mut st)
+                assert(result
+                    .is_err(nat_traversal.handle_frame(
+                    mut c,
+                    now,
+                    Initial,
+                    AddAddress(seq_no: 99, addr: bad_a),
+                    is_v6,
+                )))
+                assert(result
+                    .is_err(nat_traversal.handle_frame(
+                    mut c,
+                    now,
+                    OneRtt,
+                    ReachOut(round: 1, addr: bad_a),
+                    is_v6,
+                )))
+                assert(result
+                    .is_err(nat_traversal.handle_frame(
+                    mut s,
+                    now,
+                    OneRtt,
+                    AddAddress(seq_no: 99, addr: bad_a),
+                    is_v6,
+                )))
+                assert(result
+                    .is_err(nat_traversal.handle_frame(
+                    mut s,
+                    now,
+                    OneRtt,
+                    PathAbandon(path_id: 0, error_code: 0),
+                    is_v6,
+                )))
+            } else {
+                if now > 1000 {
+                    let _ = nat_traversal.on_timeout(mut c, now, is_v6)
+                    match nat_traversal.on_timeout(mut c, now - 1, is_v6) {
+                        Error(TimeWentBackwards(..)) => {},
+                        _ => fail("clock rollback must fail with TimeWentBackwards"),
+                    }
+                }
+            }
+
+            fuzz_assert_nat_invariants(c, s, cfg, 4, 4, prev_c_round, prev_s_round)
+            prev_c_round = nat_traversal.current_round(c)
+            prev_s_round = nat_traversal.current_round(s)
+        }
+
+        nat_traversal.close(mut c)
+        nat_traversal.close(mut s)
+        assert(nat_traversal.is_closed(c) && nat_traversal.is_closed(s))
+        assert(
+            nat_traversal.pending_probe_count(c) == 0 && nat_traversal.sent_challenge_count(c) == 0,
+        )
+        assert(nat_traversal.pending_path_open_count(c) == 0)
+        match nat_traversal.on_timeout(mut c, now + 10, is_v6) {
+            Error(Closed) => {},
+            _ => fail("closed state must fail with Closed"),
+        }
+    }
+    Ok(())
+}

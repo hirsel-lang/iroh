@@ -1,0 +1,306 @@
+fn fuzz_next(mut s: u64) -> u64 noalloc {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+fn fuzz_pair_suite(
+    suite: schedule.Suite13,
+    max_paths: u64,
+) -> (path_keys.PathKeys, path_keys.PathKeys) {
+    let mut cp: Bytes = list.with_capacity(32)
+    let mut sp: Bytes = list.with_capacity(32)
+    let client_share = result
+        .unwrap(secret.key_share(provide.random_tape(client_scalar()), X25519, mut cp))
+    let server_share = result
+        .unwrap(secret.key_share(provide.random_tape(server_scalar()), X25519, mut sp))
+    let (hh, fh) = match suite {
+        Aes256GcmSha384 => {
+            let mut h1 = hello_hash()
+            list.append(mut h1, list.slice(finished_hash(), 0, 16))
+            let mut h2 = finished_hash()
+            list.append(mut h2, list.slice(hello_hash(), 0, 16))
+            (take h1, take h2)
+        },
+        _ => (hello_hash(), finished_hash()),
+    }
+    let prof: schedule.Profile13 = QuicMultipath(suite)
+    let mut client = result.unwrap(schedule.tls13(prof, Client, take client_share, sp, hh))
+    let mut server = result.unwrap(schedule.tls13(prof, Server, take server_share, cp, hh))
+    result.unwrap(schedule.application(mut client, fh))
+    result.unwrap(schedule.application(mut server, fh))
+    let ck = result.unwrap(path_keys.new(take client, max_paths))
+    let sk = result.unwrap(path_keys.new(take server, max_paths))
+    (take ck, take sk)
+}
+
+fn fuzz_bytes(mut st: u64, n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    let mut x = 0u64
+    for i in 0u64 .. n {
+        if i % 8 == 0 {
+            x = fuzz_next(mut st)
+        }
+        list.push(mut out, int.truncate(x >> ((i % 8) * 8)))
+    }
+    take out
+}
+
+type FuzzPacket {
+    from_client: bool,
+    path: u64,
+    number: u64,
+    phase: bool,
+    aad_len: u64,
+    wire: Bytes,
+    plaintext: Bytes,
+}
+
+@test
+fn fuzz_path_keys_schedule_and_tamper_oracle() -> Result[(), ()] {
+    let mut st = 0x91e27c53b408a6d1u64
+    let suites: List[schedule.Suite13] = [Aes128GcmSha256, Aes256GcmSha384, ChaCha20Poly1305Sha256]
+    let path_ids: List[u64] = [0, 1, 7, 63, 0xffffffff]
+
+    for suite in suites {
+        let (mut c, mut s) = fuzz_pair_suite(suite, 8)
+        path_keys.confirm(mut c)
+        path_keys.confirm(mut s)
+        let mut c_next: List[u64] = list.new()
+        let mut s_next: List[u64] = list.new()
+        for pid in path_ids {
+            result.unwrap(path_keys.open_path(mut c, pid, 0, None))
+            result.unwrap(path_keys.open_path(mut s, pid, 0, None))
+            list.push(mut c_next, 0u64)
+            list.push(mut s_next, 0u64)
+        }
+
+        let mut in_flight: List[FuzzPacket] = list.new()
+        let mut now = 100u64
+
+        for _ in 0u64 .. 220 {
+            now += 1 + (fuzz_next(mut st) % 120)
+            let op = fuzz_next(mut st) % 9
+
+            if op < 3 {
+                let from_c = (fuzz_next(mut st) & 1) == 0
+                let pidx = fuzz_next(mut st) % list.len(path_ids)
+                let pid = path_ids[pidx]
+                let aad_len = 4 + (fuzz_next(mut st) % 20)
+                let body_len = fuzz_next(mut st) % 96
+                let hdr = fuzz_bytes(mut st, aad_len)
+                let body = fuzz_bytes(mut st, body_len)
+                let mut wire: Bytes = list.with_capacity(aad_len + body_len + 16)
+                list.append(mut wire, hdr)
+                list.append(mut wire, body)
+                let pn = if from_c {
+                    c_next[pidx]
+                } else {
+                    s_next[pidx]
+                }
+                let phase = if from_c {
+                    let tag = result.unwrap(path_keys.seal(mut c, pid, pn, mut wire, 0, aad_len))
+                    assert(tag == 16 && list.len(wire) == aad_len + body_len + 16)
+                    c_next[pidx] = pn + 1 + (fuzz_next(mut st) % 3)
+                    path_keys.send_phase(c)
+                } else {
+                    let tag = result.unwrap(path_keys.seal(mut s, pid, pn, mut wire, 0, aad_len))
+                    assert(tag == 16 && list.len(wire) == aad_len + body_len + 16)
+                    s_next[pidx] = pn + 1 + (fuzz_next(mut st) % 3)
+                    path_keys.send_phase(s)
+                }
+                if list.len(in_flight) < 24 {
+                    list.push(
+                        mut in_flight,
+                        FuzzPacket(
+                            from_client: from_c,
+                            path: pid,
+                            number: pn,
+                            phase: phase,
+                            aad_len: aad_len,
+                            wire: take wire,
+                            plaintext: take body,
+                        ),
+                    )
+                }
+            } else if op < 6 && list.len(in_flight) > 0 {
+                let idx = fuzz_next(mut st) % list.len(in_flight)
+                let last = list.len(in_flight) - 1
+                list.swap(mut in_flight, idx, last)
+                let pkt = option.unwrap(list.pop(mut in_flight))
+
+                let mut tampered = clone(pkt.wire)
+                let flip_pos = fuzz_next(mut st) % list.len(tampered)
+                let _ = list.set(mut tampered, flip_pos, tampered[flip_pos] ^ 0x01)
+                let mut dst_tamper: Bytes = list.with_capacity(8 + list.len(tampered))
+                list.append(mut dst_tamper, b"sentinel")
+                if pkt.from_client {
+                    let before_fail = path_keys.counts(s).failed
+                    match path_keys.open_into(
+                        mut s,
+                        now,
+                        RETAIN,
+                        pkt.path,
+                        pkt.number,
+                        pkt.phase,
+                        tampered,
+                        0,
+                        pkt.aad_len,
+                        mut dst_tamper,
+                    ) {
+                        Error(Protection) => {
+                            assert(path_keys.counts(s).failed == before_fail + 1)
+                            assert(dst_tamper == b"sentinel")
+                        },
+                        Error(e) => fail("bit-flipped packet error: \(name(e))"),
+                        Ok(_) => fail("bit-flipped packet unexpectedly authenticated!"),
+                    }
+                    let mut out_buf = clone(pkt.wire)
+                    match path_keys.open(
+                        mut s,
+                        now,
+                        RETAIN,
+                        pkt.path,
+                        pkt.number,
+                        pkt.phase,
+                        mut out_buf,
+                        0,
+                        pkt.aad_len,
+                    ) {
+                        Ok(o) => {
+                            assert(o.length == list.len(pkt.plaintext))
+                            assert(
+                                list.slice(out_buf, pkt.aad_len, pkt.aad_len + o.length)
+                                    == pkt.plaintext,
+                            )
+                            result.unwrap(path_keys.acknowledged(mut c, pkt.path, pkt.number))
+                        },
+                        Error(Protection) | Error(KeyUpdate) => {
+                            for b in list.slice(out_buf, pkt.aad_len, list.len(pkt.wire) - 16) {
+                                if list.len(pkt.plaintext) > 0 {
+                                    let _ = b
+                                }
+                            }
+                        },
+                        Error(_) => fail("unexpected open error on valid packet"),
+                    }
+                } else {
+                    let before_fail = path_keys.counts(c).failed
+                    match path_keys.open_into(
+                        mut c,
+                        now,
+                        RETAIN,
+                        pkt.path,
+                        pkt.number,
+                        pkt.phase,
+                        tampered,
+                        0,
+                        pkt.aad_len,
+                        mut dst_tamper,
+                    ) {
+                        Error(Protection) => {
+                            assert(path_keys.counts(c).failed == before_fail + 1)
+                            assert(dst_tamper == b"sentinel")
+                        },
+                        Error(e) => fail("bit-flipped packet error: \(name(e))"),
+                        Ok(_) => fail("bit-flipped packet unexpectedly authenticated!"),
+                    }
+                    let mut dst_ok: Bytes = list.with_capacity(list.len(pkt.wire))
+                    match path_keys.open_into(
+                        mut c,
+                        now,
+                        RETAIN,
+                        pkt.path,
+                        pkt.number,
+                        pkt.phase,
+                        pkt.wire,
+                        0,
+                        pkt.aad_len,
+                        mut dst_ok,
+                    ) {
+                        Ok(o) => {
+                            assert(o.length == list.len(pkt.plaintext) && dst_ok == pkt.plaintext)
+                            result.unwrap(path_keys.acknowledged(mut s, pkt.path, pkt.number))
+                        },
+                        Error(Protection) | Error(KeyUpdate) => {
+                            assert(list.len(dst_ok) == 0)
+                        },
+                        Error(_) => fail("unexpected open_into error on valid packet"),
+                    }
+                }
+            } else if op == 6 {
+                let _ = path_keys.initiate(mut c)
+            } else if op == 7 {
+                let _ = path_keys.initiate(mut s)
+            } else {
+                let _ = path_keys.expire(mut c, now)
+                let _ = path_keys.expire(mut s, now)
+            }
+        }
+
+        let mut bad_buf = plain(payload())
+        match path_keys.seal(mut c, 0, 1u64 << 62, mut bad_buf, 0, HEADER_LEN) {
+            Error(Range) => {},
+            _ => fail("seal at 2^62 must fail with Range"),
+        }
+        let mut bad_max = plain(payload())
+        match path_keys.seal(mut c, 0, 0xffffffffffffffff, mut bad_max, 0, HEADER_LEN) {
+            Error(Range) => {},
+            _ => fail("seal at u64::MAX must fail with Range"),
+        }
+        let mut reuse_buf = plain(payload())
+        if c_next[0] > 0 {
+            match path_keys.seal(mut c, 0, 0, mut reuse_buf, 0, HEADER_LEN) {
+                Error(Packet(Reused)) => {},
+                _ => fail("reused packet number must fail with Packet(Reused)"),
+            }
+        }
+        let mut wrong_path_buf = plain(payload())
+        match path_keys.seal(mut c, 0x100000000, 0, mut wrong_path_buf, 0, HEADER_LEN) {
+            Error(Unknown) => {},
+            _ => fail("unopened path >= 2^32 must fail with Unknown"),
+        }
+    }
+
+    let (mut c_lim, mut s_lim) = fuzz_pair_suite(Aes128GcmSha256, 2)
+    result.unwrap(path_keys.open_path(mut c_lim, 0, 0, None))
+    result.unwrap(path_keys.open_path(mut s_lim, 0, 0, None))
+    result
+        .unwrap(path_keys.narrow_limits(
+        mut s_lim,
+        path_keys.Limits(update_at: 4, confidentiality: 8, integrity: 2),
+    ))
+    let mut junk = plain(payload())
+    let _ = result.unwrap(path_keys.seal(mut c_lim, 0, 0, mut junk, 0, HEADER_LEN))
+    let _ = list.set(mut junk, list.len(junk) - 1, junk[list.len(junk) - 1] ^ 0xff)
+    for attempt in 0u64 .. 3 {
+        let mut dst: Bytes = list.with_capacity(list.len(junk))
+        let res = path_keys.open_into(
+            mut s_lim,
+            0,
+            RETAIN,
+            0,
+            0,
+            false,
+            junk,
+            0,
+            HEADER_LEN,
+            mut dst,
+        )
+        if attempt < 2 {
+            match res {
+                Error(Protection) => assert(list.len(dst) == 0),
+                _ => fail("forgeries within integrity limit must return Protection"),
+            }
+        } else {
+            match res {
+                Error(Integrity) => assert(list.len(dst) == 0),
+                _ => fail("forgery past integrity limit must return Integrity"),
+            }
+        }
+    }
+    Ok(())
+}

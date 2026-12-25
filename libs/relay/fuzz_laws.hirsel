@@ -1,0 +1,424 @@
+fn prng_next(mut s: u64) -> u64 noalloc {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+fn push_u8_hex(mut out: String, v: u8, upper: bool) {
+    let digits = if upper {
+        "0123456789ABCDEF"
+    } else {
+        "0123456789abcdef"
+    }
+    let hi: u64 = int.widen((v >> 4) & 0x0f)
+    let lo: u64 = int.widen(v & 0x0f)
+    string.push(mut out, string.slice(digits, hi, hi + 1))
+    string.push(mut out, string.slice(digits, lo, lo + 1))
+}
+
+fn rand_label(mut st: u64) -> String {
+    let alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_"
+    let alen = string.byte_len(alpha)
+    let n = 1 + (prng_next(mut st) % 10)
+    let mut out = string.from("")
+    for i in 0u64 .. n {
+        let mut idx = prng_next(mut st) % alen
+        if i == 0 && idx >= 52 {
+            idx = idx % 52
+        }
+        string.push(mut out, string.slice(alpha, idx, idx + 1))
+    }
+    take out
+}
+
+fn rand_ip6_literal(mut st: u64) -> String {
+    let mut g: Inline[u16, 8] = [0; 8]
+    for i in 0u64 .. 8 {
+        let pick = prng_next(mut st) % 3
+        if pick == 0 {
+            g[i] = 0
+        } else {
+            g[i] = int.truncate(prng_next(mut st))
+        }
+    }
+    let style = prng_next(mut st) % 3
+    let mut out = string.from("[")
+    if style == 0 {
+        for i in 0u64 .. 8 {
+            if i > 0 {
+                string.push(mut out, ":")
+            }
+            let hi: u8 = int.truncate(g[i] >> 8)
+            let lo: u8 = int.truncate(g[i] & 0xff)
+            let upper = (prng_next(mut st) & 1) == 1
+            push_u8_hex(mut out, hi, upper)
+            push_u8_hex(mut out, lo, upper)
+        }
+    } else if style == 1 {
+        let a: u64 = int.widen(g[6] >> 8)
+        let b: u64 = int.widen(g[6] & 0xff)
+        let c: u64 = int.widen(g[7] >> 8)
+        let d: u64 = int.widen(g[7] & 0xff)
+        string.push(mut out, "::ffff:\(a).\(b).\(c).\(d)")
+    } else {
+        for i in 0u64 .. 8 {
+            if i > 0 {
+                string.push(mut out, ":")
+            }
+            push_group(mut out, g[i])
+        }
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+fn put_uleb(mut out: Bytes, val: u64) {
+    let mut v = val
+    loop {
+        let byte: u8 = int.truncate(v & 0x7f)
+        v = v >> 7
+        if v == 0 {
+            list.push(mut out, byte)
+            return
+        }
+        list.push(mut out, byte | 0x80u8)
+    }
+}
+
+fn put_quic_varint_w(mut out: Bytes, v: u64, width: u64) {
+    if width == 1 && v < 64 {
+        list.push(mut out, int.truncate(v))
+    } else if width == 2 && v < 16384 {
+        list.push(mut out, int.truncate(0x40u64 | ((v >> 8) & 0x3f)))
+        list.push(mut out, int.truncate(v & 0xff))
+    } else if width == 4 && v < 1073741824 {
+        let w: u32 = int.narrow(0x80000000u64 | v)
+        list.put_word_be(mut out, w)
+    } else {
+        let w: u64 = 0xc000000000000000u64 | (v & 0x3fffffffffffffffu64)
+        list.put_word_be(mut out, w)
+    }
+}
+
+@test
+fn fuzz_relay_url_canonical_and_target_oracle() -> Result[(), ()] {
+    let mut st = 0x3f8c2a19e4b70651u64
+    let schemes: List[
+        String,
+    ] = ["https", "HTTPS", "HttPs", "wss", "WSS", "http", "HTTP", "ws", "WS"]
+
+    for round in 0u64 .. 600 {
+        let sc_idx = prng_next(mut st) % list.len(schemes)
+        let secure = sc_idx < 5
+        let mut url = string.from(schemes[sc_idx])
+        string.push(mut url, "://")
+
+        let has_user = (prng_next(mut st) % 5) == 0
+        if has_user {
+            string.push(mut url, "user:pw@")
+        }
+
+        let host_kind = prng_next(mut st) % 3
+        if host_kind == 0 {
+            let labels = 1 + (prng_next(mut st) % 4)
+            for l in 0u64 .. labels {
+                if l > 0 {
+                    string.push(mut url, ".")
+                }
+                string.push(mut url, rand_label(mut st))
+            }
+            if (prng_next(mut st) & 1) == 1 {
+                string.push(mut url, ".")
+            }
+        } else if host_kind == 1 {
+            let a = prng_next(mut st) % 256
+            let b = prng_next(mut st) % 256
+            let c = prng_next(mut st) % 256
+            let d = prng_next(mut st) % 256
+            string.push(mut url, "\(a).\(b).\(c).\(d)")
+            if (prng_next(mut st) % 4) == 0 {
+                string.push(mut url, ".")
+            }
+        } else {
+            string.push(mut url, rand_ip6_literal(mut st))
+        }
+
+        let port_mode = prng_next(mut st) % 5
+        let mut is_port_zero = false
+        if port_mode == 1 {
+            string.push(
+                mut url,
+                if secure {
+                    ":443"
+                } else {
+                    ":80"
+                },
+            )
+        } else if port_mode == 2 {
+            let p = 1 + (prng_next(mut st) % 65535)
+            string.push(mut url, ":\(p)")
+        } else if port_mode == 3 {
+            string.push(mut url, ":0")
+            is_port_zero = true
+        } else if port_mode == 4 {
+            string.push(
+                mut url,
+                if secure {
+                    ":00443"
+                } else {
+                    ":00080"
+                },
+            )
+        }
+
+        let segs = prng_next(mut st) % 4
+        for _ in 0u64 .. segs {
+            string.push(mut url, "/")
+            string.push(mut url, rand_label(mut st))
+        }
+        if segs > 0 && (prng_next(mut st) & 1) == 1 {
+            string.push(mut url, "/")
+        }
+
+        let has_query = (prng_next(mut st) % 5) == 0
+        if has_query {
+            string.push(mut url, "?k=v")
+        }
+        let has_frag = (prng_next(mut st) % 5) == 0
+        if has_frag {
+            string.push(mut url, "#frag")
+        }
+
+        let Ok(canon) = canonical(url) else {
+            fail("valid generated relay URL refused")
+        }
+        let cb = string.as_bytes(canon)
+        assert(list.len(cb) > 0 && cb[list.len(cb) - 1] == b'/')
+        let Ok(canon2) = canonical(canon) else {
+            fail("canonical URL was not idempotent")
+        }
+        assert(canon2 == canon)
+
+        let t = target(url)
+        if has_user || has_query || has_frag || is_port_zero {
+            match t {
+                Error(BadUrl) => {},
+                _ => fail("dropped URL parts or port 0 must fail target with BadUrl"),
+            }
+        } else if !secure {
+            match t {
+                Error(Plaintext) => {},
+                _ => fail("plaintext relay URL must fail target with Plaintext"),
+            }
+        } else {
+            let Ok(got) = t else {
+                fail("clean secure relay URL must resolve target")
+            }
+            assert(got.canonical == canon)
+            let db = string.as_bytes(got.dial)
+            let dlen = list.len(db)
+            assert(dlen > 11)
+            assert(list.slice(db, 0, 6) == b"wss://")
+            assert(list.slice(db, dlen - 6, dlen) == b"/relay")
+            let Ok(re_canon) = canonical(got.dial) else {
+                fail("dial URL must itself be canonicalizable")
+            }
+            assert(string.byte_len(re_canon) > string.byte_len(canon))
+        }
+    }
+
+    let adversarial: List[
+        String,
+    ] = [
+        "",
+        " ",
+        "://relay.example/",
+        "https://",
+        "https:///",
+        "https://:443/",
+        "https://relay.example:65536/",
+        "https://relay.example:9999999999/",
+        "https://relay.example:-1/",
+        "https://relay.example:abc/",
+        "https://relay.example:443:443/",
+        "https://relay.example/a/./b",
+        "https://relay.example/a/../b",
+        "https://relay.example/%2e/",
+        "https://relay.example/%2E%2e/",
+        "https://relay.example/.%2E",
+        "https://relay.example/a\\b",
+        "https://relay.example/a b",
+        "https://relay.example/a\tb",
+        "https://relay.example/a\nb",
+        "https://relay.example/a\rb",
+        "https://relay.example/a\x00b",
+        "https://relay.example/%zz",
+        "https://relay.example/%2",
+        "https://[::1%25eth0]/",
+        "https://[::ffff:999.0.0.1]/",
+        "https://[127.0.0.1]/",
+        "https://[::1/",
+        "https://0x7f000001/",
+        "https://0X7F.0.0.1/",
+        "https://0177.0.0.1/",
+        "https://2130706433/",
+        "https://127.1/",
+        "https://127.0.1/",
+        "https://a.0x/",
+        "https://a.0xdeadbeef/",
+        "https://a..b/",
+        "https://.a.b/",
+        "https://a.b../",
+        "https://relay.example/nonascii-\u{00e9}",
+        "ftp://relay.example/",
+        "data:text/plain,hi",
+        "https:relay.example/",
+    ]
+    match canonical("https://relay.example:/") {
+        Ok(got) => assert(got == "https://relay.example/"),
+        Error(_) => fail("empty port should resolve to default port"),
+    }
+    for bad in adversarial {
+        match canonical(bad) {
+            Error(BadUrl) => {},
+            Ok(got) => fail("adversarial URL unexpectedly accepted: \(bad) -> \(got)"),
+            Error(_) => fail("expected BadUrl"),
+        }
+    }
+
+    let mut huge = string.from("https://relay.example/")
+    for _ in 0u64 .. 4096 {
+        string.push(mut huge, "a")
+    }
+    assert(result.is_ok(canonical(huge)))
+    string.push(mut huge, "/../x")
+    match canonical(huge) {
+        Error(BadUrl) => {},
+        _ => fail("huge URL with dot-segment must be refused"),
+    }
+
+    let charset = "abcdefghijklmnopqrstuvwxyz0123456789.:/[]@?#%\\ \t\r\n-_"
+    let clen = string.byte_len(charset)
+    for _ in 0u64 .. 600 {
+        let n = prng_next(mut st) % 80
+        let mut s = string.from("")
+        for _ in 0u64 .. n {
+            let idx = prng_next(mut st) % clen
+            string.push(mut s, string.slice(charset, idx, idx + 1))
+        }
+        if let Ok(c) = canonical(s) {
+            let Ok(c2) = canonical(c) else {
+                fail("fuzzed accepted URL must be idempotent")
+            }
+            assert(c == c2)
+        }
+        let _ = target(s)
+    }
+    Ok(())
+}
+
+@test
+fn fuzz_handshake_frame_and_denial_decoder() -> Result[(), ()] {
+    let mut st = 0xc9e47b128305a4d9u64
+    let widths: List[u64] = [1, 2, 4, 8]
+
+    for round in 0u64 .. 400 {
+        let len = prng_next(mut st) % 300
+        let mut reason_bytes: Bytes = list.with_capacity(len)
+        for _ in 0u64 .. len {
+            list.push(mut reason_bytes, int.truncate(0x20u64 + (prng_next(mut st) % 95)))
+        }
+        let Ok(expected) = string.from_utf8(clone(reason_bytes)) else {
+            fail("valid ascii must be utf8")
+        }
+        let w = widths[round % 4]
+        let mut wire: Bytes = list.new()
+        put_quic_varint_w(mut wire, SERVER_DENIES_AUTH, w)
+        put_uleb(mut wire, len)
+        list.append(mut wire, reason_bytes)
+
+        let Ok((tag, at)) = frame_type(wire) else {
+            fail("valid denial tag must decode")
+        }
+        assert(tag == SERVER_DENIES_AUTH && at == w)
+        match denial(wire, at) {
+            AuthDenied(got) => assert(got == expected),
+            _ => fail("valid denial must decode to AuthDenied"),
+        }
+
+        if list.len(wire) > at + 1 {
+            let trunc = list.slice(wire, 0, list.len(wire) - 1)
+            match denial(trunc, at) {
+                Malformed(Some(t)) => assert(t == SERVER_DENIES_AUTH),
+                _ => fail("truncated denial must fail as Malformed"),
+            }
+        }
+        let mut extra = clone(wire)
+        list.push(mut extra, b'!')
+        match denial(extra, at) {
+            Malformed(Some(t)) => assert(t == SERVER_DENIES_AUTH),
+            _ => fail("denial with trailing byte must fail as Malformed"),
+        }
+    }
+
+    let non_minimal: List[
+        Bytes,
+    ] = [
+        b"\x03\x80\x00",
+        b"\x03\x81\x00a",
+        b"\x03\x82\x00ab",
+        b"\x03\xff\xff\xff\xff\x0f",
+        b"\x03\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01",
+        b"\x03\xff\xff\xff\xff\xff\xff\xff\xff\xff\x02",
+        b"\x03\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01",
+        b"\x03\x02\xff\xfe",
+        b"\x03\x03\xe0\x80\x80",
+        b"\x03\x01\x80",
+        b"\x03",
+    ]
+    for bad in non_minimal {
+        let Ok((tag, at)) = frame_type(bad) else {
+            fail("tag 3 must parse")
+        }
+        assert(tag == SERVER_DENIES_AUTH)
+        match denial(bad, at) {
+            Malformed(Some(t)) => assert(t == SERVER_DENIES_AUTH),
+            _ => fail("adversarial denial must fail as Malformed"),
+        }
+    }
+
+    for tag in 0u64 .. 256 {
+        let mut b: Bytes = list.new()
+        list.push(mut b, int.truncate(tag))
+        let res = frame_type(b)
+        if tag < 64 {
+            match res {
+                Ok((t, at)) => assert(t == tag && at == 1),
+                Error(_) => fail("1-byte quic varint must parse"),
+            }
+        } else {
+            match res {
+                Error(Malformed(None)) => {},
+                _ => fail("truncated multi-byte varint must return Malformed(None)"),
+            }
+        }
+    }
+
+    for _ in 0u64 .. 1600 {
+        let n = prng_next(mut st) % 96
+        let mut buf: Bytes = list.with_capacity(n)
+        for _ in 0u64 .. n {
+            list.push(mut buf, int.truncate(prng_next(mut st)))
+        }
+        let _ = frame_type(buf)
+        let _ = denial(buf, 0)
+        if n > 0 {
+            let at = prng_next(mut st) % n
+            let _ = denial(buf, at)
+        }
+    }
+    Ok(())
+}

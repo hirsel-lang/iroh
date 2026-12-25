@@ -1,0 +1,230 @@
+fn fuzz_rt_next(mut s: u64) -> u64 noalloc {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+fn fuzz_peer_id(tag: u64) -> Bytes {
+    let mut b = list.filled(32, 0u8)
+    for i in 0u64 .. 8 {
+        let _ = list.set(mut b, i, int.truncate(tag >> (i * 8)))
+    }
+    let _ = list.set(mut b, 31, int.truncate((tag * 37) ^ 0xa5))
+    take b
+}
+
+@test
+fn fuzz_routes_and_redialer_state_machine_oracle(r: Random) -> Result[(), ()] {
+    let mut st = 0x5c3e1a9047d2f86bu64
+
+    let clamped = routes(r, MAX_ROUTES + 1000)
+    assert(clamped.max == MAX_ROUTES)
+
+    let cap = 8u64
+    let mut rt = routes(r, cap)
+    let mut ref_live: Map[Bytes, Addr] = map.new()
+    let mut ref_peers: List[Bytes] = list.new()
+    let mut stale_addrs: List[Addr] = list.new()
+
+    for step_i in 0u64 .. 400 {
+        let op = fuzz_rt_next(mut st) % 5
+        let pid_num = fuzz_rt_next(mut st) % 24
+        let pid = fuzz_peer_id(pid_num)
+
+        if op < 2 {
+            let had = map.get(ref_live, pid)
+            match bind(mut rt, pid) {
+                Some(slot) => {
+                    assert(slot < cap)
+                    let a = address(rt, slot)
+                    assert(in_prefix(rt, a) && a.port == RELAY_PORT)
+                    assert(slot_at(rt, a) == Some(slot))
+                    assert(rt.slots[slot].id == pid && rt.slots[slot].live)
+                    if let Some(prev_a) = had {
+                        assert(a == prev_a)
+                    } else {
+                        map.insert(mut ref_live, clone(pid), a)
+                        list.push(mut ref_peers, take pid)
+                    }
+                },
+                None => {
+                    assert(had == None && map.len(ref_live) == cap)
+                },
+            }
+        } else if op == 2 {
+            let removed = unbind(mut rt, pid)
+            match map.remove(mut ref_live, pid) {
+                Some(old_a) => {
+                    assert(removed)
+                    assert(slot_at(rt, old_a) == None)
+                    if list.len(stale_addrs) < 48 {
+                        list.push(mut stale_addrs, old_a)
+                    }
+                },
+                None => assert(!removed),
+            }
+        } else if op == 3 && list.len(ref_peers) > 0 {
+            let idx = fuzz_rt_next(mut st) % list.len(ref_peers)
+            let p = clone(ref_peers[idx])
+            if let Some(slot) = find(rt, p) {
+                rt.slots[slot].generation = 0xffffffff
+                let worn = address(rt, slot)
+                assert(slot_at(rt, worn) == Some(slot))
+                assert(unbind(mut rt, p))
+                let _ = map.remove(mut ref_live, p)
+                assert(slot_at(rt, worn) == None)
+                let fresh_pid = fuzz_peer_id(1000 + step_i)
+                let new_slot = option.unwrap(bind(mut rt, fresh_pid))
+                assert(new_slot == slot && rt.slots[new_slot].generation == 0)
+                assert(slot_at(rt, worn) == None)
+                let fresh_a = address(rt, new_slot)
+                assert(slot_at(rt, fresh_a) == Some(new_slot))
+                map.insert(mut ref_live, clone(fresh_pid), fresh_a)
+                list.push(mut ref_peers, take fresh_pid)
+            }
+        } else {
+            let mut forged: List[
+                Addr,
+            ] = [
+                Addr(
+                    ip: std.net.from_v4_bits(int.truncate(fuzz_rt_next(mut st))),
+                    port: RELAY_PORT,
+                ),
+                Addr(
+                    ip: V6(rt.prefix[0], rt.prefix[1], rt.prefix[2], 1, 0, 0, 0, 0),
+                    port: RELAY_PORT,
+                ),
+                Addr(
+                    ip: V6(rt.prefix[0] ^ 1, rt.prefix[1], rt.prefix[2], 0, 0, 0, 0, 0),
+                    port: RELAY_PORT,
+                ),
+                Addr(
+                    ip: V6(rt.prefix[0], rt.prefix[1], rt.prefix[2], 0, 0, 0, 1, 0),
+                    port: RELAY_PORT,
+                ),
+                Addr(
+                    ip: V6(rt.prefix[0], rt.prefix[1], rt.prefix[2], 0, 0, 0, 0, 65535),
+                    port: RELAY_PORT,
+                ),
+                Addr(ip: V6(rt.prefix[0], rt.prefix[1], rt.prefix[2], 0, 0, 0, 0, 0), port: 2),
+            ]
+            for fa in forged {
+                assert(slot_at(rt, fa) == None)
+            }
+            for old in stale_addrs {
+                if let Some(slot) = slot_at(rt, old) {
+                    let expected = map.get(ref_live, rt.slots[slot].id)
+                    assert(expected == Some(old))
+                }
+            }
+        }
+
+        assert(live_routes(rt) == map.len(ref_live))
+        assert(live_routes(rt) <= cap && list.len(rt.slots) <= cap)
+    }
+
+    let mut d = redialer(r)
+    let mut now = 1000u64 * MS
+    let mut detached = false
+    let faults: List[
+        Option[Fault],
+    ] = [
+        None,
+        Some(Unanswered),
+        Some(Displaced),
+        Some(Socket(Network(TimedOut))),
+        Some(PeerClosed(b"bye")),
+        Some(Malformed(InvalidFrame)),
+        Some(TextMessage),
+    ]
+    let dial_errs: List[
+        relay.Error,
+    ] = [
+        relay.Socket(Network(TimedOut)),
+        relay.Socket(HttpStatus(503)),
+        relay.UnexpectedFrame(11),
+        relay.Malformed(None),
+        relay.TextMessage,
+        relay.PeerClosed(b""),
+        relay.BadUrl,
+        relay.Plaintext,
+        relay.Signing,
+        relay.NoCommonVersion,
+        relay.BadVersion,
+        relay.AuthDenied("denied"),
+    ]
+
+    for i in 0u64 .. 400 {
+        now += 1 + (fuzz_rt_next(mut st) % (20 * S))
+        let op = fuzz_rt_next(mut st) % 7
+        if op < 3 {
+            let f = clone(faults[fuzz_rt_next(mut st) % list.len(faults)])
+            let notice: Option[Restart] = if (fuzz_rt_next(mut st) % 4) == 0 {
+                Some(Restart(
+                    reconnect_in_ms: int.truncate(fuzz_rt_next(mut st) % 5000),
+                    try_for_ms: int.truncate(fuzz_rt_next(mut st) % 10000),
+                    at: now,
+                ))
+            } else {
+                None
+            }
+            match redial_after(mut d, f, notice, now) {
+                Wait(until) => assert(until > now),
+                Dial(deadline) => assert(deadline >= now),
+                Halted(Detached) => assert(detached),
+                _ => {},
+            }
+        } else if op == 3 {
+            let e = clone(dial_errs[fuzz_rt_next(mut st) % list.len(dial_errs)])
+            redial_failed(mut d, take e, now)
+        } else if op == 4 {
+            if let Out(_) = d.phase {
+                redialed(mut d, now)
+            }
+        } else if op == 5 {
+            network_changed(mut d, now)
+        } else if i == 350 {
+            detached = true
+            match redial_after(mut d, Some(Detached), None, now) {
+                Halted(Detached) => {},
+                _ => fail("Detached fault must halt"),
+            }
+            network_changed(mut d, now + S)
+            match redial_after(mut d, None, None, now + S) {
+                Halted(Detached) => {},
+                _ => fail("Detached halt must stay halted after network_changed"),
+            }
+        }
+        assert(list.len(d.strays) <= MAX_STRAYS)
+    }
+
+    let mut flap = redialer(r)
+    let mut t = 100000u64
+    let _ = redial_after(mut flap, None, None, t)
+    for _ in 0u64 .. 160 {
+        t += 1
+        network_changed(mut flap, t)
+        let _ = redial_after(mut flap, None, None, t)
+        assert(list.len(flap.strays) <= MAX_STRAYS)
+    }
+    assert(list.len(flap.strays) == MAX_STRAYS)
+
+    let mut edge = redialer(r)
+    let near_max = MAX_U64 - 500u64
+    let _ = redial_after(mut edge, None, None, near_max - 100)
+    let extreme = Some(Restart(reconnect_in_ms: 0xffffffff, try_for_ms: 0xffffffff, at: near_max))
+    match redial_after(mut edge, Some(Unanswered), extreme, near_max) {
+        Wait(until) => assert(until == MAX_U64),
+        Dial(deadline) => assert(deadline == MAX_U64),
+        _ => fail("extreme Restart near u64::MAX must saturate cleanly"),
+    }
+    network_changed(mut edge, near_max)
+    match redial_after(mut edge, None, None, near_max) {
+        Dial(deadline) => assert(deadline == MAX_U64),
+        _ => fail("Dial near u64::MAX must saturate cleanly"),
+    }
+    Ok(())
+}

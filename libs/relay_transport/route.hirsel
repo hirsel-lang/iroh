@@ -35,12 +35,13 @@ fn routes(r: Random, max: u64) -> Routes {
     let g2: u16 = int.widen(seed[2])
     let g3: u16 = int.widen(seed[3])
     let g4: u16 = int.widen(seed[4])
+    let cap = order.min(max, MAX_ROUTES)
     Routes(
         prefix: [0xfd00 | g0, (g1 << 8) | g2, (g3 << 8) | g4],
-        slots: list.with_capacity(order.min(max, 64u64)),
+        slots: list.with_capacity(order.min(cap, 64u64)),
         by_id: map.new(),
         free: list.new(),
-        max: max,
+        max: cap,
     )
 }
 

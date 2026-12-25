@@ -327,6 +327,8 @@ pub opaque type Fetch {
 /// Status byte and length field.
 const HEAD: u64 = 9
 
+const READ_STEP: u64 = 65536
+
 /// A request for the block `d` names over admitted connection `c`, accepting at most `max`
 /// bytes.
 pub fn fetch(c: quic.ConnectionHandle, d: Bytes, max: u64) -> Fetch {
@@ -366,12 +368,26 @@ pub fn fetch_step(mut f: Fetch, mut e: Endpoint) -> Result[Option[Fetched], Fetc
     while !f.fin_in {
         let before = list.len(f.buf)
         if list.capacity(f.buf) == before {
-            list.reserve(mut f.buf, HEAD + 1)
+            let step: u64 = match f.length {
+                None => if before < HEAD + 1 {
+                    HEAD + 1 - before
+                } else {
+                    1
+                },
+                Some(size) => {
+                    let body = before - HEAD
+                    let rem = int.saturating_sub(size, body)
+                    let want = int.saturating_add(rem, 1)
+                    order.min(READ_STEP, want)
+                },
+            }
+            list.reserve(mut f.buf, step)
         }
         f.fin_in = read(mut e, f.c, s, mut f.buf) ?=> |err| reset_cause(err)
         let n = list.len(f.buf)
         if n > 0 && f.buf[0] != FOUND {
             if n > 1 || f.buf[0] > MISSING {
+                let _ = stop(mut e, f.c, s, CANCELLED)
                 return Error(Malformed)
             }
         } else if n >= HEAD {
@@ -384,11 +400,10 @@ pub fn fetch_step(mut f: Fetch, mut e: Endpoint) -> Result[Option[Fetched], Fetc
                         return Error(TooLong(size))
                     }
                     f.length = Some(size)
-                    list.reserve(mut f.buf, HEAD + size + 1 - n)
                     size
                 },
             }
-            if n > HEAD + size {
+            if n - HEAD > size {
                 let _ = stop(mut e, f.c, s, CANCELLED)
                 return Error(Corrupt)
             }
@@ -413,7 +428,7 @@ pub fn fetch_step(mut f: Fetch, mut e: Endpoint) -> Result[Option[Fetched], Fetc
     let Some(size) = f.length else {
         return Error(Malformed)
     }
-    if n != HEAD + size {
+    if n < HEAD || n - HEAD != size {
         return Error(Corrupt)
     }
     let mut data = replace(mut f.buf, list.new())

@@ -1,0 +1,519 @@
+fn fuzz_pm_next(mut s: u64) -> u64 noalloc {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+fn fuzz_pm_ip(mut st: u64) -> Addr noalloc {
+    let port: u16 = 1000 + int.truncate(fuzz_pm_next(mut st) % 50000)
+    if (fuzz_pm_next(mut st) & 1) == 0 {
+        let c: u8 = int.truncate(1 + (fuzz_pm_next(mut st) % 8))
+        let d: u8 = int.truncate(1 + (fuzz_pm_next(mut st) % 16))
+        Addr(ip: V4(198, 51, c, d), port: port)
+    } else {
+        let d: u16 = 1 + int.truncate(fuzz_pm_next(mut st) % 16)
+        Addr(ip: V6(0x2001, 0x0db8, 0, 0, 0, 0, 0, d), port: port)
+    }
+}
+
+fn fuzz_pm_relay_url(idx: u64) -> String {
+    "https://r\(idx).relay.example/"
+}
+
+fn fuzz_pm_taddr(mut st: u64) -> paths.TransportAddr {
+    let pick = fuzz_pm_next(mut st) % 4
+    if pick < 2 {
+        Ip(fuzz_pm_ip(mut st))
+    } else if pick == 2 {
+        Relay(url: fuzz_pm_relay_url(fuzz_pm_next(mut st) % 5))
+    } else {
+        let mut b: Bytes = list.new()
+        list.push(mut b, int.truncate(fuzz_pm_next(mut st) % 8))
+        Custom(transport: 1, addr: take b)
+    }
+}
+
+fn fuzz_pm_npath(mut st: u64) -> paths.NetworkPath {
+    paths.NetworkPath(local: None, remote: fuzz_pm_taddr(mut st))
+}
+
+fn fuzz_assert_pm_actions(
+    m: paths.PathManager,
+    actions: List[paths.Action],
+    sides: Map[u64, paths.Side],
+) {
+    for act in actions {
+        match act {
+            OpenPath(conn: c, ..) => {
+                let ConnId(raw) = c
+                if let Some(side) = map.get(sides, raw) {
+                    assert(side == Client)
+                }
+                if let Some(adm) = paths.connection_admission(m, c) {
+                    assert(adm == Granted)
+                }
+                if let Some(fp) = paths.is_fixed_path(m, c) {
+                    assert(!fp)
+                }
+            },
+            AdvertiseLocalCandidate(conn: c, ..) | InitiateHolepunch(conn: c) => {
+                if let Some(adm) = paths.connection_admission(m, c) {
+                    assert(adm == Granted)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+@test
+fn fuzz_path_manager_and_candidates_state_machine_oracle() -> Result[(), ()] {
+    let mut st = 0x2d7b41c890ef63a5u64
+
+    let mut lim = paths.default_limits()
+    lim.max_paths_per_conn = 4
+    lim.max_non_relay_candidates = 6
+    lim.max_inactive_non_relay = 3
+    lim.max_total_candidates = 8
+    lim.max_local_candidates = 6
+    lim.max_remote_nat_candidates = 4
+    lim.max_relay_candidates = 2
+    lim.max_pending_opens = 4
+    lim.max_connections = 4
+
+    let mut pool = paths.candidate_pool_new(lim)
+    assert(paths.candidate_request_resolve(mut pool) == Pending)
+    assert(paths.candidate_pending_resolves(pool) == 1)
+    let over_relays: List[
+        paths.TransportAddr,
+    ] = [
+        Relay(url: "https://r0.relay.example/"),
+        Relay(url: "https://r1.relay.example/"),
+        Relay(url: "https://r2.relay.example/"),
+    ]
+    match paths.candidate_insert_many(mut pool, over_relays, App, 100) {
+        Error(RelayCandidateLimitExceeded(2)) => {
+            assert(paths.candidate_len(pool) == 0)
+            assert(paths.candidate_pending_resolves(pool) == 1)
+        },
+        _ => fail("candidate_insert_many must roll back atomically on relay limit error"),
+    }
+
+    let mut p_now = 200u64
+    for _ in 0u64 .. 160 {
+        p_now += 10
+        let op = fuzz_pm_next(mut st) % 5
+        let ta = fuzz_pm_taddr(mut st)
+        if op == 0 {
+            let _ = paths.candidate_insert_open(mut pool, ta, Connection, p_now)
+        } else if op == 1 {
+            let mut batch: List[paths.TransportAddr] = list.new()
+            let n = 1 + (fuzz_pm_next(mut st) % 3)
+            for _ in 0u64 .. n {
+                list.push(mut batch, fuzz_pm_taddr(mut st))
+            }
+            let before_len = paths.candidate_len(pool)
+            if result.is_err(paths.candidate_insert_many(mut pool, batch, App, p_now)) {
+                assert(paths.candidate_len(pool) == before_len)
+            }
+        } else if op == 2 {
+            let _ = paths.candidate_mark_abandoned(mut pool, ta, p_now)
+        } else if op == 3 {
+            paths.candidate_mark_unusable(mut pool, ta)
+        } else {
+            let _ = paths.candidate_prune(mut pool)
+        }
+        assert(paths.candidate_len(pool) <= int.widen(lim.max_total_candidates))
+    }
+
+    let mut cfg = paths.default_config()
+    cfg.limits = lim
+    cfg.timings.direct_idle_timeout_ns = 3000
+    cfg.timings.relay_idle_timeout_ns = 5000
+    cfg.timings.conn_idle_timeout_ns = 6000
+    cfg.timings.keep_alive_interval_ns = Some(1000)
+    cfg.timings.validation_timeout_ns = 1000
+    cfg.timings.holepunch_interval_ns = 1500
+    cfg.timings.holepunch_retry_ns = 300
+    cfg.timings.open_path_retry_ns = 400
+    cfg.timings.upgrade_interval_ns = 4000
+    cfg.timings.actor_idle_timeout_ns = 8000
+
+    let mut m = result.unwrap(paths.new(cfg))
+    let mut now = 10000u64
+    let mut next_cid = 1u64
+    let mut next_pid = 1u64
+    let mut live_cids: List[u64] = list.new()
+    let mut sides: Map[u64, paths.Side] = map.new()
+
+    for _ in 0u64 .. 340 {
+        now += 1 + (fuzz_pm_next(mut st) % 1200)
+        let op = fuzz_pm_next(mut st) % 19
+        let mut res: Result[List[paths.Action], paths.PathError] = Ok(list.new())
+
+        if op == 0 {
+            let cid_num = next_cid
+            next_cid += 1
+            let cid = paths.conn_id(cid_num)
+            let side: paths.Side = if (fuzz_pm_next(mut st) & 1) == 0 {
+                Client
+            } else {
+                Server
+            }
+            let mode: paths.TransportMode = if (fuzz_pm_next(mut st) % 4) == 0 {
+                FixedPath
+            } else {
+                Multipath(max_paths: 4, nat_traversal: (fuzz_pm_next(mut st) & 1) == 0)
+            }
+            let adm_pick = fuzz_pm_next(mut st) % 3
+            let adm: paths.AdmissionState = if adm_pick == 0 {
+                Pending
+            } else if adm_pick == 1 {
+                Granted
+            } else {
+                Denied
+            }
+            let init_p = fuzz_pm_npath(mut st)
+            let rtt: Option[u64] = if (fuzz_pm_next(mut st) & 1) == 0 {
+                Some(5000000 + (fuzz_pm_next(mut st) % 100000000))
+            } else {
+                None
+            }
+            let count_before = paths.connection_count(m)
+            res = paths.step(
+                mut m,
+                now,
+                ConnectionAdded(
+                    conn: cid,
+                    side: side,
+                    mode: mode,
+                    initial_path: init_p,
+                    initial_rtt_ns: rtt,
+                    admission: adm,
+                ),
+            )
+            if result.is_ok(res) {
+                list.push(mut live_cids, cid_num)
+                map.insert(mut sides, cid_num, side)
+            } else {
+                assert(paths.connection_count(m) == count_before)
+                assert(paths.connection_mode(m, cid) == None)
+            }
+        } else if op == 1 && list.len(live_cids) > 0 {
+            let idx = fuzz_pm_next(mut st) % list.len(live_cids)
+            let cid_num = live_cids[idx]
+            res = paths.step(mut m, now, ConnectionClosed(conn: paths.conn_id(cid_num)))
+            if result.is_ok(res) {
+                let last = list.len(live_cids) - 1
+                list.swap(mut live_cids, idx, last)
+                let _ = list.pop(mut live_cids)
+                let _ = map.remove(mut sides, cid_num)
+            }
+        } else if op == 2 && list.len(live_cids) > 0 {
+            let cid = paths.conn_id(live_cids[fuzz_pm_next(mut st) % list.len(live_cids)])
+            let dec: paths.AdmissionDecision = if (fuzz_pm_next(mut st) % 4) == 0 {
+                Deny
+            } else {
+                Allow
+            }
+            res = paths.step(mut m, now, AdmissionDecided(conn: cid, decision: dec))
+        } else if op == 3 && list.len(live_cids) > 0 {
+            let cid = paths.conn_id(live_cids[fuzz_pm_next(mut st) % list.len(live_cids)])
+            let pid = paths.path_id(next_pid)
+            next_pid += 1
+            res = paths.step(
+                mut m,
+                now,
+                PathOpening(conn: cid, path_id: pid, path: fuzz_pm_npath(mut st)),
+            )
+        } else if op == 4 && list.len(live_cids) > 0 {
+            let cid = paths.conn_id(live_cids[fuzz_pm_next(mut st) % list.len(live_cids)])
+            let existing = paths.open_paths(m, cid)
+            let (pid, np) = if list.len(existing) > 0 && (fuzz_pm_next(mut st) & 1) == 0 {
+                let snap = existing[fuzz_pm_next(mut st) % list.len(existing)]
+                (snap.id, clone(snap.path))
+            } else {
+                let p = paths.path_id(next_pid)
+                next_pid += 1
+                (p, fuzz_pm_npath(mut st))
+            }
+            let rtt = 1000000 + (fuzz_pm_next(mut st) % 200000000)
+            res = paths.step(
+                mut m,
+                now,
+                PathValidated(conn: cid, path_id: pid, path: np, rtt_ns: rtt),
+            )
+        } else if op == 5 && list.len(live_cids) > 0 {
+            let cid = paths.conn_id(live_cids[fuzz_pm_next(mut st) % list.len(live_cids)])
+            let existing = paths.open_paths(m, cid)
+            if list.len(existing) > 0 {
+                let pid = existing[fuzz_pm_next(mut st) % list.len(existing)].id
+                res = paths.step(
+                    mut m,
+                    now,
+                    PathValidationFailed(conn: cid, path_id: pid, reason: Timeout),
+                )
+            }
+        } else if op == 6 && list.len(live_cids) > 0 {
+            let cid = paths.conn_id(live_cids[fuzz_pm_next(mut st) % list.len(live_cids)])
+            let err_pick = fuzz_pm_next(mut st) % 3
+            let err: paths.OpenPathFailure = if err_pick == 0 {
+                RemoteCidsExhausted
+            } else if err_pick == 1 {
+                MaxPathIdReached
+            } else {
+                PathLimitReached
+            }
+            res = paths.step(
+                mut m,
+                now,
+                PathOpenFailed(conn: cid, path: fuzz_pm_npath(mut st), error: err),
+            )
+        } else if op == 7 && list.len(live_cids) > 0 {
+            let cid = paths.conn_id(live_cids[fuzz_pm_next(mut st) % list.len(live_cids)])
+            let existing = paths.open_paths(m, cid)
+            if list.len(existing) > 0 {
+                let pid = existing[fuzz_pm_next(mut st) % list.len(existing)].id
+                res = paths.step(
+                    mut m,
+                    now,
+                    PathAbandoned(conn: cid, path_id: pid, reason: PeerClosed),
+                )
+            }
+        } else if op == 8 && list.len(live_cids) > 0 {
+            let cid = paths.conn_id(live_cids[fuzz_pm_next(mut st) % list.len(live_cids)])
+            let existing = paths.open_paths(m, cid)
+            if list.len(existing) > 0 {
+                let pid = existing[fuzz_pm_next(mut st) % list.len(existing)].id
+                let st_v: paths.PathStatus = if (fuzz_pm_next(mut st) & 1) == 0 {
+                    Available
+                } else {
+                    Backup
+                }
+                res = paths.step(
+                    mut m,
+                    now,
+                    PathStatusObserved(conn: cid, path_id: pid, remote_status: st_v),
+                )
+            }
+        } else if op == 9 && list.len(live_cids) > 0 {
+            let cid = paths.conn_id(live_cids[fuzz_pm_next(mut st) % list.len(live_cids)])
+            let existing = paths.open_paths(m, cid)
+            if list.len(existing) > 0 {
+                let pid = existing[fuzz_pm_next(mut st) % list.len(existing)].id
+                let rtt = 1000000 + (fuzz_pm_next(mut st) % 300000000)
+                res = paths.step(
+                    mut m,
+                    now,
+                    RttSample(conn: cid, path_id: pid, rtt_ns: rtt, rtt_var_ns: 500000),
+                )
+            }
+        } else if op == 10 && list.len(live_cids) > 0 {
+            let cid = paths.conn_id(live_cids[fuzz_pm_next(mut st) % list.len(live_cids)])
+            let existing = paths.open_paths(m, cid)
+            if list.len(existing) > 0 {
+                let pid = existing[fuzz_pm_next(mut st) % list.len(existing)].id
+                let ppm: u32 = int.truncate(fuzz_pm_next(mut st) % 400000)
+                let cons: u32 = int.truncate(fuzz_pm_next(mut st) % 10)
+                res = paths.step(
+                    mut m,
+                    now,
+                    PacketLoss(
+                        conn: cid,
+                        path_id: pid,
+                        packets_lost: 5,
+                        packets_sent: 100,
+                        loss_rate_ppm: ppm,
+                        consecutive_losses: cons,
+                    ),
+                )
+            }
+        } else if op == 11 && list.len(live_cids) > 0 {
+            let cid = paths.conn_id(live_cids[fuzz_pm_next(mut st) % list.len(live_cids)])
+            let existing = paths.open_paths(m, cid)
+            if list.len(existing) > 0 {
+                let pid = existing[fuzz_pm_next(mut st) % list.len(existing)].id
+                res = paths.step(
+                    mut m,
+                    now,
+                    PathActivity(conn: cid, path_id: pid, bytes_rx: 512, bytes_tx: 512),
+                )
+            }
+        } else if op == 12 {
+            let n = fuzz_pm_next(mut st) % 4
+            let mut addrs: List[Addr] = list.with_capacity(n)
+            for _ in 0u64 .. n {
+                list.push(mut addrs, fuzz_pm_ip(mut st))
+            }
+            res = paths.step(mut m, now, LocalAddrsChanged(addrs: take addrs))
+        } else if op == 13 {
+            let major = (fuzz_pm_next(mut st) & 1) == 0
+            let new_l: Option[List[Addr]] = if (fuzz_pm_next(mut st) & 1) == 0 {
+                Some([fuzz_pm_ip(mut st)])
+            } else {
+                None
+            }
+            res = paths.step(
+                mut m,
+                now,
+                NetworkReplug(is_major: major, new_local_addrs: take new_l),
+            )
+        } else if op == 14 {
+            let mut cands: List[paths.TransportAddr] = list.new()
+            list.push(mut cands, fuzz_pm_taddr(mut st))
+            res = paths.step(mut m, now, RemoteCandidatesAdded(addrs: take cands, source: App))
+        } else if op == 15 && list.len(live_cids) > 0 {
+            let cid = paths.conn_id(live_cids[fuzz_pm_next(mut st) % list.len(live_cids)])
+            res = paths.step(
+                mut m,
+                now,
+                RemoteNatCandidatesObserved(conn: cid, addrs: [fuzz_pm_ip(mut st)]),
+            )
+        } else if op == 16 {
+            let url = fuzz_pm_relay_url(fuzz_pm_next(mut st) % 6)
+            let sig_pick = fuzz_pm_next(mut st) % 5
+            let sig: paths.RelaySignal = if sig_pick == 0 {
+                Connected
+            } else if sig_pick == 1 {
+                Disconnected
+            } else if sig_pick == 2 {
+                Restarting(reconnect_in_ms: 500, try_for_ms: 1000)
+            } else if sig_pick == 3 {
+                EndpointGone
+            } else {
+                RateLimited
+            }
+            res = paths.step(mut m, now, RelayEvent(url: take url, signal: sig))
+        } else if op == 17 {
+            let mut pol = paths.default_policy()
+            let p_pick = fuzz_pm_next(mut st) % 4
+            pol.preference = if p_pick == 0 {
+                PreferDirect
+            } else if p_pick == 1 {
+                PreferLowestRtt
+            } else if p_pick == 2 {
+                DirectOnly
+            } else {
+                RelayOnly
+            }
+            res = paths.step(mut m, now, PolicyUpdated(policy: pol))
+        } else {
+            res = paths.on_timer(mut m, now)
+        }
+
+        if let Ok(actions) = res {
+            fuzz_assert_pm_actions(m, actions, sides)
+        }
+
+        assert(paths.connection_count(m) <= int.widen(lim.max_connections))
+        assert(list.len(paths.remote_candidates(m)) <= int.widen(lim.max_total_candidates))
+        assert(list.len(paths.local_addrs(m)) <= int.widen(lim.max_local_candidates))
+        for raw_c in live_cids {
+            assert(
+                list.len(paths.open_paths(m, paths.conn_id(raw_c)))
+                    <= int.widen(lim.max_paths_per_conn),
+            )
+        }
+    }
+
+    let _ = result.unwrap(paths.on_timer(mut m, now))
+    match paths.on_timer(mut m, now - 1) {
+        Error(TimeWentBackwards(..)) => {},
+        _ => fail("clock rollback in PathManager must fail"),
+    }
+
+    let mut reg_m = result.unwrap(paths.new(cfg))
+    let r0 = paths.relay_path("https://a.relay.example/")
+    let r1 = paths.relay_path("https://b.relay.example/")
+    let r2 = paths.relay_path("https://c.relay.example/")
+    let _ = result
+        .unwrap(paths.step(
+        mut reg_m,
+        100,
+        ConnectionAdded(
+            conn: paths.conn_id(1),
+            side: Client,
+            mode: Multipath(max_paths: 4, nat_traversal: true),
+            initial_path: r0,
+            initial_rtt_ns: Some(20000000),
+            admission: Granted,
+        ),
+    ))
+    let _ = result
+        .unwrap(paths.step(
+        mut reg_m,
+        200,
+        PathValidated(
+            conn: paths.conn_id(1),
+            path_id: paths.path_id(1),
+            path: r1,
+            rtt_ns: 20000000,
+        ),
+    ))
+    assert(
+        paths.connection_count(reg_m) == 1
+            && list.len(paths.open_paths(reg_m, paths.conn_id(1))) == 2,
+    )
+
+    match paths.step(
+        mut reg_m,
+        300,
+        ConnectionAdded(
+            conn: paths.conn_id(2),
+            side: Client,
+            mode: Multipath(max_paths: 4, nat_traversal: true),
+            initial_path: clone(r2),
+            initial_rtt_ns: Some(20000000),
+            admission: Granted,
+        ),
+    ) {
+        Error(RelayCandidateLimitExceeded(2)) => {
+            assert(paths.connection_count(reg_m) == 1)
+            assert(paths.connection_mode(reg_m, paths.conn_id(2)) == None)
+        },
+        _ => fail("failed ConnectionAdded must not leave ghost connection"),
+    }
+
+    match paths.step(
+        mut reg_m,
+        400,
+        PathValidated(
+            conn: paths.conn_id(1),
+            path_id: paths.path_id(2),
+            path: r2,
+            rtt_ns: 15000000,
+        ),
+    ) {
+        Error(RelayCandidateLimitExceeded(2)) => {
+            assert(list.len(paths.open_paths(reg_m, paths.conn_id(1))) == 2)
+        },
+        _ => fail("failed PathValidated must not leave ghost path"),
+    }
+
+    let mut rt_now = 500u64
+    for u in 0u64 .. 120 {
+        rt_now += 10
+        let _ = result
+            .unwrap(paths.step(
+            mut reg_m,
+            rt_now,
+            RelayEvent(url: "https://churn-\(u).relay.example/", signal: Disconnected),
+        ))
+    }
+    let _ = result
+        .unwrap(paths.step(
+        mut reg_m,
+        rt_now + 10,
+        RelayEvent(url: "https://a.relay.example/", signal: Disconnected),
+    ))
+    let _ = result
+        .unwrap(paths.step(
+        mut reg_m,
+        rt_now + 20,
+        RelayEvent(url: "https://a.relay.example/", signal: Connected),
+    ))
+    Ok(())
+}

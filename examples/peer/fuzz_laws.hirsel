@@ -1,0 +1,152 @@
+fn prng_next(mut s: u64) -> u64 noalloc {
+    let mut x = s
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s = x
+    x
+}
+
+fn stream_id_line(buf: Bytes, step: u64, eof: bool) -> Result[Option[u64], cli.LineError] {
+    let n = list.len(buf)
+    let mut acc: Bytes = list.new()
+    let mut pos = 0u64
+    while pos < n {
+        let end = order.min(n, pos + step)
+        list.append(mut acc, list.slice(buf, pos, end))
+        pos = end
+        let at_eof = eof && pos == n
+        let res = cli.id_line(acc, at_eof)
+        match res {
+            Ok(None) => {},
+            Ok(Some(k)) => if pos < n {
+                return Error(Trailing)
+            } else {
+                return Ok(Some(k))
+            },
+            Error(e) => return Error(e),
+        }
+    }
+    cli.id_line(acc, eof)
+}
+
+@test
+fn fuzz_peer_id_line_and_cli_parsers() -> Result[(), ()] {
+    let mut st = 0x62d41e839a507bc1u64
+    let hex_chars = b"0123456789abcdef"
+
+    for _ in 0u64 .. 400 {
+        let mut raw: Bytes = list.with_capacity(64)
+        for _ in 0u64 .. 64 {
+            list.push(mut raw, hex_chars[prng_next(mut st) % 16])
+        }
+        match cli.parse_id(raw) {
+            Ok(id) => {
+                assert(list.len(id) == 32)
+                let txt = cli.id_text(id)
+                assert(string.as_bytes(txt) == raw)
+            },
+            Error(WeakKey) => {},
+            Error(_) => fail("64 lower hex digits must either parse or be WeakKey"),
+        }
+    }
+
+    for i in 0u64 .. 600 {
+        let n = if i < 130 {
+            i
+        } else {
+            prng_next(mut st) % 180
+        }
+        let mut raw: Bytes = list.with_capacity(n)
+        for _ in 0u64 .. n {
+            list.push(mut raw, int.truncate(prng_next(mut st)))
+        }
+        let res = cli.parse_id(raw)
+        if n != 64 {
+            assert(res == Error(Length(n)))
+        } else if let Ok(id) = res {
+            assert(list.len(id) == 32)
+            assert(string.as_bytes(cli.id_text(id)) == raw)
+        }
+    }
+
+    let mut exact_max = list.filled(cli.LINE_LIMIT - 1, b'a')
+    list.push(mut exact_max, b'\n')
+    assert(cli.id_line(exact_max, false) == Ok(Some(cli.LINE_LIMIT - 1)))
+    assert(stream_id_line(exact_max, 1, false) == Ok(Some(cli.LINE_LIMIT - 1)))
+
+    let mut over_lf = list.filled(cli.LINE_LIMIT, b'a')
+    list.push(mut over_lf, b'\n')
+    assert(cli.id_line(over_lf, false) == Error(TooLong))
+    assert(stream_id_line(over_lf, 1, false) == Error(TooLong))
+    assert(stream_id_line(over_lf, 2, false) == Error(TooLong))
+
+    let mut over_crlf = list.filled(cli.LINE_LIMIT - 1, b'a')
+    list.push(mut over_crlf, b'\r')
+    list.push(mut over_crlf, b'\n')
+    assert(cli.id_line(over_crlf, false) == Error(TooLong))
+    assert(stream_id_line(over_crlf, 1, false) == Error(TooLong))
+
+    for _ in 0u64 .. 600 {
+        let n = prng_next(mut st) % 192
+        let mut buf: Bytes = list.with_capacity(n)
+        let nl_mode = prng_next(mut st) % 5
+        for _ in 0u64 .. n {
+            let pick = prng_next(mut st) % 20
+            if pick == 0 {
+                list.push(mut buf, b'\n')
+            } else if pick == 1 {
+                list.push(mut buf, b'\r')
+            } else if pick == 2 {
+                list.push(mut buf, 0u8)
+            } else {
+                list.push(mut buf, hex_chars[prng_next(mut st) % 16])
+            }
+        }
+        if nl_mode == 1 {
+            list.push(mut buf, b'\n')
+        } else if nl_mode == 2 {
+            list.push(mut buf, b'\r')
+            list.push(mut buf, b'\n')
+        }
+        let eof = (prng_next(mut st) & 1) == 1
+        let whole = cli.id_line(buf, eof)
+        assert(stream_id_line(buf, 1, eof) == whole)
+        assert(stream_id_line(buf, 2, eof) == whole)
+        assert(stream_id_line(buf, 7, eof) == whole)
+    }
+
+    let mut acc: Bytes = list.new()
+    assert(cli.bounded_append(mut acc, b"hello", 0xffffffffffffffff))
+    assert(!cli.bounded_append(mut acc, b"x", 4))
+    assert(acc == b"hello")
+
+    for _ in 0u64 .. 200 {
+        let raw_s = prng_next(mut st)
+        let _ = cli.request_stream(raw_s)
+        let expected_ok = (raw_s & 3) == 0
+        assert(result.is_ok(cli.request_stream(raw_s)) == expected_ok)
+    }
+
+    let bad_addrs: List[
+        String,
+    ] = [
+        "",
+        "0.0.0.0:0",
+        "127.0.0.1:0",
+        "127.0.0.1:65536",
+        "127.0.0.1:-1",
+        "256.0.0.1:80",
+        "[::1]",
+        "[::1]:99999",
+        "example.com:443",
+        "127.0.0.1:80 ",
+        " 127.0.0.1:80",
+        "127.0.0.1:80\x00",
+    ]
+    for a in bad_addrs {
+        let _ = cli.parse(["listen", clone(a)])
+        let _ = cli.parse(["connect", "127.0.0.1:0", clone(a)])
+    }
+    Ok(())
+}

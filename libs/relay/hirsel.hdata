@@ -22,6 +22,7 @@ pkg_v1.Package(
         sources: [
             ("url_laws.hirsel", "laws"),
             ("handshake_laws.hirsel", "laws"),
+            ("fuzz_laws.hirsel", "relay"),
         ],
         root_limit: Some(67108864),
         grants: [

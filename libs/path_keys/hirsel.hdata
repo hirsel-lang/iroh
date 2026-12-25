@@ -14,6 +14,7 @@ pkg_v1.Workspace(members: [], root_package: Some(Package(
     tests: Some(Tests(
         sources: [
             ("laws.hirsel", "laws"),
+            ("fuzz_laws.hirsel", "laws"),
         ],
         root_limit: Some(16777216),
         grants: [],

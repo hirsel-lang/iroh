@@ -198,19 +198,24 @@ pub fn candidate_insert_many(
     now_ns: u64,
 ) -> Result[CandidateInsertReport, PathError] {
     let was_empty = list.len(pool.entries) == 0
+    let mut trial = CandidatePool(
+        limits: pool.limits,
+        entries: clone(pool.entries),
+        pending_resolves: pool.pending_resolves,
+    )
     let mut added = 0u32
     let mut pruned = 0u64
     for addr in addrs {
-        match find_entry_index(pool, addr) {
+        match find_entry_index(trial, addr) {
             Some(idx) => {
-                upsert_source(mut pool.entries[idx].sources, source, now_ns)
+                upsert_source(mut trial.entries[idx].sources, source, now_ns)
             },
             None => {
-                pruned += check_capacity_for_new(mut pool, addr)?
+                pruned += check_capacity_for_new(mut trial, addr)?
                 let mut sources: List[SourceStamp] = list.with_capacity(2)
                 list.push(mut sources, SourceStamp(source: clone(source), seen_at_ns: now_ns))
                 list.push(
-                    mut pool.entries,
+                    mut trial.entries,
                     CandidateEntry(addr: clone(addr), usability: Unknown, sources: take sources),
                 )
                 added += 1
@@ -218,11 +223,12 @@ pub fn candidate_insert_many(
         }
     }
     let mut woken = 0u32
-    if was_empty && list.len(pool.entries) > 0 && pool.pending_resolves > 0 {
-        woken = pool.pending_resolves
-        pool.pending_resolves = 0
+    if was_empty && list.len(trial.entries) > 0 && trial.pending_resolves > 0 {
+        woken = trial.pending_resolves
+        trial.pending_resolves = 0
     }
-    pruned += candidate_prune(mut pool)
+    pruned += candidate_prune(mut trial)
+    pool = take trial
     Ok(CandidateInsertReport(added: added, pruned: pruned, woken_resolves: woken))
 }
 

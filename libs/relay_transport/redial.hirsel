@@ -18,6 +18,8 @@ const SETTLED_MS: u64 = 16000
 /// queued: Linux last does so after 52 s on a 2 ms round trip and 167 s on a 300 ms one.
 const STRAY_MS: u64 = 180000
 
+const MAX_STRAYS: u64 = 64
+
 /// Why no further dial is made.
 pub type Halt =
 /// The application closed the session.
@@ -118,7 +120,7 @@ pub fn redial_after(
         return Wait(until: due)
     }
     r.phase = Out(false)
-    Dial(deadline: now + DIAL_MS * MS)
+    Dial(deadline: int.saturating_add(now, DIAL_MS * MS))
 }
 
 /// `reattach` accepted the dial's login.
@@ -168,7 +170,10 @@ pub fn network_changed(mut r: Redialer, now: u64) {
 fn give_up(mut r: Redialer, now: u64) {
     lapse(mut r, now)
     if let Out(false) = r.phase {
-        list.push(mut r.strays, now + STRAY_MS * MS)
+        while list.len(r.strays) >= MAX_STRAYS {
+            let _ = list.remove(mut r.strays, 0)
+        }
+        list.push(mut r.strays, int.saturating_add(now, STRAY_MS * MS))
     }
 }
 
@@ -195,7 +200,7 @@ fn explained(mut r: Redialer, now: u64) -> bool {
 /// Whether the session in use has lasted. The waits then start over.
 fn settled(mut r: Redialer, now: u64) -> bool {
     let lasted = match r.since {
-        Some(at) => r.live && now >= at + SETTLED_MS * MS,
+        Some(at) => r.live && now >= at && now - at >= SETTLED_MS * MS,
         None => false,
     }
     if lasted {
@@ -209,7 +214,11 @@ fn ended(mut r: Redialer, why: Fault, notice: Option[Restart], now: u64) {
     r.live = false
     r.since = None
     if let Some(n) = notice {
-        r.asked = Some((int.widen(n.reconnect_in_ms), now + int.widen(n.try_for_ms) * MS))
+        r
+            .asked = Some((
+            int.widen(n.reconnect_in_ms),
+            int.saturating_add(now, int.widen(n.try_for_ms) * MS),
+        ))
     }
     let foreign = match why {
         Displaced => !explained(mut r, now),
@@ -240,5 +249,5 @@ fn later_dial(mut r: Redialer, now: u64, at_once: bool) -> u64 {
             ms = order.max(ms, least + std.rand.below(mut r.rng, SPREAD_MS + 1))
         }
     }
-    now + ms * MS
+    int.saturating_add(now, ms * MS)
 }

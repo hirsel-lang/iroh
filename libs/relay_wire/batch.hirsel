@@ -8,7 +8,7 @@ pub fn datagram_count(b: Batch) -> u64 noalloc {
         1
     } else {
         let s: u64 = int.widen(b.segment)
-        (b.len + s - 1) / s
+        (b.len - 1) / s + 1
     }
 }
 
@@ -32,6 +32,9 @@ pub fn datagram_at(b: Batch, i: u64) -> Batch noalloc {
 /// datagram carries no segment size, so a returned part has one only when it holds
 /// several, and `b` keeps one only while more than one datagram remains.
 pub fn take_segments(mut b: Batch, n: u64) -> Batch noalloc {
+    if n == 0 || b.len == 0 {
+        return Batch(ecn: b.ecn, segment: 0, at: b.at, len: 0)
+    }
     if b.segment == 0 {
         let whole = b
         b.at += b.len
@@ -39,12 +42,10 @@ pub fn take_segments(mut b: Batch, n: u64) -> Batch noalloc {
         return whole
     }
     let s: u64 = int.widen(b.segment)
-    let cut = if n > b.len / s + 1 {
+    let cut = if n >= datagram_count(b) {
         b.len
-    } else if n * s < b.len {
-        n * s
     } else {
-        b.len
+        n * s
     }
     let segment = if n > 1 && s < cut {
         b.segment
@@ -129,10 +130,10 @@ pub fn add_datagram(
     }
     if b.count == 0 {
         // Alone it is sent without the segment size.
-        if BATCH_HEAD - 2 + len > MAX_PACKET_SIZE {
+        if len > MAX_PACKET_SIZE - (BATCH_HEAD - 2) {
             return Ok(false)
         }
-    } else if len > b.segment || BATCH_HEAD + b.payload + len > MAX_PACKET_SIZE {
+    } else if len > b.segment || len > MAX_PACKET_SIZE - BATCH_HEAD - b.payload {
         return Ok(false)
     }
     list.try_reserve(mut out, len) ?=> NoCapacity

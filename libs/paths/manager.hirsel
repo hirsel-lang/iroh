@@ -992,6 +992,14 @@ fn handle_connection_added(
         }
     }
 
+    let ins = candidate_insert_open(
+        mut m.candidates,
+        clone(initial_path.remote),
+        Connection,
+        now_ns,
+    )?
+    m.stats.candidates_pruned += ins.pruned
+
     let fixed = match mode {
         FixedPath => true,
         Multipath(..) => false,
@@ -1049,14 +1057,6 @@ fn handle_connection_added(
             )
         }
     }
-
-    let ins = candidate_insert_open(
-        mut m.candidates,
-        clone(initial_path.remote),
-        Connection,
-        now_ns,
-    )?
-    m.stats.candidates_pruned += ins.pruned
 
     if admission == Denied {
         if list.len(m.local_addrs) > 0 {
@@ -1270,12 +1270,24 @@ fn handle_path_validated(
             return Error(MultipathNotNegotiated(conn))
         }
     }
-    remove_network_path(mut m.connections[cidx].opening_paths, path)
     let mode = m.connections[cidx].mode
+    let existing = find_path_idx(m.connections[cidx], path_id)
+    if existing == None {
+        let max_paths = effective_max_paths(m.config.limits, mode)
+        let max_u64: u64 = int.widen(max_paths)
+        if list.len(m.connections[cidx].paths) >= max_u64 {
+            return Error(PathLimitExceeded(conn, max_paths))
+        }
+    }
+
+    let ins = candidate_insert_open(mut m.candidates, clone(path.remote), Connection, now_ns)?
+    m.stats.candidates_pruned += ins.pruned
+
+    remove_network_path(mut m.connections[cidx].opening_paths, path)
     let idle = path_idle_timeout_for(m.config.timings, mode, path)
     let mut newly_opened = false
 
-    match find_path_idx(m.connections[cidx], path_id) {
+    match existing {
         Some(pidx) => {
             if m.connections[cidx].paths[pidx].phase == Probing {
                 newly_opened = true
@@ -1297,11 +1309,6 @@ fn handle_path_validated(
             m.connections[cidx].paths[pidx].metrics.consecutive_losses = 0
         },
         None => {
-            let max_paths = effective_max_paths(m.config.limits, mode)
-            let max_u64: u64 = int.widen(max_paths)
-            if list.len(m.connections[cidx].paths) >= max_u64 {
-                return Error(PathLimitExceeded(conn, max_paths))
-            }
             newly_opened = true
             let fixed = match mode {
                 FixedPath => true,
@@ -1340,9 +1347,6 @@ fn handle_path_validated(
             )
         }
     }
-
-    let ins = candidate_insert_open(mut m.candidates, clone(path.remote), Connection, now_ns)?
-    m.stats.candidates_pruned += ins.pruned
 
     select_and_apply(mut m, mut actions)
     Ok(())
@@ -1736,6 +1740,29 @@ fn handle_holepunch_result(
     Ok(())
 }
 
+fn mark_relay_degraded(mut m: PathManager, url: String) {
+    if string_list_contains(m.degraded_relays, url) {
+        return
+    }
+    let max_relays: u64 = int.widen(m.config.limits.max_relay_candidates)
+    if max_relays == 0 {
+        return
+    }
+    while list.len(m.degraded_relays) >= max_relays {
+        let mut evict = 0u64
+        for i in 0u64 .. list.len(m.degraded_relays) {
+            let candidate_addr = Relay(url: clone(m.degraded_relays[i]))
+            if !any_conn_holds_remote(m, candidate_addr)
+                && !candidate_contains(m.candidates, candidate_addr) {
+                evict = i
+                break
+            }
+        }
+        let _ = list.remove(mut m.degraded_relays, evict)
+    }
+    list.push(mut m.degraded_relays, clone(url))
+}
+
 fn handle_relay_event(
     mut m: PathManager,
     now_ns: u64,
@@ -1756,9 +1783,7 @@ fn handle_relay_event(
             )
         },
         Disconnected => {
-            if !string_list_contains(m.degraded_relays, url) {
-                list.push(mut m.degraded_relays, clone(url))
-            }
+            mark_relay_degraded(mut m, clone(url))
             list.push(
                 mut actions,
                 EmitObservation(RelayDegraded(url: clone(url), signal: Disconnected)),
@@ -1766,9 +1791,7 @@ fn handle_relay_event(
             select_and_apply(mut m, mut actions)
         },
         Restarting(reconnect_in_ms: r, try_for_ms: t) => {
-            if !string_list_contains(m.degraded_relays, url) {
-                list.push(mut m.degraded_relays, clone(url))
-            }
+            mark_relay_degraded(mut m, clone(url))
             list.push(
                 mut actions,
                 EmitObservation(RelayDegraded(
@@ -1779,9 +1802,7 @@ fn handle_relay_event(
             select_and_apply(mut m, mut actions)
         },
         EndpointGone => {
-            if !string_list_contains(m.degraded_relays, url) {
-                list.push(mut m.degraded_relays, clone(url))
-            }
+            mark_relay_degraded(mut m, clone(url))
             list.push(
                 mut actions,
                 EmitObservation(RelayDegraded(url: clone(url), signal: EndpointGone)),

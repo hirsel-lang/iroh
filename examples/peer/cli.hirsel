@@ -181,8 +181,8 @@ pub fn id_line(buf: Bytes, eof: bool) -> Result[Option[u64], LineError] {
     let n = list.len(buf)
     match list.find_byte(buf, 0, n, b'\n') {
         Some(lf) => {
-            if lf + 1 != n {
-                return Error(Trailing)
+            if lf >= LINE_LIMIT {
+                return Error(TooLong)
             }
             let end = if lf > 0 && buf[lf - 1] == b'\r' {
                 lf - 1
@@ -191,6 +191,9 @@ pub fn id_line(buf: Bytes, eof: bool) -> Result[Option[u64], LineError] {
             }
             if end == 0 {
                 return Error(Empty)
+            }
+            if lf + 1 != n {
+                return Error(Trailing)
             }
             Ok(Some(end))
         },
@@ -219,7 +222,8 @@ pub fn line_error_text(e: LineError) -> String {
 
 /// Appends `chunk` to `into` unless the total would pass `limit`.
 pub fn bounded_append(mut into: Bytes, chunk: Bytes, limit: u64) -> bool {
-    if list.len(into) + list.len(chunk) > limit {
+    let have = list.len(into)
+    if have > limit || list.len(chunk) > limit - have {
         return false
     }
     list.append(mut into, chunk)

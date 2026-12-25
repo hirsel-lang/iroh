@@ -82,6 +82,7 @@ jobs:
         local/iroh_bench@1/laws/wrong_small_reply_content_is_refused
         local/iroh_bench@1/laws/wrong_upload_content_closes_the_connection
         local/iroh_bench@1/mux_laws/broken_runs_are_refused
+        local/iroh_peer@1/laws/fuzz_peer_id_line_and_cli_parsers
         local/iroh_peer@1/laws/ids_round_trip_as_lower_hex
         local/iroh_peer@1/laws/malformed_command_lines_are_refused
         local/iroh_peer@1/laws/malformed_ids_are_refused
@@ -95,6 +96,7 @@ jobs:
         local/iroh_transfer@1/laws/command_lines_name_ids_addresses_and_size
         local/iroh_transfer@1/laws/download_requests_are_the_upstream_bytes
         local/iroh_transfer@1/laws/downloads_complete_between_hirsel_peers
+        local/iroh_transfer@1/laws/fuzz_transfer_request_chunk_and_size_parsers
         local/iroh_transfer@1/laws/ids_are_lower_hex_ed25519_keys
         local/iroh_transfer@1/laws/malformed_headers_are_refused
         local/iroh_transfer@1/laws/only_a_fetcher_bidirectional_stream_carries_the_request
@@ -112,6 +114,7 @@ jobs:
         hirsel.ai/iroh@2/laws/echo_over_ipv4_loopback
         hirsel.ai/iroh@2/laws/echo_over_ipv6_loopback
         hirsel.ai/iroh@2/laws/edge_requires_pin_pairing_and_approved_path
+        hirsel.ai/iroh@2/laws/fuzz_block_wire_framing_and_allocation_bounds
         hirsel.ai/iroh@2/laws/granted_peer_reads_verified_blocks
         hirsel.ai/iroh@2/laws/keep_alive_over_udp_until_the_peer_stops
         hirsel.ai/iroh@2/laws/key_uses_bound_roles
@@ -137,6 +140,7 @@ jobs:
         hirsel.ai/blake3@1/laws/xof_chunked_reads_seeks_and_refusals
         hirsel.ai/exchange@1/laws/conforming_bytes_in_any_split
         hirsel.ai/exchange@1/laws/decimal_units_keep_leading_zeros
+        hirsel.ai/exchange@1/laws/fuzz_exchange_payload_size_and_stats_oracle
         hirsel.ai/exchange@1/laws/nearest_rank_quantiles
         hirsel.ai/exchange@1/laws/overrun_refused
         hirsel.ai/exchange@1/laws/partial_write_keeps_fin_pending
@@ -150,6 +154,7 @@ jobs:
         hirsel.ai/nat_traversal@1/laws/basic_server_probe_lifecycle_and_exhaustion
         hirsel.ai/nat_traversal@1/laws/dual_stack_v4_mapped_response_seq_update_and_determinism
         hirsel.ai/nat_traversal@1/laws/explicit_admission_blocks_disclosure_and_route_use_in_both_roles
+        hirsel.ai/nat_traversal@1/laws/fuzz_nat_traversal_addr_and_state_machine_oracle
         hirsel.ai/nat_traversal@1/laws/negotiated_limits_and_invalid_configs_enforced
         hirsel.ai/nat_traversal@1/laws/response_matching_spoof_resistance_replay_and_expiry
         hirsel.ai/nat_traversal@1/laws/retry_delay_schedule_client_ipv6_and_path_open
@@ -182,6 +187,7 @@ jobs:
         hirsel.ai/paths@1/laws/direct_first_opens_known_relay_backup_and_remote_status_and_close_idle
         hirsel.ai/paths@1/laws/duplicate_path_across_connections_uses_lowest_rtt
         hirsel.ai/paths@1/laws/fixed_path_mode_stays_single_path_and_survives_via_peer_activity
+        hirsel.ai/paths@1/laws/fuzz_path_manager_and_candidates_state_machine_oracle
         hirsel.ai/paths@1/laws/hard_candidate_caps_refuse_explicitly
         hirsel.ai/paths@1/laws/holepunch_coordination_throttling_and_upgrade_check
         hirsel.ai/paths@1/laws/ipv6_wins_over_ipv4_within_bias
@@ -214,6 +220,8 @@ jobs:
         hirsel.ai/relay@1/laws/upstream_canonical_forms
         hirsel.ai/relay@1/laws/v3_login_binds_the_canonical_url_and_keeps_later_frames
         hirsel.ai/relay@1/laws/version_refusals_come_before_signing
+        hirsel.ai/relay@1/relay/fuzz_handshake_frame_and_denial_decoder
+        hirsel.ai/relay@1/relay/fuzz_relay_url_canonical_and_target_oracle
         hirsel.ai/relay_transport@2/laws/a_blocked_upload_beside_udp_keeps_the_relay_read
         hirsel.ai/relay_transport@2/laws/a_blocked_upload_keeps_the_relay_read
         hirsel.ai/relay_transport@2/laws/a_full_socket_leaves_the_relay_read
@@ -244,6 +252,7 @@ jobs:
         hirsel.ai/relay_transport@2/laws/ungranted_peer_never_reaches_the_endpoint
         hirsel.ai/relay_transport@2/laws/wire_survives_loss_on_approved_paths
         hirsel.ai/relay_transport@2/laws/write_wait_is_shared_by_successive_writes
+        hirsel.ai/relay_transport@2/relay_transport/fuzz_routes_and_redialer_state_machine_oracle
         hirsel.ai/relay_transport@2/relay_transport/only_issued_addresses_route
         hirsel.ai/relay_transport@2/relay_transport/redials_follow_how_the_last_session_and_dial_ended
         hirsel.ai/relay_transport@2/relay_transport/reused_slots_never_route_stale_addresses
@@ -258,6 +267,8 @@ jobs:
         hirsel.ai/relay_wire@1/laws/endpoint_ids_on_the_wire
         hirsel.ai/relay_wire@1/laws/fixed_lengths_and_short_bodies
         hirsel.ai/relay_wire@1/laws/frame_type_refusals
+        hirsel.ai/relay_wire@1/laws/fuzz_relay_wire_adversarial_bytes_and_boundaries
+        hirsel.ai/relay_wire@1/laws/fuzz_relay_wire_differential_and_batch_oracle
         hirsel.ai/relay_wire@1/laws/hand_built_messages
         hirsel.ai/relay_wire@1/laws/mutations_decode_exactly_or_refuse
         hirsel.ai/relay_wire@1/laws/random_frames_round_trip
@@ -352,6 +363,8 @@ jobs:
         hirsel.ai/multipath@1/laws/cid_issued_multipath_and_slice_routing
         hirsel.ai/multipath@1/laws/control_frame_loss_ack_and_delayed_path_cids_blocked
         hirsel.ai/multipath@1/laws/frame_boundary_violations_and_unknown_handling
+        hirsel.ai/multipath@1/laws/fuzz_extension_frames_and_params_oracle
+        hirsel.ai/multipath@1/laws/fuzz_multipath_registry_state_machine_oracle
         hirsel.ai/multipath@1/laws/issue_max_path_id_and_reordered_delivery
         hirsel.ai/multipath@1/laws/literal_frame_vectors_and_truncations
         hirsel.ai/multipath@1/laws/max_size_bounds_and_packet_streaming
@@ -365,12 +378,13 @@ jobs:
         hirsel.ai/multipath@1/laws/rotation_loss_draining_retire_and_server_send_blocking
         hirsel.ai/multipath@1/laws/transport_parameter_vectors_and_errors
         hirsel.ai/path_keys@1/laws/bounds_limits_and_refusals
+        hirsel.ai/path_keys@1/laws/fuzz_path_keys_schedule_and_tamper_oracle
         hirsel.ai/path_keys@1/laws/reordered_packets_across_update
         hirsel.ai/path_keys@1/laws/same_numbers_on_simultaneous_paths
         hirsel.ai/path_keys@1/laws/second_update_before_answer_is_key_update_error
         hirsel.ai/path_keys@1/laws/stale_update_number_is_key_update_error
         hirsel.ai/path_keys@1/laws/vectors_and_path_zero_parity
-      floors: '{"bench --grant Clock --grant Random --grant Tasks --grant Net":15,"examples/peer":8,"examples/transfer --grant Random --grant Clock --grant Net":13,"iroh --grant Random --grant Clock --grant Net":23,"libs/blake3":12,"libs/exchange":10,"libs/nat_traversal":13,"libs/packet_relay/service --grant Fs --grant Tasks --grant Stdout":14,"libs/path_driver --grant Clock --grant Net":2,"libs/paths":26,"libs/relay --grant Clock --grant Tasks --grant Net":12,"libs/relay_transport --grant Random --grant Clock --grant Tasks --grant Net":22,"libs/relay_wire":19,"tests/direct --grant Clock --grant Random --grant Tasks --grant Net":10,"tests/network_lab --grant Clock --grant Random --grant Net":67,"tests/relay_ledger/udp --grant Fs --grant Clock --grant Random --grant Stdout --grant Net":1,"libs/multipath":16,"libs/path_keys":6}'
+      floors: '{"bench --grant Clock --grant Random --grant Tasks --grant Net":15,"examples/peer":9,"examples/transfer --grant Random --grant Clock --grant Net":14,"iroh --grant Random --grant Clock --grant Net":24,"libs/blake3":12,"libs/exchange":11,"libs/nat_traversal":14,"libs/packet_relay/service --grant Fs --grant Tasks --grant Stdout":14,"libs/path_driver --grant Clock --grant Net":2,"libs/paths":27,"libs/relay --grant Clock --grant Tasks --grant Net":14,"libs/relay_transport --grant Random --grant Clock --grant Tasks --grant Net":34,"libs/relay_wire":21,"tests/direct --grant Clock --grant Random --grant Tasks --grant Net":10,"tests/network_lab --grant Clock --grant Random --grant Net":67,"tests/relay_ledger/udp --grant Fs --grant Clock --grant Random --grant Stdout --grant Net":1,"libs/multipath":18,"libs/path_keys":7}'
       corpus: |-
         libs/blake3 --exact hirsel.ai/blake3@1/laws/official_hash_vectors
         libs/blake3 --exact hirsel.ai/blake3@1/laws/official_keyed_hash_vectors

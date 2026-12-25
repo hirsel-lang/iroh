@@ -286,7 +286,7 @@ pub fn seal(
     aad_at: u64,
     at: u64,
 ) -> Result[u64, PathKeysError] {
-    let i = index(k, path)?
+    let i = checked(k, path, number)?
     if k.sealed >= k.limits.confidentiality {
         return Error(Exhausted)
     }

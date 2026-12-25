@@ -92,7 +92,7 @@ pub fn accept(mut i: Incoming, at: u64, data: Bytes) -> Result[(), Fault] noallo
     i.chunks += 1
     // received never passes expected: a read that would is refused here.
     if n > i.expected - i.received {
-        let f = Overrun(expected: i.expected, received: i.received + n)
+        let f = Overrun(expected: i.expected, received: int.saturating_add(i.received, n))
         i.fault = Some(f)
         return Error(f)
     }
