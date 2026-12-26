@@ -743,3 +743,141 @@ fn direct_first_opens_known_relay_backup_and_remote_status_and_close_idle() -> R
     assert(paths.next_deadline(srv) == Some(3 * paths.SEC_NS + paths.DEFAULT_ACTOR_IDLE_TIMEOUT_NS))
     Ok(())
 }
+
+@test
+fn policy_closes_all_but_the_last_validated_path_on_each_client() -> Result[(), ()] {
+    let mut mgr = result.unwrap(paths.new(paths.default_config()))
+    let c = paths.conn_id(1)
+    let _ = result
+        .unwrap(paths.step(
+        mut mgr,
+        0,
+        ConnectionAdded(
+            conn: c,
+            side: Client,
+            mode: Multipath(max_paths: 4, nat_traversal: false),
+            initial_path: paths.relay_path("https://relay0.test"),
+            initial_rtt_ns: Some(20000000),
+            admission: Granted,
+        ),
+    ))
+    for i in 1u64 .. 3 {
+        let _ = result
+            .unwrap(paths.step(
+            mut mgr,
+            i,
+            PathValidated(
+                conn: c,
+                path_id: PathId(i),
+                path: paths.relay_path("https://relay\(i).test"),
+                rtt_ns: 20000000,
+            ),
+        ))
+    }
+    let direct = paths.ip_path(a4(1, 4000))
+    let _ = result
+        .unwrap(paths.step(
+        mut mgr,
+        3,
+        ConnectionAdded(
+            conn: paths.conn_id(2),
+            side: Server,
+            mode: FixedPath,
+            initial_path: clone(direct),
+            initial_rtt_ns: Some(10000000),
+            admission: Granted,
+        ),
+    ))
+    let mut policy = paths.default_policy()
+    policy.preference = DirectOnly
+    let actions = result.unwrap(paths.step(mut mgr, 4, PolicyUpdated(policy: policy)))
+    assert(paths.selected_path(mgr) == Some(clone(direct)))
+    assert(has_close_path(actions, c, PathId(0), PolicyDisallowed))
+    assert(has_close_path(actions, c, PathId(1), PolicyDisallowed))
+    assert(!has_close_path(actions, c, PathId(2), PolicyDisallowed))
+    let remaining = paths.open_paths(mgr, c)
+    assert(remaining[0].phase == Closing && remaining[1].phase == Closing)
+    assert(remaining[2].phase == Validated)
+    let closed = result.unwrap(paths.step(mut mgr, 5, ConnectionClosed(conn: c)))
+    for i in 0u64 .. 3 {
+        assert(
+            closed[i]
+                == EmitObservation(PathClosed(
+                    conn: c,
+                    path_id: PathId(i),
+                    path: paths.relay_path("https://relay\(i).test"),
+                    reason: LocalClosed,
+                    last_rtt_ns: 20000000,
+                    last_loss_ppm: 0,
+                )),
+        )
+    }
+    assert(paths.selected_path(mgr) == Some(direct))
+    Ok(())
+}
+
+@test
+fn candidate_order_and_throttle_preserve_distinct_sockets() -> Result[(), ()] {
+    for n in [4u64, 16u64, 64u64, 128u64, 129u64, 256u64] {
+        let mut cfg = paths.default_config()
+        cfg.limits.max_local_candidates = int.narrow(n)
+        cfg.limits.max_remote_nat_candidates = int.narrow(n)
+        let mut mgr = result.unwrap(paths.new(cfg))
+        let c = paths.conn_id(1)
+        let _ = result
+            .unwrap(paths.step(
+            mut mgr,
+            0,
+            ConnectionAdded(
+                conn: c,
+                side: Client,
+                mode: Multipath(max_paths: 4, nat_traversal: true),
+                initial_path: paths.relay_path("https://relay.test"),
+                initial_rtt_ns: Some(20000000),
+                admission: Granted,
+            ),
+        ))
+        let mut expected: List[Addr] = list.new()
+        let mut input: List[Addr] = list.new()
+        for i in 0u64 .. n {
+            let addr = if i % 2 == 0 {
+                a4(int.narrow(i / 2), 5000)
+            } else {
+                a6(int.narrow(i / 2), 5000)
+            }
+            list.push(mut expected, addr)
+            list.push(mut input, addr)
+            if i % 3 == 0 {
+                list.push(mut input, addr)
+            }
+        }
+        let _ = result.unwrap(paths.step(mut mgr, 1, LocalAddrsChanged(addrs: clone(input))))
+        assert(paths.local_addrs(mgr) == expected)
+        let _ = result
+            .unwrap(paths.step(
+            mut mgr,
+            2,
+            HolepunchResult(conn: c, outcome: Started(remote_addrs: take input)),
+        ))
+        let mut reversed: List[Addr] = list.new()
+        for i in 0u64 .. n {
+            list.push(mut reversed, expected[n - 1 - i])
+        }
+        let unchanged = result
+            .unwrap(paths.step(
+            mut mgr,
+            3,
+            RemoteNatCandidatesObserved(conn: c, addrs: clone(reversed)),
+        ))
+        assert(!has_holepunch(unchanged, c))
+        reversed[n - 1] = a4(0, 5256)
+        let changed = result
+            .unwrap(paths.step(
+            mut mgr,
+            4,
+            RemoteNatCandidatesObserved(conn: c, addrs: take reversed),
+        ))
+        assert(has_holepunch(changed, c))
+    }
+    Ok(())
+}

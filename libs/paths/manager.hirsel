@@ -402,19 +402,60 @@ fn addr_list_contains(xs: List[Addr], target: Addr) -> bool {
     false
 }
 
+const SMALL_ADDR_LIMIT: u64 = 128
+
 fn dedup_addrs(addrs: List[Addr]) -> List[Addr] {
     let mut out: List[Addr] = list.with_capacity(list.len(addrs))
+    if list.len(addrs) <= SMALL_ADDR_LIMIT {
+        let mut bits: Inline[u64, 4] = [0; 4]
+        for a in addrs {
+            let tail: u64 = match a.ip {
+                V4(_, _, _, d) => int.widen(d),
+                V6(_, _, _, _, _, _, _, h) => int.widen(h),
+            }
+            let key = tail + int.widen::[u16, u64](a.port)
+            let slot = (key >> 6) & 3
+            let bit = 1u64 << (key & 63)
+            if (bits[slot] & bit) == 0 || !addr_list_contains(out, a) {
+                bits[slot] |= bit
+                list.push(mut out, a)
+            }
+        }
+        return take out
+    }
+    let mut seen: Map[Addr, ()] = map.new()
+    map.reserve(mut seen, list.len(addrs))
     for a in addrs {
-        if !addr_list_contains(out, a) {
+        map.insert(mut seen, a, ())
+        if map.len(seen) > list.len(out) {
             list.push(mut out, a)
         }
     }
     take out
 }
 
-fn addrs_subset(sub: List[Addr], sup: List[Addr]) -> bool {
+fn addrs_subset(sub: View[List[Addr]], sup: View[List[Addr]]) -> bool {
+    if list.len(sub) > list.len(sup) {
+        return false
+    }
+    if sub == sup {
+        return true
+    }
+    if list.len(sub) <= SMALL_ADDR_LIMIT {
+        for a in sub {
+            if !addr_list_contains(sup, a) {
+                return false
+            }
+        }
+        return true
+    }
+    let mut known: Map[Addr, ()] = map.new()
+    map.reserve(mut known, list.len(sup))
+    for a in sup {
+        map.insert(mut known, a, ())
+    }
     for a in sub {
-        if !addr_list_contains(sup, a) {
+        if !map.contains(known, a) {
             return false
         }
     }
@@ -704,13 +745,13 @@ fn trigger_holepunching(mut m: PathManager, now_ns: u64, force: bool, mut action
         return
     }
     let conn_id = m.connections[cidx].id
-    let local_cands = clone(m.local_addrs)
-    let remote_cands = clone(m.connections[cidx].remote_nat_candidates)
-
     if !force {
-        if let Some(last) = m.last_holepunch {
-            let new_candidates = !addrs_subset(remote_cands, last.remote_candidates)
-                || !addrs_subset(local_cands, last.local_candidates)
+        if let Some(last) = view m.last_holepunch {
+            let new_candidates = !addrs_subset(
+                view m.connections[cidx].remote_nat_candidates,
+                view last.remote_candidates,
+            )
+                || !addrs_subset(view m.local_addrs, view last.local_candidates)
             if !new_candidates {
                 let next_hp = int.saturating_add(
                     last.when_ns,
@@ -886,11 +927,16 @@ fn apply_selected_path(mut m: PathManager, mut actions: List[Action]) {
         // Ensure selected path is open on granted client connections.
         maybe_open_path_on_conn(mut m, ci, clone(selected), mut actions)
 
-        // Count active validated IP paths so client keeps at least one IP path open.
+        let mut total_validated = 0u64
         let mut active_ip_count = 0u64
-        for p in m.connections[ci].paths {
-            if p.phase == Validated && is_ip(p.path.remote) {
-                active_ip_count += 1
+        if side == Client {
+            for p in m.connections[ci].paths {
+                if p.phase == Validated {
+                    total_validated += 1
+                    if is_ip(p.path.remote) {
+                        active_ip_count += 1
+                    }
+                }
             }
         }
 
@@ -900,17 +946,19 @@ fn apply_selected_path(mut m: PathManager, mut actions: List[Action]) {
                 continue
             }
             let pid = m.connections[ci].paths[pi].id
-            let p_path = clone(m.connections[ci].paths[pi].path)
-            let is_sel = p_path == selected
+            let path = view m.connections[ci].paths[pi].path
+            let is_sel = path == selected
             if is_sel {
                 selected_pid = Some(pid)
             }
-            let disallow_by_policy = !policy_allows_kind(m.config.policy, path_kind(p_path))
-            let total_validated = count_validated_paths(m.connections[ci])
-
-            if side == Client && disallow_by_policy && !is_sel && total_validated > 1 {
+            let is_ip_path = is_ip(path.remote)
+            if side == Client
+                && !is_sel
+                && total_validated > 1
+                && !policy_allows_kind(m.config.policy, path_kind(path)) {
                 m.connections[ci].paths[pi].phase = Closing
-                if is_ip(p_path.remote) && active_ip_count > 0 {
+                total_validated -= 1
+                if is_ip_path {
                     active_ip_count -= 1
                 }
                 list.push(
@@ -919,8 +967,9 @@ fn apply_selected_path(mut m: PathManager, mut actions: List[Action]) {
                 )
                 continue
             }
-            if side == Client && is_ip(p_path.remote) && !is_sel && active_ip_count > 1 {
+            if side == Client && is_ip_path && !is_sel && active_ip_count > 1 {
                 m.connections[ci].paths[pi].phase = Closing
+                total_validated -= 1
                 active_ip_count -= 1
                 list.push(
                     mut actions,
@@ -956,16 +1005,6 @@ fn apply_selected_path(mut m: PathManager, mut actions: List[Action]) {
             }
         }
     }
-}
-
-fn count_validated_paths(c: ConnEntry) -> u64 noalloc {
-    let mut n = 0u64
-    for p in c.paths {
-        if p.phase == Validated {
-            n += 1
-        }
-    }
-    n
 }
 
 fn handle_connection_added(
@@ -1098,27 +1137,26 @@ fn close_conn_at(
     reason: AbandonReason,
     mut actions: List[Action],
 ) {
-    let conn_id = m.connections[cidx].id
-    let closed_paths = clone(m.connections[cidx].paths)
-    let _ = list.remove(mut m.connections, cidx)
+    let ConnEntry(id: conn_id, paths: take closed_paths, ..) = list.remove(mut m.connections, cidx)
     m.stats.conns_closed += 1
 
-    for p in closed_paths {
-        bump_closed_stat(mut m.stats, p.path)
+    for take p in take closed_paths {
+        let LivePath(id, path: take path, metrics, ..) = take p
+        bump_closed_stat(mut m.stats, path)
+        if !any_conn_holds_remote(m, path.remote) {
+            let _ = candidate_mark_abandoned(mut m.candidates, path.remote, now_ns)
+        }
         list.push(
             mut actions,
             EmitObservation(PathClosed(
                 conn: conn_id,
-                path_id: p.id,
-                path: clone(p.path),
+                path_id: id,
+                path: take path,
                 reason: reason,
-                last_rtt_ns: p.metrics.rtt_ns,
-                last_loss_ppm: p.metrics.loss_rate_ppm,
+                last_rtt_ns: metrics.rtt_ns,
+                last_loss_ppm: metrics.loss_rate_ppm,
             )),
         )
-        if !any_conn_holds_remote(m, p.path.remote) {
-            let _ = candidate_mark_abandoned(mut m.candidates, p.path.remote, now_ns)
-        }
     }
 
     if list.len(m.connections) == 0 {
