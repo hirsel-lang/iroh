@@ -246,8 +246,10 @@ pub opaque type Transport {
     last_status: Option[u8],
     counts: Counts,
     pending: Option[Pending],
-    /// Datagrams bound for the relay while no session is up, oldest first.
+    /// Slots retain their buffers. Only held_len entries starting at held_head are live.
     held: List[Held],
+    held_head: u64,
+    held_len: u64,
     /// When the write of the posted relay frame times out.
     unsent: Option[u64],
     /// The latest relay Ping read while a frame was posted, to answer once it has gone.
@@ -307,6 +309,8 @@ pub fn attach(
         counts: counts(),
         pending: None,
         held: list.new(),
+        held_head: 0,
+        held_len: 0,
         unsent: None,
         owed: None,
         out: list.with_capacity(batch * mtu),
@@ -422,7 +426,7 @@ pkg fn committed(t: Transport) -> u64 {
 
 /// Datagrams reported as gone that wait for the next session.
 pkg fn held(t: Transport) -> u64 {
-    list.len(t.held)
+    t.held_len
 }
 
 /// Relay Pings answered.

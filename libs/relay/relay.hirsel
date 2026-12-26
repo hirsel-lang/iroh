@@ -11,8 +11,6 @@ const SIGNATURE_LEN: u64 = 64
 
 const MAX_MESSAGE: u64 = 1048576
 
-const HEX: String = "0123456789abcdef"
-
 const SERVER_CHALLENGE: u64 = 0
 
 const CLIENT_AUTH: u8 = 1
@@ -117,17 +115,21 @@ fn domain(raw: String) -> Result[String, Error] {
 }
 
 fn push_group(mut out: String, x: u16) {
+    let digits: Inline[
+        char,
+        16,
+    ] = ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']
     let v: u64 = int.widen(x)
-    let mut scale = 4096u64
-    let mut started = false
-    while scale > 0 {
-        let d = v / scale % 16
-        if d != 0 || started || scale == 1 {
-            string.push(mut out, string.slice(HEX, d, d + 1))
-            started = true
-        }
-        scale /= 16
+    if v >= 4096 {
+        string.push_char(mut out, digits[v >> 12])
     }
+    if v >= 256 {
+        string.push_char(mut out, digits[(v >> 8) & 15])
+    }
+    if v >= 16 {
+        string.push_char(mut out, digits[(v >> 4) & 15])
+    }
+    string.push_char(mut out, digits[v & 15])
 }
 
 // The WHATWG serialization: lowercase hex without leading zeros, the first longest
@@ -155,7 +157,8 @@ fn ip6(raw: String) -> Result[String, Error] {
             i += 1
         }
     }
-    let mut out = string.from("[")
+    let mut out = string.with_capacity(41)
+    string.push(mut out, "[")
     let mut k = 0u64
     while k < 8 {
         if k == run_at {
@@ -311,17 +314,22 @@ fn frame_type(m: Bytes) -> Result[(u64, u64), Error] noalloc {
 }
 
 // The body of a denial is a minimal LEB128 length and exactly that much UTF-8.
-fn denial(m: Bytes, at: u64) -> Error {
+fn denial(take message: Bytes, at: u64) -> Error {
+    let mut m = take message
     let n = list.len(m)
-    let mut body = std.cursor.new(list.slice(m, at, n))
-    let Ok(len) = std.cursor.uleb(mut body) else {
-        return Malformed(Some(SERVER_DENIES_AUTH))
+    let len = {
+        let mut body = std.cursor.new(list.slice(m, at, n))
+        let Ok(len) = std.cursor.uleb(mut body) else {
+            return Malformed(Some(SERVER_DENIES_AUTH))
+        }
+        if std.cursor.remaining(body) != len {
+            return Malformed(Some(SERVER_DENIES_AUTH))
+        }
+        len
     }
-    if std.cursor.remaining(body) != len {
-        return Malformed(Some(SERVER_DENIES_AUTH))
-    }
-    let i = n - len
-    match string.from_utf8(clone(list.slice(m, i, n))) {
+    list.copy_within(mut m, n - len, 0, len)
+    list.truncate(mut m, len)
+    match string.from_utf8(take m) {
         Ok(take reason) => AuthDenied(take reason),
         Error(_) => Malformed(Some(SERVER_DENIES_AUTH)),
     }
@@ -404,7 +412,7 @@ pub fn connect(
     let challenge = read_message(mut session, clock, random, deadline)?
     let (tag, at) = frame_type(challenge)?
     if tag == SERVER_DENIES_AUTH {
-        return Error(denial(challenge, at))
+        return Error(denial(take challenge, at))
     }
     if tag != SERVER_CHALLENGE {
         return Error(UnexpectedFrame(tag))
@@ -432,7 +440,7 @@ pub fn connect(
     let verdict = read_message(mut session, clock, random, deadline)?
     let (tag, at) = frame_type(verdict)?
     if tag == SERVER_DENIES_AUTH {
-        return Error(denial(verdict, at))
+        return Error(denial(take verdict, at))
     }
     if tag != SERVER_CONFIRMS_AUTH {
         return Error(UnexpectedFrame(tag))

@@ -66,8 +66,14 @@ pub fn cid_key_from_slice(input: Bytes, at: u64, len: u64) -> Result[CidKey, Wir
         return Error(InvalidValue)
     }
     let mut octets: Inline[u8, 20] = [0; 20]
-    for i in 0u64 .. len {
-        octets[i] = input[at + i]
+    let mut i = 0u64
+    while len - i >= 8 {
+        let word: u64 = list.word_le(input, at + i)
+        inline.set_word_le(mut octets, i, word)
+        i += 8
+    }
+    for j in i .. len {
+        octets[j] = input[at + j]
     }
     Ok(CidKey(len: int.narrow(len), octets: octets))
 }
@@ -83,9 +89,7 @@ pub fn cid_key_to_bytes(k: CidKey) -> Result[Bytes, WireError] {
     }
     let mut out: Bytes = list.new()
     reserve_bytes(mut out, n)?
-    for i in 0u64 .. n {
-        list.push(mut out, k.octets[i])
-    }
+    list.append(mut out, list.slice(inline.as_list(k.octets), 0, n))
     Ok(take out)
 }
 
@@ -93,8 +97,16 @@ pub fn cid_key_equals_slice(k: CidKey, input: Bytes, at: u64, len: u64) -> bool 
     if int.widen(k.len) != len || at > list.len(input) || len > list.len(input) - at {
         return false
     }
-    for i in 0u64 .. len {
-        if k.octets[i] != input[at + i] {
+    let mut i = 0u64
+    while len - i >= 8 {
+        let word: u64 = inline.word_le(k.octets, i)
+        if word != list.word_le(input, at + i) {
+            return false
+        }
+        i += 8
+    }
+    for j in i .. len {
+        if k.octets[j] != input[at + j] {
             return false
         }
     }
@@ -105,11 +117,9 @@ pub fn reset_token_from_slice(input: Bytes, at: u64) -> Result[ResetToken, WireE
     if at > list.len(input) || RESET_TOKEN_LEN > list.len(input) - at {
         return Error(Bounds)
     }
-    let mut octets: Inline[u8, 16] = [0; 16]
-    for i in 0u64 .. RESET_TOKEN_LEN {
-        octets[i] = input[at + i]
-    }
-    Ok(ResetToken(octets: octets))
+    Ok(ResetToken(
+        octets: option.unwrap(inline.from_bytes(list.slice(input, at, at + RESET_TOKEN_LEN))),
+    ))
 }
 
 pub fn reset_token_from_bytes(tok: Bytes) -> Result[ResetToken, WireError] noalloc {
@@ -122,9 +132,7 @@ pub fn reset_token_from_bytes(tok: Bytes) -> Result[ResetToken, WireError] noall
 pub fn reset_token_to_bytes(tok: ResetToken) -> Result[Bytes, WireError] {
     let mut out: Bytes = list.new()
     reserve_bytes(mut out, RESET_TOKEN_LEN)?
-    for i in 0u64 .. RESET_TOKEN_LEN {
-        list.push(mut out, tok.octets[i])
-    }
+    list.append(mut out, inline.as_list(tok.octets))
     Ok(take out)
 }
 

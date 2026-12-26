@@ -419,11 +419,31 @@ fn relayed_out(
 
 /// Hold `t.out[at ..]` for the next session, in place of the oldest when too many wait.
 fn keep(mut t: Transport, now: u64, to: Addr, at: u64, len: u64, ecn: u8) {
-    if list.len(t.held) == HOLD_MOST {
-        let _ = list.remove(mut t.held, 0)
+    if t.held_len == HOLD_MOST {
+        advance_held(mut t)
         t.counts.relay_down += 1
     }
-    list.push(mut t.held, Held(to, ecn, since: now, data: clone(list.slice(t.out, at, at + len))))
+    let slot = (t.held_head + t.held_len) % HOLD_MOST
+    let data = list.slice(t.out, at, at + len)
+    if slot == list.len(t.held) {
+        list.push(mut t.held, Held(to, ecn, since: now, data: clone(data)))
+    } else {
+        t.held[slot].to = to
+        t.held[slot].ecn = ecn
+        t.held[slot].since = now
+        list.clear(mut t.held[slot].data)
+        list.append(mut t.held[slot].data, data)
+    }
+    t.held_len += 1
+}
+
+fn advance_held(mut t: Transport) noalloc {
+    t.held_len -= 1
+    t.held_head = if t.held_len == 0 {
+        0
+    } else {
+        (t.held_head + 1) % HOLD_MOST
+    }
 }
 
 /// Answer the Ping read while a frame was posted. Drop what was held too long, then send the
@@ -434,19 +454,23 @@ fn release(mut t: Transport, clock: Clock, mut wait: u64) -> Result[(), Error] w
             answer(mut t, clock, data, mut wait)
         }
     }
-    if list.len(t.held) == 0 {
+    if t.held_len == 0 {
         return Ok(())
     }
     let now = host.mono_ns(clock)
-    while list.len(t.held) > 0 && now - t.held[0].since > HOLD_NS {
-        let _ = list.remove(mut t.held, 0)
+    while t.held_len > 0 && now - t.held[t.held_head].since > HOLD_NS {
+        advance_held(mut t)
         t.counts.relay_down += 1
     }
-    while list.len(t.held) > 0 && is_up(t) && option.is_none(t.unsent) {
-        let h = list.remove(mut t.held, 0)
+    while t.held_len > 0 && is_up(t) && option.is_none(t.unsent) {
+        let slot = t.held_head
+        let to = t.held[slot].to
+        let ecn = t.held[slot].ecn
         list.clear(mut t.out)
-        list.append(mut t.out, h.data)
-        let _ = relayed_out(mut t, clock, h.to, 0, list.len(h.data), h.ecn, mut wait)?
+        list.append(mut t.out, t.held[slot].data)
+        let len = list.len(t.out)
+        advance_held(mut t)
+        let _ = relayed_out(mut t, clock, to, 0, len, ecn, mut wait)?
     }
     let _ = close_message(mut t, clock, mut wait)
     Ok(())

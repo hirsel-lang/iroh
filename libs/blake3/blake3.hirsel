@@ -288,8 +288,14 @@ pub fn add_slice(mut h: Hasher, input: Bytes, lo: u64, hi: u64) noalloc {
         } else {
             room
         }
-        for i in 0u64 .. take_len {
-            h.buf[used + i] = b[at + i]
+        let mut i = 0u64
+        while take_len - i >= 8 {
+            let word: u64 = list.word_le(b, at + i)
+            inline.set_word_le(mut h.buf, used + i, word)
+            i += 8
+        }
+        for j in i .. take_len {
+            h.buf[used + j] = b[at + j]
         }
         h.buf_len = int.truncate(used + take_len)
         at += take_len
@@ -324,9 +330,7 @@ pub fn add_byte(mut h: Hasher, x: u8) noalloc {
 fn root_output(h: Hasher) -> RootOutput noalloc {
     let mut block: Inline[u8, 64] = ZERO_BLOCK
     let used: u64 = int.widen(h.buf_len)
-    for i in 0u64 .. used {
-        block[i] = h.buf[i]
-    }
+    inline.copy_from_slice(mut block, 0, h.buf, used)
     let start_flag: u8 = if h.blocks_compressed == 0 {
         FLAG_CHUNK_START
     } else {
@@ -447,8 +451,14 @@ pub fn fill_xof(mut r: OutputReader, mut out: Bytes, at: u64, len: u64) -> bool 
         } else {
             avail
         }
-        for i in 0u64 .. take_len {
-            out[at + written + i] = r.cached_block[offset + i]
+        let mut i = 0u64
+        while take_len - i >= 8 {
+            let word: u64 = inline.word_le(r.cached_block, offset + i)
+            list.set_word_le(mut out, at + written + i, word)
+            i += 8
+        }
+        for j in i .. take_len {
+            out[at + written + j] = r.cached_block[offset + j]
         }
         written += take_len
         r.position += take_len
