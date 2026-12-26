@@ -344,21 +344,21 @@ fn fuzz_handshake_frame_and_denial_decoder() -> Result[(), ()] {
             fail("valid denial tag must decode")
         }
         assert(tag == SERVER_DENIES_AUTH && at == w)
-        match denial(wire, at) {
+        let mut extra = clone(wire)
+        match denial(take wire, at) {
             AuthDenied(got) => assert(got == expected),
             _ => fail("valid denial must decode to AuthDenied"),
         }
 
-        if list.len(wire) > at + 1 {
-            let trunc = list.slice(wire, 0, list.len(wire) - 1)
-            match denial(trunc, at) {
+        if list.len(extra) > at + 1 {
+            let trunc = list.slice(extra, 0, list.len(extra) - 1)
+            match denial(clone(trunc), at) {
                 Malformed(Some(t)) => assert(t == SERVER_DENIES_AUTH),
                 _ => fail("truncated denial must fail as Malformed"),
             }
         }
-        let mut extra = clone(wire)
         list.push(mut extra, b'!')
-        match denial(extra, at) {
+        match denial(take extra, at) {
             Malformed(Some(t)) => assert(t == SERVER_DENIES_AUTH),
             _ => fail("denial with trailing byte must fail as Malformed"),
         }
@@ -384,7 +384,7 @@ fn fuzz_handshake_frame_and_denial_decoder() -> Result[(), ()] {
             fail("tag 3 must parse")
         }
         assert(tag == SERVER_DENIES_AUTH)
-        match denial(bad, at) {
+        match denial(clone(bad), at) {
             Malformed(Some(t)) => assert(t == SERVER_DENIES_AUTH),
             _ => fail("adversarial denial must fail as Malformed"),
         }
@@ -414,10 +414,10 @@ fn fuzz_handshake_frame_and_denial_decoder() -> Result[(), ()] {
             list.push(mut buf, int.truncate(prng_next(mut st)))
         }
         let _ = frame_type(buf)
-        let _ = denial(buf, 0)
+        let _ = denial(clone(buf), 0)
         if n > 0 {
             let at = prng_next(mut st) % n
-            let _ = denial(buf, at)
+            let _ = denial(take buf, at)
         }
     }
     Ok(())
