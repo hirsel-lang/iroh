@@ -174,7 +174,29 @@ fn streaming_add_byte_matches_oneshot_across_boundaries() -> Result[(), ()] {
 
 @test
 fn streaming_chunked_slices_and_empty_writes_match_oneshot() -> Result[(), ()] {
-    let steps: List[u64] = [1, 3, 7, 13, 31, 63, 64, 65, 127, 251, 511, 1023, 1024, 1025, 2053]
+    let steps: List[
+        u64,
+    ] = [
+        1,
+        3,
+        7,
+        13,
+        31,
+        63,
+        64,
+        65,
+        127,
+        251,
+        511,
+        1023,
+        1024,
+        1025,
+        2053,
+        8192,
+        8193,
+        9635,
+        16385,
+    ]
     let lengths: List[u64] = [0, 64, 65, 1023, 1024, 1025, 4097, 8193, 31744]
     let key = official_key()
     let ctx = string.as_bytes(OFFICIAL_CONTEXT)

@@ -217,6 +217,15 @@ pub fn add_slice(mut h: Hasher, input: Bytes, lo: u64, hi: u64) noalloc {
 
         let rem = n - at
 
+        if h.blocks_compressed == 0
+            && h.buf_len == 0
+            && rem > 8 * CHUNK_LEN
+            && (h.chunk_counter & 0xffffffff) <= 0xfffffff8 {
+            packed_chunks(mut h, b, at)
+            at += 8 * CHUNK_LEN
+            continue
+        }
+
         if h.blocks_compressed == 0 && h.buf_len == 0 && rem > CHUNK_LEN {
             let mut cv = h.key_words
             let counter = h.chunk_counter

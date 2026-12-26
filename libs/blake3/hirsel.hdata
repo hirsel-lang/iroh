@@ -6,6 +6,7 @@ pkg_v1.Package(
     topics: Some(["blake3", "crypto", "hash", "kdf", "xof"]),
     charge: ChargeV1,
     sources: [
+        ("packed.hirsel", "blake3"),
         ("compress.hirsel", "blake3"),
         ("blake3.hirsel", "blake3"),
     ],

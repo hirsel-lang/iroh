@@ -1,0 +1,186 @@
+fn gather(b: Bytes, at: u64) -> Simd[u32, 8] noalloc {
+    simd
+        .from([
+        list.word_le(b, at),
+        list.word_le(b, at + 1024),
+        list.word_le(b, at + 2048),
+        list.word_le(b, at + 3072),
+        list.word_le(b, at + 4096),
+        list.word_le(b, at + 5120),
+        list.word_le(b, at + 6144),
+        list.word_le(b, at + 7168),
+    ])
+}
+
+fn packed_g(
+    mut a: Simd[u32, 8],
+    mut b: Simd[u32, 8],
+    mut c: Simd[u32, 8],
+    mut d: Simd[u32, 8],
+    x: Simd[u32, 8],
+    y: Simd[u32, 8],
+) noalloc {
+    a = simd.wrapping_add(simd.wrapping_add(a, b), x)
+    d = d ^ a
+    d = (d >> 16) | (d << 16)
+    c = simd.wrapping_add(c, d)
+    b = b ^ c
+    b = (b >> 12) | (b << 20)
+    a = simd.wrapping_add(simd.wrapping_add(a, b), y)
+    d = d ^ a
+    d = (d >> 8) | (d << 24)
+    c = simd.wrapping_add(c, d)
+    b = b ^ c
+    b = (b >> 7) | (b << 25)
+}
+
+fn packed_chunks(mut h: Hasher, input: Bytes, base: u64) noalloc {
+    let counter = h.chunk_counter
+    let mut v0: Simd[u32, 8] = simd.splat(h.key_words[0])
+    let mut v1: Simd[u32, 8] = simd.splat(h.key_words[1])
+    let mut v2: Simd[u32, 8] = simd.splat(h.key_words[2])
+    let mut v3: Simd[u32, 8] = simd.splat(h.key_words[3])
+    let mut v4: Simd[u32, 8] = simd.splat(h.key_words[4])
+    let mut v5: Simd[u32, 8] = simd.splat(h.key_words[5])
+    let mut v6: Simd[u32, 8] = simd.splat(h.key_words[6])
+    let mut v7: Simd[u32, 8] = simd.splat(h.key_words[7])
+    let offsets: Simd[u32, 8] = simd.from([0, 1, 2, 3, 4, 5, 6, 7])
+    let low: Simd[u32, 8] = simd.splat(int.truncate(counter))
+    let counter0 = simd.wrapping_add(low, offsets)
+    let counter1: Simd[u32, 8] = simd.splat(int.truncate(counter >> 32))
+    for block in 0u64 .. 16 {
+        let at = base + block * 64
+        let mut flags: u32 = int.widen(h.flags)
+        if block == 0 {
+            flags |= int.widen(FLAG_CHUNK_START)
+        }
+        if block == 15 {
+            flags |= int.widen(FLAG_CHUNK_END)
+        }
+        let mut v8: Simd[u32, 8] = simd.splat(IV0)
+        let mut v9: Simd[u32, 8] = simd.splat(IV1)
+        let mut v10: Simd[u32, 8] = simd.splat(IV2)
+        let mut v11: Simd[u32, 8] = simd.splat(IV3)
+        let mut v12: Simd[u32, 8] = counter0
+        let mut v13: Simd[u32, 8] = counter1
+        let mut v14: Simd[u32, 8] = simd.splat(64)
+        let mut v15: Simd[u32, 8] = simd.splat(flags)
+        let m0 = gather(input, at)
+        let m1 = gather(input, at + 4)
+        let m2 = gather(input, at + 8)
+        let m3 = gather(input, at + 12)
+        let m4 = gather(input, at + 16)
+        let m5 = gather(input, at + 20)
+        let m6 = gather(input, at + 24)
+        let m7 = gather(input, at + 28)
+        let m8 = gather(input, at + 32)
+        let m9 = gather(input, at + 36)
+        let m10 = gather(input, at + 40)
+        let m11 = gather(input, at + 44)
+        let m12 = gather(input, at + 48)
+        let m13 = gather(input, at + 52)
+        let m14 = gather(input, at + 56)
+        let m15 = gather(input, at + 60)
+
+        packed_g(mut v0, mut v4, mut v8, mut v12, m0, m1)
+        packed_g(mut v1, mut v5, mut v9, mut v13, m2, m3)
+        packed_g(mut v2, mut v6, mut v10, mut v14, m4, m5)
+        packed_g(mut v3, mut v7, mut v11, mut v15, m6, m7)
+
+        packed_g(mut v0, mut v5, mut v10, mut v15, m8, m9)
+        packed_g(mut v1, mut v6, mut v11, mut v12, m10, m11)
+        packed_g(mut v2, mut v7, mut v8, mut v13, m12, m13)
+        packed_g(mut v3, mut v4, mut v9, mut v14, m14, m15)
+
+        packed_g(mut v0, mut v4, mut v8, mut v12, m2, m6)
+        packed_g(mut v1, mut v5, mut v9, mut v13, m3, m10)
+        packed_g(mut v2, mut v6, mut v10, mut v14, m7, m0)
+        packed_g(mut v3, mut v7, mut v11, mut v15, m4, m13)
+
+        packed_g(mut v0, mut v5, mut v10, mut v15, m1, m11)
+        packed_g(mut v1, mut v6, mut v11, mut v12, m12, m5)
+        packed_g(mut v2, mut v7, mut v8, mut v13, m9, m14)
+        packed_g(mut v3, mut v4, mut v9, mut v14, m15, m8)
+
+        packed_g(mut v0, mut v4, mut v8, mut v12, m3, m4)
+        packed_g(mut v1, mut v5, mut v9, mut v13, m10, m12)
+        packed_g(mut v2, mut v6, mut v10, mut v14, m13, m2)
+        packed_g(mut v3, mut v7, mut v11, mut v15, m7, m14)
+
+        packed_g(mut v0, mut v5, mut v10, mut v15, m6, m5)
+        packed_g(mut v1, mut v6, mut v11, mut v12, m9, m0)
+        packed_g(mut v2, mut v7, mut v8, mut v13, m11, m15)
+        packed_g(mut v3, mut v4, mut v9, mut v14, m8, m1)
+
+        packed_g(mut v0, mut v4, mut v8, mut v12, m10, m7)
+        packed_g(mut v1, mut v5, mut v9, mut v13, m12, m9)
+        packed_g(mut v2, mut v6, mut v10, mut v14, m14, m3)
+        packed_g(mut v3, mut v7, mut v11, mut v15, m13, m15)
+
+        packed_g(mut v0, mut v5, mut v10, mut v15, m4, m0)
+        packed_g(mut v1, mut v6, mut v11, mut v12, m11, m2)
+        packed_g(mut v2, mut v7, mut v8, mut v13, m5, m8)
+        packed_g(mut v3, mut v4, mut v9, mut v14, m1, m6)
+
+        packed_g(mut v0, mut v4, mut v8, mut v12, m12, m13)
+        packed_g(mut v1, mut v5, mut v9, mut v13, m9, m11)
+        packed_g(mut v2, mut v6, mut v10, mut v14, m15, m10)
+        packed_g(mut v3, mut v7, mut v11, mut v15, m14, m8)
+
+        packed_g(mut v0, mut v5, mut v10, mut v15, m7, m2)
+        packed_g(mut v1, mut v6, mut v11, mut v12, m5, m3)
+        packed_g(mut v2, mut v7, mut v8, mut v13, m0, m1)
+        packed_g(mut v3, mut v4, mut v9, mut v14, m6, m4)
+
+        packed_g(mut v0, mut v4, mut v8, mut v12, m9, m14)
+        packed_g(mut v1, mut v5, mut v9, mut v13, m11, m5)
+        packed_g(mut v2, mut v6, mut v10, mut v14, m8, m12)
+        packed_g(mut v3, mut v7, mut v11, mut v15, m15, m1)
+
+        packed_g(mut v0, mut v5, mut v10, mut v15, m13, m3)
+        packed_g(mut v1, mut v6, mut v11, mut v12, m0, m10)
+        packed_g(mut v2, mut v7, mut v8, mut v13, m2, m6)
+        packed_g(mut v3, mut v4, mut v9, mut v14, m4, m7)
+
+        packed_g(mut v0, mut v4, mut v8, mut v12, m11, m15)
+        packed_g(mut v1, mut v5, mut v9, mut v13, m5, m0)
+        packed_g(mut v2, mut v6, mut v10, mut v14, m1, m9)
+        packed_g(mut v3, mut v7, mut v11, mut v15, m8, m6)
+
+        packed_g(mut v0, mut v5, mut v10, mut v15, m14, m10)
+        packed_g(mut v1, mut v6, mut v11, mut v12, m2, m12)
+        packed_g(mut v2, mut v7, mut v8, mut v13, m3, m4)
+        packed_g(mut v3, mut v4, mut v9, mut v14, m7, m13)
+        v0 = v0 ^ v8
+        v1 = v1 ^ v9
+        v2 = v2 ^ v10
+        v3 = v3 ^ v11
+        v4 = v4 ^ v12
+        v5 = v5 ^ v13
+        v6 = v6 ^ v14
+        v7 = v7 ^ v15
+    }
+    let mut words: Inline[u32, 64] = [0; 64]
+    inline.set_lanes(mut words, 0, v0)
+    inline.set_lanes(mut words, 8, v1)
+    inline.set_lanes(mut words, 16, v2)
+    inline.set_lanes(mut words, 24, v3)
+    inline.set_lanes(mut words, 32, v4)
+    inline.set_lanes(mut words, 40, v5)
+    inline.set_lanes(mut words, 48, v6)
+    inline.set_lanes(mut words, 56, v7)
+    for lane in 0u64 .. 8 {
+        let cv = [
+            words[lane],
+            words[lane + 8],
+            words[lane + 16],
+            words[lane + 24],
+            words[lane + 32],
+            words[lane + 40],
+            words[lane + 48],
+            words[lane + 56],
+        ]
+        add_chunk_cv(mut h, cv, counter + lane + 1)
+    }
+    h.chunk_counter += 8
+}
