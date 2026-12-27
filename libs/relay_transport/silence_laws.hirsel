@@ -108,7 +108,26 @@ fn silence(n: Net, c: Clock, r: Random, tasks: Tasks, quiet: Quiet) waits {
             Error(Relay(Unanswered)) => {
                 fault_at = host.mono_ns(c)
             },
-            Error(_) => fail("a combined drive failed other than by a missing answer"),
+            Error(
+                relay_transport.Iroh(..)
+                    | relay_transport.Net(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Relay(
+                        relay_transport.Socket(..)
+                            | relay_transport.PeerClosed(..)
+                            | relay_transport.Displaced
+                            | relay_transport.Unanswered
+                            | relay_transport.Malformed(..)
+                            | relay_transport.TextMessage
+                            | relay_transport.Detached,
+                    )
+                    | relay_transport.Wire(..),
+            ) => fail("a combined drive failed other than by a missing answer"),
         }
         drive(mut b, c)
         sender(mut a, mut to_b, mut to_d)

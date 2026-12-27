@@ -230,7 +230,7 @@ fn sim_both_firewalls_holepunch_with_challenge_on_response() -> Result[(), ()] {
     ))
     match ro_out {
         ReachOutHandled(o) => assert(o.round_started && o.queued),
-        _ => fail("expected ReachOutHandled"),
+        nat_traversal.NoChange | nat_traversal.Emitted(..) => fail("expected ReachOutHandled"),
     }
 
     // Both emit probes. Client probe punches client FW (blocked by server FW);
@@ -612,7 +612,7 @@ fn sim_lossy_retries_revalidation_and_temporary_open_backpressure() -> Result[()
         .unwrap(nat_traversal.handle_frame(mut server, t_r2, multipath.OneRtt, ro2, true))
     match s_r2 {
         ReachOutHandled(o) => assert(o.round_started && o.queued),
-        _ => fail("expected server round 2 start"),
+        nat_traversal.NoChange | nat_traversal.Emitted(..) => fail("expected server round 2 start"),
     }
     assert(nat_traversal.current_round(server) == 2)
 

@@ -105,7 +105,12 @@ pub fn decode_relay(
             }
             Ok(RelayStatus(status_of(msg[body])))
         },
-        other => Error(InvalidFrameType(other)),
+        relay_wire.ServerChallenge
+            | relay_wire.ClientAuth
+            | relay_wire.ServerConfirmsAuth
+            | relay_wire.ServerDeniesAuth
+            | relay_wire.ClientToRelayDatagram
+            | relay_wire.ClientToRelayDatagramBatch => Error(InvalidFrameType(t)),
     }
 }
 
@@ -126,7 +131,16 @@ pub fn decode_client(msg: Bytes, mut ids: IdCache) -> Result[ClientMsg, WireErro
         },
         Ping => Ok(Ping(fixed8(msg, body)?)),
         Pong => Ok(Pong(fixed8(msg, body)?)),
-        other => Error(InvalidFrameType(other)),
+        relay_wire.ServerChallenge
+            | relay_wire.ClientAuth
+            | relay_wire.ServerConfirmsAuth
+            | relay_wire.ServerDeniesAuth
+            | relay_wire.RelayToClientDatagram
+            | relay_wire.RelayToClientDatagramBatch
+            | relay_wire.EndpointGone
+            | relay_wire.Health
+            | relay_wire.Restarting
+            | relay_wire.Status => Error(InvalidFrameType(t)),
     }
 }
 

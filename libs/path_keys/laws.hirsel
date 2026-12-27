@@ -82,9 +82,9 @@ fn name(e: path_keys.PathKeysError) -> String {
         Integrity => "Integrity",
         Protection => "Protection",
         Schedule(Issued) => "Schedule(Issued)",
-        Schedule(_) => "Schedule",
+        Schedule(Denied | Invalid | Spent | Capacity(..)) => "Schedule",
         Packet(Reused) => "Packet(Reused)",
-        Packet(_) => "Packet",
+        Packet(Range | TooLong | Tampered | Capacity(..)) => "Packet",
         Capacity(_) => "Capacity",
     }
 }
@@ -431,7 +431,21 @@ fn stale_update_number_is_key_update_error() {
                 fail("a refused in-place open left plaintext")
             }
         },
-        _ => fail("an in-place stale update was not KEY_UPDATE_ERROR"),
+        Ok(..)
+            | Error(
+                path_keys.Paths
+                    | path_keys.Unknown
+                    | path_keys.Present
+                    | path_keys.Range
+                    | path_keys.Blocked
+                    | path_keys.Exhausted
+                    | path_keys.KeyUpdate
+                    | path_keys.Integrity
+                    | path_keys.Protection
+                    | path_keys.Schedule(..)
+                    | path_keys.Packet(..)
+                    | path_keys.Capacity(..),
+            ) => fail("an in-place stale update was not KEY_UPDATE_ERROR"),
     }
     if path_keys.counts(server).answered != 0 || path_keys.send_phase(server) {
         fail("a refused update moved the send key")
@@ -508,19 +522,61 @@ fn bounds_limits_and_refusals() {
     let mut probe = plain(b"p")
     match path_keys.seal(mut client, 7, 0, mut probe, 0, HEADER_LEN) {
         Error(Unknown) => (),
-        _ => fail("an unknown path sealed"),
+        Ok(..)
+            | Error(
+                path_keys.Paths
+                    | path_keys.Unknown
+                    | path_keys.Present
+                    | path_keys.Range
+                    | path_keys.Blocked
+                    | path_keys.Exhausted
+                    | path_keys.KeyUpdate
+                    | path_keys.Integrity
+                    | path_keys.Protection
+                    | path_keys.Schedule(..)
+                    | path_keys.Packet(..)
+                    | path_keys.Capacity(..),
+            ) => fail("an unknown path sealed"),
     }
     let zero = result.unwrap(secret.seal(server_secret(), "traffic_import(send)"))
     let zero_schedule = result.unwrap(schedule.import_traffic(SUITE, take zero))
     match path_keys.new(take zero_schedule, 0) {
         Error(Range) => (),
-        _ => fail("a zero path bound was taken"),
+        Ok(..)
+            | Error(
+                path_keys.Paths
+                    | path_keys.Unknown
+                    | path_keys.Present
+                    | path_keys.Range
+                    | path_keys.Blocked
+                    | path_keys.Exhausted
+                    | path_keys.KeyUpdate
+                    | path_keys.Integrity
+                    | path_keys.Protection
+                    | path_keys.Schedule(..)
+                    | path_keys.Packet(..)
+                    | path_keys.Capacity(..),
+            ) => fail("a zero path bound was taken"),
     }
     let one_way = result.unwrap(secret.seal(server_secret(), "traffic_import(send)"))
     let one_way_schedule = result.unwrap(schedule.import_traffic(SUITE, take one_way))
     match path_keys.new(take one_way_schedule, 2) {
         Error(Schedule(Invalid)) => (),
-        _ => fail("a send-only schedule was taken for both directions"),
+        Ok(..)
+            | Error(
+                path_keys.Paths
+                    | path_keys.Unknown
+                    | path_keys.Present
+                    | path_keys.Range
+                    | path_keys.Blocked
+                    | path_keys.Exhausted
+                    | path_keys.KeyUpdate
+                    | path_keys.Integrity
+                    | path_keys.Protection
+                    | path_keys.Schedule(Denied | Invalid | Issued | Spent | Capacity(..))
+                    | path_keys.Packet(..)
+                    | path_keys.Capacity(..),
+            ) => fail("a send-only schedule was taken for both directions"),
     }
 
     let ceiling = path_keys.limits(client)
@@ -551,7 +607,21 @@ fn bounds_limits_and_refusals() {
     let mut again = plain(b"r")
     match path_keys.seal(mut client, 1, 5, mut again, 0, HEADER_LEN) {
         Error(Schedule(Issued)) => (),
-        _ => fail("a path ID was issued twice under one key"),
+        Ok(..)
+            | Error(
+                path_keys.Paths
+                    | path_keys.Unknown
+                    | path_keys.Present
+                    | path_keys.Range
+                    | path_keys.Blocked
+                    | path_keys.Exhausted
+                    | path_keys.KeyUpdate
+                    | path_keys.Integrity
+                    | path_keys.Protection
+                    | path_keys.Schedule(Denied | Invalid | Issued | Spent | Capacity(..))
+                    | path_keys.Packet(..)
+                    | path_keys.Capacity(..),
+            ) => fail("a path ID was issued twice under one key"),
     }
     result.unwrap(path_keys.close_path(mut client, 1))
 
@@ -567,14 +637,42 @@ fn bounds_limits_and_refusals() {
     let mut reused = plain(b"t")
     match path_keys.seal(mut client, 0, 0, mut reused, 0, HEADER_LEN) {
         Error(Packet(Reused)) => (),
-        _ => fail("a path number was sealed twice across an update"),
+        Ok(..)
+            | Error(
+                path_keys.Paths
+                    | path_keys.Unknown
+                    | path_keys.Present
+                    | path_keys.Range
+                    | path_keys.Blocked
+                    | path_keys.Exhausted
+                    | path_keys.KeyUpdate
+                    | path_keys.Integrity
+                    | path_keys.Protection
+                    | path_keys.Schedule(..)
+                    | path_keys.Packet(Reused | Range | TooLong | Tampered | Capacity(..))
+                    | path_keys.Capacity(..),
+            ) => fail("a path number was sealed twice across an update"),
     }
     for n in 1u64 .. 5 {
         let _ = sealed(mut client, 0, n, clone(b"u"))
     }
     match path_keys.maintain(mut client) {
         Error(Exhausted) => (),
-        _ => fail("the confidentiality limit did not stop the connection"),
+        Ok(..)
+            | Error(
+                path_keys.Paths
+                    | path_keys.Unknown
+                    | path_keys.Present
+                    | path_keys.Range
+                    | path_keys.Blocked
+                    | path_keys.Exhausted
+                    | path_keys.KeyUpdate
+                    | path_keys.Integrity
+                    | path_keys.Protection
+                    | path_keys.Schedule(..)
+                    | path_keys.Packet(..)
+                    | path_keys.Capacity(..),
+            ) => fail("the confidentiality limit did not stop the connection"),
     }
     let mut over = plain(b"v")
     let before = clone(over)

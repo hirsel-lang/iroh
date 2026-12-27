@@ -206,7 +206,8 @@ fn fuzz_relay_wire_differential_and_batch_oracle() -> Result[(), ()] {
                                 assert(split == direct)
                             }
                         },
-                        _ => fail("expected client datagrams"),
+                        relay_wire.Ping(..)
+                            | relay_wire.Pong(..) => fail("expected client datagrams"),
                     }
                 } else {
                     ok(relay_wire.put_relay_datagrams(mut wire, key, batch, contents))
@@ -223,7 +224,12 @@ fn fuzz_relay_wire_differential_and_batch_oracle() -> Result[(), ()] {
                                 assert(split == direct)
                             }
                         },
-                        _ => fail("expected relay datagrams"),
+                        relay_wire.EndpointGone(..)
+                            | relay_wire.Ping(..)
+                            | relay_wire.Pong(..)
+                            | relay_wire.Health(..)
+                            | relay_wire.Restarting(..)
+                            | relay_wire.RelayStatus(..) => fail("expected relay datagrams"),
                     }
                 }
 
@@ -338,7 +344,8 @@ fn fuzz_relay_wire_differential_and_batch_oracle() -> Result[(), ()] {
                             assert(datagrams(out, b) == expected)
                             assert(collect_datagrams_by_splits(out, b, mut st) == expected)
                         },
-                        _ => fail("packed client batch must decode"),
+                        relay_wire.Ping(..)
+                            | relay_wire.Pong(..) => fail("packed client batch must decode"),
                     }
                 }
             }

@@ -203,7 +203,7 @@ pub fn negotiate(
                 initial_max_path_id: initial_max,
             ))
         },
-        _ => None,
+        (None | Some(..), None | Some(..)) => None,
     }
     let nat_traversal = if multipath != None {
         match (
@@ -217,7 +217,7 @@ pub fn negotiate(
                 max_remote_addresses: local_max_remote,
                 max_local_addresses: remote_max_remote,
             )),
-            _ => None,
+            (None | Some(..), None | Some(..)) => None,
         }
     } else {
         None

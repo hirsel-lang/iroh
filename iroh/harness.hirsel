@@ -77,7 +77,7 @@ fn round(mut h: Hub) {
     if moved == 0 {
         h.now = match next {
             Some(at) if at > h.now => at,
-            _ => h.now + MS,
+            None | Some(..) => h.now + MS,
         }
     }
 }

@@ -163,7 +163,16 @@ fn denied_open(mut h: Hub, a: Authorizations, peer: u64, field: Bytes) waits {
                 fail("denial did not reach the dialer")
             },
             Ok(Pending) => round(mut h),
-            _ => fail("ungranted service reached the owner"),
+            Ok(edge.Pending | edge.Offer(..) | edge.Finished)
+                | Error(
+                    edge.WrongEndpoint
+                        | edge.UnapprovedPath
+                        | edge.Malformed
+                        | edge.Denied
+                        | edge.Expired
+                        | edge.Lost
+                        | edge.Busy,
+                ) => fail("ungranted service reached the owner"),
         }
     }
     fail("missing denial")
@@ -402,7 +411,7 @@ fn wire_fin_delivers_tail_then_releases_both_ends(r: Random) waits {
             },
             Error(Closed) => break,
             Error(Empty) => (),
-            _ => fail("unexpected receive failure"),
+            Ok(..) | Error(Empty | Closed | Capacity(..)) => fail("unexpected receive failure"),
         }
     }
     assert(got)

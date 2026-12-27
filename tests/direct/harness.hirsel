@@ -144,7 +144,18 @@ pub fn is_alpn_refusal(reason: quic.CloseReason) -> bool {
     match reason {
         Refused(Alpn) => true,
         Transport(code: code, ..) => code == TLS_NO_APPLICATION_PROTOCOL,
-        _ => false,
+        quic.Transport(..)
+            | quic.Application(..)
+            | quic.Idle
+            | quic.Reset
+            | quic.Refused(
+                quic.Version
+                    | quic.Alpn
+                    | quic.Pin
+                    | quic.Limit(..)
+                    | quic.Token
+                    | quic.Certificate,
+            ) => false,
     }
 }
 
@@ -185,7 +196,15 @@ pub fn dial_admitted(
                         fail("connection closed before handshake completed")
                     }
                 },
-                _ => (),
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
         }
         list.clear(mut events)
@@ -229,8 +248,16 @@ pub fn drive_fetch(
         match iroh.fetch_step(mut f, mut e) {
             Ok(Some(take got)) => return Finished(take got),
             Ok(None) => (),
-            Error(Endpoint(Quic(Limit))) if wait_limit && iroh.fetch_stream(f) == None => (),
-            Error(take err) => return Failed(take err),
+            Error(take err) => {
+                let limited = if let Endpoint(Quic(Limit)) = view err {
+                    true
+                } else {
+                    false
+                }
+                if !limited || !wait_limit || iroh.fetch_stream(f) != None {
+                    return Failed(take err)
+                }
+            },
         }
         let now = host.mono_ns(clock)
         if now >= deadline {

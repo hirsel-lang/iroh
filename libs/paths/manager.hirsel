@@ -505,7 +505,7 @@ fn remove_string(mut xs: List[String], target: String) {
 fn is_path_relay_degraded(m: PathManager, p: NetworkPath) -> bool {
     match p.remote {
         Relay(url: url) => string_list_contains(m.degraded_relays, url),
-        _ => false,
+        paths.Ip(..) | paths.Custom(..) => false,
     }
 }
 
@@ -594,7 +594,7 @@ fn conn_can_advertise_local(policy: SelectionPolicy, c: ConnEntry) -> bool noall
     }
     match c.mode {
         Multipath(max_paths: _, nat_traversal: true) => true,
-        _ => false,
+        paths.FixedPath | paths.Multipath(..) => false,
     }
 }
 
@@ -707,7 +707,7 @@ fn find_holepunch_conn(m: PathManager) -> Option[u64] {
         }
         let has_nat = match c.mode {
             Multipath(max_paths: _, nat_traversal: true) => true,
-            _ => false,
+            paths.FixedPath | paths.Multipath(..) => false,
         }
         if !has_nat {
             continue
@@ -1453,7 +1453,7 @@ fn handle_path_open_failed(
                 EmitObservation(MultipathUnavailable(conn: conn, attempted: clone(path))),
             )
         },
-        _ => {
+        paths.PathLimitReached | paths.Closed | paths.TransportUnavailable => {
             if !any_conn_holds_remote(m, path.remote) {
                 let _ = candidate_mark_abandoned(mut m.candidates, path.remote, now_ns)
             }

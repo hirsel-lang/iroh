@@ -69,7 +69,10 @@ fn run_jobs(mut h: Hub, mut srv: iroh.BlockServer, b: iroh.Blocks, mut jobs: Lis
 fn expect_block(j: Job, want: Bytes) {
     match j.out {
         Some(Ok(Block(data))) => assert(data == want),
-        _ => fail("a granted fetch did not return its block"),
+        None
+            | Some(
+                Ok(iroh.Block(..) | iroh.Denied | iroh.Missing) | Error(..),
+            ) => fail("a granted fetch did not return its block"),
     }
 }
 
@@ -188,7 +191,17 @@ fn abandoned_fetches_free_server_state(r: Random) {
     run_jobs(mut h, mut srv, b, mut bounded)
     match bounded[0].out {
         Some(Error(TooLong(n))) => assert(n == 2 * KIB * KIB),
-        _ => fail("an over-bound block was not refused at its header"),
+        None
+            | Some(
+                Ok(..)
+                    | Error(
+                        Endpoint(..)
+                            | iroh.TooLong(..)
+                            | iroh.Corrupt
+                            | iroh.Malformed
+                            | iroh.Abandoned(..),
+                    ),
+            ) => fail("an over-bound block was not refused at its header"),
     }
     for _ in 0u64 .. 2000 {
         block_round(mut h, mut srv, b)

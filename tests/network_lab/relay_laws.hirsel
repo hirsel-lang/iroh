@@ -34,7 +34,12 @@ fn relay_case(r: Random, fault: network_lab.Fault, strict: bool, seed: u64) {
                 network_lab.inject(mut pair.net, network_lab.Restore)
                 assert(network_lab.route(mut pair.net, true, network_lab.SERVER, 1) == None)
             },
-            _ => fail("expected outage"),
+            network_lab.BlockUdp(..)
+                | network_lab.Restore
+                | network_lab.CutDirect(..)
+                | network_lab.Mtu(..)
+                | network_lab.ClientMtu(..)
+                | network_lab.ServerMtu(..) => fail("expected outage"),
         }
         assert(network_lab.reconnect(mut pair.net, true))
         assert(network_lab.reconnect(mut pair.net, false))

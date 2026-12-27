@@ -363,7 +363,9 @@ pub fn detach(mut t: Transport, clock: Clock, deadline: u64) waits {
             loop {
                 match std.websocket.receive(mut session, clock, t.random, deadline) {
                     Ok(PeerClose(_)) => break,
-                    Ok(_) => {},
+                    Ok(
+                        std.websocket.Text(..) | std.websocket.Binary(..) | std.websocket.Pong(..),
+                    ) => {},
                     Error(_) => break,
                 }
             }

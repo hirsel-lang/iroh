@@ -248,7 +248,15 @@ fn notice(mut d: Duet) {
             Closed(..) => {
                 d.ended += 1
             },
-            _ => {},
+            quic.Opened(..)
+                | quic.Readable(..)
+                | quic.EarlyDataRejected(..)
+                | quic.Writable(..)
+                | quic.Acked(..)
+                | quic.Reset(..)
+                | quic.Stopped(..)
+                | quic.Datagram(..)
+                | quic.DatagramRoomChanged(..) => {},
         }
     }
     list.clear(mut at_a)
@@ -264,7 +272,14 @@ fn notice(mut d: Duet) {
             Closed(..) => {
                 d.ended += 1
             },
-            _ => {},
+            quic.Readable(..)
+                | quic.EarlyDataRejected(..)
+                | quic.Writable(..)
+                | quic.Acked(..)
+                | quic.Reset(..)
+                | quic.Stopped(..)
+                | quic.Datagram(..)
+                | quic.DatagramRoomChanged(..) => {},
         }
     }
     list.clear(mut at_b)

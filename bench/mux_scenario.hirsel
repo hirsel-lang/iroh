@@ -164,7 +164,7 @@ pub fn load(f: File, c: Case) -> Result[(Load, List[String]), Refusal] {
                 let (n, _) = known(names, name) ?=> Invalid
                 let reads = match does {
                     Drain(_) | Stop => client_sends[n] == client_sends[first],
-                    _ => false,
+                    Open(..) | Close | Reset => false,
                 }
                 if !reads {
                     return Error(Invalid(

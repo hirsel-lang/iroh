@@ -103,7 +103,14 @@ fn echo_round_trip(n: Net, clock: Clock, r: Random, v6: bool) waits {
     }
     match seen {
         Some(Application(code: 0)) => (),
-        _ => fail("the server did not see the client's close with code 0"),
+        None
+            | Some(
+                quic.Transport(..)
+                    | quic.Application(..)
+                    | quic.Idle
+                    | quic.Reset
+                    | quic.Refused(..),
+            ) => fail("the server did not see the client's close with code 0"),
     }
     assert(iroh.connections(server.e) == 0 && iroh.connections(client.e) == 0)
     assert(iroh.refused(server.e) == 0)
@@ -156,13 +163,20 @@ fn ungranted_peer_gets_no_delivery(n: Net, clock: Clock, r: Random) waits {
         if let Some(mut x) = call {
             match iroh.echo_step(mut x, mut client.e) {
                 Ok(Some(_)) => fail("a refused peer received an echo"),
-                _ => (),
+                Ok(None | Some(..)) | Error(..) => (),
             }
         }
     }
     match ended {
         Some(Application(code: code)) if code == iroh.REFUSED => (),
-        _ => fail("the client did not see the server's refusal"),
+        None
+            | Some(
+                quic.Transport(..)
+                    | quic.Application(..)
+                    | quic.Idle
+                    | quic.Reset
+                    | quic.Refused(..),
+            ) => fail("the client did not see the server's refusal"),
     }
     assert(iroh.refused(server.e) == 1)
     assert(iroh.connections(server.e) == 0)
@@ -190,7 +204,16 @@ fn dial_to_wrong_key_never_connects(n: Net, clock: Clock, r: Random) waits {
                 Closed(h, _) if h == c => {
                     ended = true
                 },
-                _ => (),
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..)
+                    | quic.Closed(..) => (),
             }
         }
         list.clear(mut client.events)
@@ -272,7 +295,14 @@ fn default_keep_alive_outlives_the_idle_timeout(r: Random) {
     }
     match closed_reason(h.peers[1].events, lapsed) {
         Some(Idle) => (),
-        _ => fail("a connection neither side kept alive outlived its idle timeout"),
+        None
+            | Some(
+                quic.Transport(..)
+                    | quic.Application(..)
+                    | quic.Idle
+                    | quic.Reset
+                    | quic.Refused(..),
+            ) => fail("a connection neither side kept alive outlived its idle timeout"),
     }
     if list.len(hub_closed) != 1 || iroh.connections(h.e) != 1 {
         fail("the hub did not keep exactly the kept-alive connection")
@@ -371,7 +401,14 @@ fn keep_alive_over_udp_until_the_peer_stops(n: Net, clock: Clock, r: Random) wai
     }
     match seen {
         Some(Idle) => (),
-        _ => fail("keep-alive held the connection open after its peer stopped"),
+        None
+            | Some(
+                quic.Transport(..)
+                    | quic.Application(..)
+                    | quic.Idle
+                    | quic.Reset
+                    | quic.Refused(..),
+            ) => fail("keep-alive held the connection open after its peer stopped"),
     }
     // Last arrival at most 200 ms before the stop, then one PING and the 600 ms timeout.
     if host.mono_ns(clock) - stopped > 2 * SECOND {

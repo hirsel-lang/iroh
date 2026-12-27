@@ -22,11 +22,11 @@ pub fn policy_allows_kind(policy: SelectionPolicy, kind: AddrKind) -> bool noall
         PreferLowestRtt => true,
         DirectOnly => match kind {
             Relay => false,
-            _ => true,
+            paths.IpV4 | paths.IpV6 | paths.Custom => true,
         },
         RelayOnly => match kind {
             Relay => true,
-            _ => false,
+            paths.IpV4 | paths.IpV6 | paths.Custom => false,
         },
     }
 }
@@ -34,7 +34,7 @@ pub fn policy_allows_kind(policy: SelectionPolicy, kind: AddrKind) -> bool noall
 pub fn policy_allows_direct(policy: SelectionPolicy) -> bool noalloc {
     match policy.preference {
         RelayOnly => false,
-        _ => true,
+        paths.PreferDirect | paths.PreferLowestRtt | paths.DirectOnly => true,
     }
 }
 
@@ -83,7 +83,7 @@ fn base_tier(policy: SelectionPolicy, kind: AddrKind) -> u8 noalloc {
     match policy.preference {
         PreferDirect => match kind {
             Relay => 1,
-            _ => 0,
+            paths.IpV4 | paths.IpV6 | paths.Custom => 0,
         },
         PreferLowestRtt => 0,
         DirectOnly => 0,
@@ -116,7 +116,7 @@ fn candidate_key(policy: SelectionPolicy, c: SelectionCandidate) -> SortKey noal
         Custom => {
             score = int.saturating_add(score, policy.custom_bias_ns)
         },
-        _ => {},
+        paths.IpV4 | paths.Relay => {},
     }
     if policy.loss_penalty_ns_per_pct > 0 && c.loss_rate_ppm > 0 {
         let ppm_u64: u64 = int.widen(c.loss_rate_ppm)

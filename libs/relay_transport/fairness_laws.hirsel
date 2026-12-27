@@ -120,7 +120,15 @@ fn relay_frames_are_served_while_udp_stays_busy(n: Net, c: Clock, r: Random, tas
                     }
                 },
                 Closed(..) => fail("the relayed connection closed beside busy UDP"),
-                _ => {},
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => {},
             }
         }
         list.clear(mut a.events)

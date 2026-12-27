@@ -261,7 +261,14 @@ pub fn fatal(e: NetError) -> bool {
         Reset => false,
         TimedOut => false,
         NoSpace => false,
-        _ => true,
+        Denied
+            | InUse
+            | Aborted
+            | Other(..)
+            | Tls(..)
+            | BoundNotListening(..)
+            | Oversize(..)
+            | Exhausted => true,
     }
 }
 

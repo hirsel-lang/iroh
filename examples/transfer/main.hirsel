@@ -48,7 +48,9 @@ fn refusal_text(r: transfer.Refusal) -> String {
     match r {
         Header(e) => "the request has \(header_text(e))",
         Unsupported(Upload) => "the fetcher asked to upload; only downloads are served",
-        Unsupported(_) => "the fetcher asked for a download bounded by time; only sizes are served",
+        Unsupported(
+            transfer.Download(..),
+        ) => "the fetcher asked for a download bounded by time; only sizes are served",
         TooLarge(n) => "the fetcher asked for \(n) bytes, above 1 GiB",
         Extra => "the fetcher sent bytes after its request",
         Incomplete => "the fetcher finished its stream inside the request header",
@@ -123,7 +125,15 @@ fn step(
             host.sleep_until(clock, until)
             Ok(())
         },
-        Error(_) => Error(Failure("the endpoint failed while driving the socket")),
+        Error(
+            iroh.Quic(..)
+                | iroh.Key(..)
+                | iroh.Secret(..)
+                | iroh.InvalidId
+                | iroh.KeyMismatch
+                | iroh.Role
+                | iroh.NotAdmitted,
+        ) => Error(Failure("the endpoint failed while driving the socket")),
     }
 }
 

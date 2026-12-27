@@ -398,9 +398,15 @@ pub fn connect(
         deadline,
     ) {
         Ok(take pair) => take pair,
-        Error(HttpStatus(426)) => return Error(NoCommonVersion),
-        Error(UnexpectedProtocol) => return Error(BadVersion),
-        Error(take e) => return Error(Socket(take e)),
+        Error(take e) => return Error(
+            if let HttpStatus(426) = view e {
+                NoCommonVersion
+            } else if let UnexpectedProtocol = view e {
+                BadVersion
+            } else {
+                Socket(take e)
+            },
+        ),
     }
     let mut session = take opened
     let Some(take chosen) = take selected else {

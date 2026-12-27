@@ -206,12 +206,38 @@ fn fuzz_relay_url_canonical_and_target_oracle() -> Result[(), ()] {
         if has_user || has_query || has_frag || is_port_zero {
             match t {
                 Error(BadUrl) => {},
-                _ => fail("dropped URL parts or port 0 must fail target with BadUrl"),
+                Ok(..)
+                    | Error(
+                        relay.BadUrl
+                            | relay.Plaintext
+                            | relay.Signing
+                            | relay.Socket(..)
+                            | relay.NoCommonVersion
+                            | relay.BadVersion
+                            | relay.AuthDenied(..)
+                            | relay.UnexpectedFrame(..)
+                            | relay.Malformed(..)
+                            | relay.TextMessage
+                            | relay.PeerClosed(..),
+                    ) => fail("dropped URL parts or port 0 must fail target with BadUrl"),
             }
         } else if !secure {
             match t {
                 Error(Plaintext) => {},
-                _ => fail("plaintext relay URL must fail target with Plaintext"),
+                Ok(..)
+                    | Error(
+                        relay.BadUrl
+                            | relay.Plaintext
+                            | relay.Signing
+                            | relay.Socket(..)
+                            | relay.NoCommonVersion
+                            | relay.BadVersion
+                            | relay.AuthDenied(..)
+                            | relay.UnexpectedFrame(..)
+                            | relay.Malformed(..)
+                            | relay.TextMessage
+                            | relay.PeerClosed(..),
+                    ) => fail("plaintext relay URL must fail target with Plaintext"),
             }
         } else {
             let Ok(got) = t else {
@@ -285,7 +311,18 @@ fn fuzz_relay_url_canonical_and_target_oracle() -> Result[(), ()] {
         match canonical(bad) {
             Error(BadUrl) => {},
             Ok(got) => fail("adversarial URL unexpectedly accepted: \(bad) -> \(got)"),
-            Error(_) => fail("expected BadUrl"),
+            Error(
+                relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail("expected BadUrl"),
         }
     }
 
@@ -297,7 +334,20 @@ fn fuzz_relay_url_canonical_and_target_oracle() -> Result[(), ()] {
     string.push(mut huge, "/../x")
     match canonical(huge) {
         Error(BadUrl) => {},
-        _ => fail("huge URL with dot-segment must be refused"),
+        Ok(..)
+            | Error(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail("huge URL with dot-segment must be refused"),
     }
 
     let charset = "abcdefghijklmnopqrstuvwxyz0123456789.:/[]@?#%\\ \t\r\n-_"
@@ -347,20 +397,49 @@ fn fuzz_handshake_frame_and_denial_decoder() -> Result[(), ()] {
         let mut extra = clone(wire)
         match denial(take wire, at) {
             AuthDenied(got) => assert(got == expected),
-            _ => fail("valid denial must decode to AuthDenied"),
+            relay.BadUrl
+                | relay.Plaintext
+                | relay.Signing
+                | relay.Socket(..)
+                | relay.NoCommonVersion
+                | relay.BadVersion
+                | relay.UnexpectedFrame(..)
+                | relay.Malformed(..)
+                | relay.TextMessage
+                | relay.PeerClosed(..) => fail("valid denial must decode to AuthDenied"),
         }
 
         if list.len(extra) > at + 1 {
             let trunc = list.slice(extra, 0, list.len(extra) - 1)
             match denial(clone(trunc), at) {
                 Malformed(Some(t)) => assert(t == SERVER_DENIES_AUTH),
-                _ => fail("truncated denial must fail as Malformed"),
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(None | Some(..))
+                    | relay.TextMessage
+                    | relay.PeerClosed(..) => fail("truncated denial must fail as Malformed"),
             }
         }
         list.push(mut extra, b'!')
         match denial(take extra, at) {
             Malformed(Some(t)) => assert(t == SERVER_DENIES_AUTH),
-            _ => fail("denial with trailing byte must fail as Malformed"),
+            relay.BadUrl
+                | relay.Plaintext
+                | relay.Signing
+                | relay.Socket(..)
+                | relay.NoCommonVersion
+                | relay.BadVersion
+                | relay.AuthDenied(..)
+                | relay.UnexpectedFrame(..)
+                | relay.Malformed(None | Some(..))
+                | relay.TextMessage
+                | relay.PeerClosed(..) => fail("denial with trailing byte must fail as Malformed"),
         }
     }
 
@@ -386,7 +465,17 @@ fn fuzz_handshake_frame_and_denial_decoder() -> Result[(), ()] {
         assert(tag == SERVER_DENIES_AUTH)
         match denial(clone(bad), at) {
             Malformed(Some(t)) => assert(t == SERVER_DENIES_AUTH),
-            _ => fail("adversarial denial must fail as Malformed"),
+            relay.BadUrl
+                | relay.Plaintext
+                | relay.Signing
+                | relay.Socket(..)
+                | relay.NoCommonVersion
+                | relay.BadVersion
+                | relay.AuthDenied(..)
+                | relay.UnexpectedFrame(..)
+                | relay.Malformed(None | Some(..))
+                | relay.TextMessage
+                | relay.PeerClosed(..) => fail("adversarial denial must fail as Malformed"),
         }
     }
 
@@ -402,7 +491,20 @@ fn fuzz_handshake_frame_and_denial_decoder() -> Result[(), ()] {
         } else {
             match res {
                 Error(Malformed(None)) => {},
-                _ => fail("truncated multi-byte varint must return Malformed(None)"),
+                Ok(..)
+                    | Error(
+                        relay.BadUrl
+                            | relay.Plaintext
+                            | relay.Signing
+                            | relay.Socket(..)
+                            | relay.NoCommonVersion
+                            | relay.BadVersion
+                            | relay.AuthDenied(..)
+                            | relay.UnexpectedFrame(..)
+                            | relay.Malformed(None | Some(..))
+                            | relay.TextMessage
+                            | relay.PeerClosed(..),
+                    ) => fail("truncated multi-byte varint must return Malformed(None)"),
             }
         }
     }

@@ -171,7 +171,18 @@ pub fn registry_error_code(err: RegistryError) -> Option[u64] noalloc {
         Wire(w) => transport_error_code(w),
         ConnectionIdLimitExceeded(_) => Some(ERR_CONNECTION_ID_LIMIT_ERROR),
         ProtocolViolation(_) => Some(ERR_PROTOCOL_VIOLATION),
-        _ => None,
+        multipath.InvalidConfig
+            | multipath.PathCapacityExceeded
+            | multipath.CidLengthMismatch
+            | multipath.DuplicateLocalCid
+            | multipath.LocalCidLimitExceeded(..)
+            | multipath.ServerCannotOpenPath
+            | multipath.ClientCannotAcceptRemotePath
+            | multipath.MaxPathIdReached
+            | multipath.RemoteCidsExhausted(..)
+            | multipath.PathAlreadyClosed(..)
+            | multipath.LastOpenPath
+            | multipath.UnhandledFrame(..) => None,
     }
 }
 
@@ -180,7 +191,17 @@ pub fn registry_error_frame_type(err: RegistryError) -> Option[u64] noalloc {
     match err {
         Wire(w) => error_frame_type(w),
         ConnectionIdLimitExceeded(ft) | ProtocolViolation(ft) | UnhandledFrame(ft) => Some(ft),
-        _ => None,
+        multipath.InvalidConfig
+            | multipath.PathCapacityExceeded
+            | multipath.CidLengthMismatch
+            | multipath.DuplicateLocalCid
+            | multipath.LocalCidLimitExceeded(..)
+            | multipath.ServerCannotOpenPath
+            | multipath.ClientCannotAcceptRemotePath
+            | multipath.MaxPathIdReached
+            | multipath.RemoteCidsExhausted(..)
+            | multipath.PathAlreadyClosed(..)
+            | multipath.LastOpenPath => None,
     }
 }
 
@@ -1222,8 +1243,12 @@ fn replenish_local_max_path_id(mut reg: PathCidRegistry) -> Result[Option[u32], 
         let next_max = local_max_path_id(reg) + 1
         match advance_local_limit(mut reg, next_max) {
             Ok(true) => return Ok(Some(next_max)),
-            Ok(false) | Error(PathCapacityExceeded) => return Ok(None),
-            Error(e) => return Error(e),
+            Ok(false) => return Ok(None),
+            Error(e) => return if let PathCapacityExceeded = e {
+                Ok(None)
+            } else {
+                Error(e)
+            },
         }
     }
     Ok(None)
@@ -1556,11 +1581,19 @@ pub fn on_recv_frame(
         PathAbandon(path_id, error_code) => {
             match abandon_path(mut reg, path_id, error_code, true) {
                 Ok(outcome) => Ok(PathAbandonedByPeer(outcome: outcome)),
-                Error(PathAlreadyClosed(_)) => Ok(IgnoredClosedPath(path_id)),
-                Error(e) => Error(e),
+                Error(e) => if let PathAlreadyClosed(_) = e {
+                    Ok(IgnoredClosedPath(path_id))
+                } else {
+                    Error(e)
+                },
             }
         },
-        other => Error(UnhandledFrame(frame_type(other))),
+        PathAck(..)
+            | PathStatusBackup(..)
+            | PathStatusAvailable(..)
+            | AddAddress(..)
+            | ReachOut(..)
+            | RemoveAddress(..) => Error(UnhandledFrame(frame_type(frame))),
     }
 }
 

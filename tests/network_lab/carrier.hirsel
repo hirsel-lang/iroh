@@ -525,7 +525,7 @@ fn release(mut net: Access, now: u64) {
 fn is_plain(t: Tcp) -> bool {
     match t {
         Plain => true,
-        _ => false,
+        network_lab.Data(..) | network_lab.Ack(..) => false,
     }
 }
 
@@ -821,7 +821,7 @@ fn handed(mut net: Access, outbound: bool, now: u64, take p: Parcel) {
             }
             net.session.ping = None
         },
-        _ => {
+        network_lab.Quic | network_lab.Challenge(..) | network_lab.Answer(..) => {
             p.tcp = Plain
             p.stage = Handed
             p.at = now
@@ -875,6 +875,6 @@ pub fn relay_deliveries(condition: Condition, seed: u64, count: u64, gap: u64) -
 fn quiet_due(s: Session) -> Option[u64] {
     match s.quiet {
         Some(at) if !s.asked => Some(order.max(at, s.heard) + QUIET_AFTER),
-        _ => None,
+        None | Some(..) => None,
     }
 }

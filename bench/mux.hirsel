@@ -510,7 +510,10 @@ fn heard(mut p: Peer, now: u64, mut events: List[quic.Event]) -> Result[bool, St
                 Some(Serves(i)) => {
                     p.serving[i].writable = true
                 },
-                _ => (),
+                None
+                    | Some(
+                        Note | Unnamed | Sends(..) | Receives(..) | Calls(..) | Serves(..),
+                    ) => (),
             },
             Acked(c, s) => if let Some(Sends(i)) = role(p, c, s) {
                 p.sends[i].state = Gone
@@ -530,7 +533,10 @@ fn heard(mut p: Peer, now: u64, mut events: List[quic.Event]) -> Result[bool, St
                         }
                     }
                 },
-                _ => (),
+                None
+                    | Some(
+                        Note | Unnamed | Sends(..) | Receives(..) | Calls(..) | Serves(..),
+                    ) => (),
             },
             Reset(c: c, s: s, ..) => match role(p, c, s) {
                 Some(Receives(i)) => if p.receives[i].end == Unfinished {
@@ -552,14 +558,17 @@ fn heard(mut p: Peer, now: u64, mut events: List[quic.Event]) -> Result[bool, St
                     }
                     gone(mut p, n, how)
                 },
-                _ => (),
+                None
+                    | Some(
+                        Note | Unnamed | Sends(..) | Receives(..) | Calls(..) | Serves(..),
+                    ) => (),
             },
             Closed(c, _) => {
                 if p.main == Some(c) {
                     closed = true
                 }
             },
-            _ => (),
+            quic.EarlyDataRejected(..) | quic.Datagram(..) | quic.DatagramRoomChanged(..) => (),
         }
     }
     list.clear(mut events)
@@ -645,7 +654,7 @@ fn act(mut p: Peer, now: u64, row: u64) -> Result[(), String] {
                 p.sends[i].state = Gone
                 mine = true
             },
-            _ => (),
+            scenario.Drain(..) | scenario.Stop => (),
         }
     }
     for i in 0u64 .. list.len(p.receives) {
@@ -665,7 +674,7 @@ fn act(mut p: Peer, now: u64, row: u64) -> Result[(), String] {
                 leave(mut p, now, i, Stopped)?
                 mine = true
             },
-            _ => (),
+            scenario.Open(..) | scenario.Reset => (),
         }
     }
     if mine {
@@ -877,8 +886,11 @@ fn admit(mut p: Peer, c: quic.ConnectionHandle) -> Result[(), String] {
                 p.sends[i].state = Sending
                 p.sends[i].writable = true
             },
-            Error(Quic(Limit)) => return Ok(()),
-            Error(e) => return Error(bench.label(e)),
+            Error(e) => return if let Quic(Limit) = e {
+                Ok(())
+            } else {
+                Error(bench.label(e))
+            },
         }
     }
     Ok(())
@@ -953,8 +965,11 @@ fn ask(
                 p.calls[n].id = Some(stream_number(s))
                 p.calls[n].writable = true
             },
-            Error(Quic(Limit)) => return Ok(false),
-            Error(e) => return Error(bench.label(e)),
+            Error(e) => return if let Quic(Limit) = e {
+                Ok(false)
+            } else {
+                Error(bench.label(e))
+            },
         }
     }
     let (c, id) = (handle(p.calls[n].conn), quic.StreamId(option.unwrap(p.calls[n].id)))
@@ -1291,8 +1306,12 @@ fn bind(n: Net, at: Addr, mtu: u16) -> Result[(UdpSocket, Addr), NetError] waits
         stamps: take stamps,
     )
     match host.udp_bind(n, at, iroh.udp_options(take large, mtu)) {
-        Error(Exhausted) => host.udp_bind(n, at, iroh.udp_options(net.udp_defaults(), mtu)),
-        take bound => take bound,
+        Ok(take bound) => Ok(take bound),
+        Error(e) => if let Exhausted = e {
+            host.udp_bind(n, at, iroh.udp_options(net.udp_defaults(), mtu))
+        } else {
+            Error(e)
+        },
     }
 }
 

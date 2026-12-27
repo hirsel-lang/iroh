@@ -35,7 +35,28 @@ fn assert_all_prefixes_fail(wire: Bytes, expected_ft: u64) {
                     fail("FrameEncodingError code mismatch")
                 }
             },
-            _ => fail("truncated frame prefix was not rejected"),
+            Ok(..)
+                | Error(
+                    multipath.Bounds
+                        | multipath.Truncated
+                        | multipath.VarintOverflow
+                        | multipath.PathIdOverflow(..)
+                        | multipath.InvalidValue
+                        | multipath.NonCanonicalFrameType(..)
+                        | multipath.UnknownFrameType(..)
+                        | multipath.FrameEncodingError(..)
+                        | multipath.MalformedParameter(..)
+                        | multipath.DuplicateParameter(..)
+                        | multipath.IllegalParameterValue(..)
+                        | multipath.ZeroLengthCidWithMultipath
+                        | multipath.ResumptionMismatch
+                        | multipath.WrongPacketSpace(..)
+                        | multipath.NotNegotiated(..)
+                        | multipath.WrongRole(..)
+                        | multipath.PathIdLimitExceeded(..)
+                        | multipath.SequenceLimitExceeded(..)
+                        | multipath.NoCapacity(..),
+                ) => fail("truncated frame prefix was not rejected"),
         }
         prefix_len += 1
     }
@@ -327,7 +348,17 @@ fn max_size_bounds_and_packet_streaming() -> Result[(), ()] {
                 fail("decode_frame_into PathAck mismatch")
             }
         },
-        _ => fail("expected PathAck"),
+        multipath.PathAbandon(..)
+            | multipath.PathStatusBackup(..)
+            | multipath.PathStatusAvailable(..)
+            | multipath.PathNewConnectionId(..)
+            | multipath.PathRetireConnectionId(..)
+            | multipath.MaxPathId(..)
+            | multipath.PathsBlocked(..)
+            | multipath.PathCidsBlocked(..)
+            | multipath.AddAddress(..)
+            | multipath.ReachOut(..)
+            | multipath.RemoveAddress(..) => fail("expected PathAck"),
     }
     at += d2.consumed
 
@@ -469,7 +500,28 @@ fn frame_boundary_violations_and_unknown_handling() -> Result[(), ()] {
                     fail("UnknownFrameType attribution mismatch")
                 }
             },
-            _ => fail("unknown frame type was not reported as UnknownFrameType"),
+            Ok(..)
+                | Error(
+                    multipath.Bounds
+                        | multipath.Truncated
+                        | multipath.VarintOverflow
+                        | multipath.PathIdOverflow(..)
+                        | multipath.InvalidValue
+                        | multipath.NonCanonicalFrameType(..)
+                        | multipath.UnknownFrameType(..)
+                        | multipath.FrameEncodingError(..)
+                        | multipath.MalformedParameter(..)
+                        | multipath.DuplicateParameter(..)
+                        | multipath.IllegalParameterValue(..)
+                        | multipath.ZeroLengthCidWithMultipath
+                        | multipath.ResumptionMismatch
+                        | multipath.WrongPacketSpace(..)
+                        | multipath.NotNegotiated(..)
+                        | multipath.WrongRole(..)
+                        | multipath.PathIdLimitExceeded(..)
+                        | multipath.SequenceLimitExceeded(..)
+                        | multipath.NoCapacity(..),
+                ) => fail("unknown frame type was not reported as UnknownFrameType"),
         }
     }
 
@@ -506,7 +558,28 @@ fn frame_boundary_violations_and_unknown_handling() -> Result[(), ()] {
                     fail("PathIdOverflow attribution mismatch")
                 }
             },
-            _ => fail("PathId > u32::MAX was not rejected with PathIdOverflow"),
+            Ok(..)
+                | Error(
+                    multipath.Bounds
+                        | multipath.Truncated
+                        | multipath.VarintOverflow
+                        | multipath.PathIdOverflow(..)
+                        | multipath.InvalidValue
+                        | multipath.NonCanonicalFrameType(..)
+                        | multipath.UnknownFrameType(..)
+                        | multipath.FrameEncodingError(..)
+                        | multipath.MalformedParameter(..)
+                        | multipath.DuplicateParameter(..)
+                        | multipath.IllegalParameterValue(..)
+                        | multipath.ZeroLengthCidWithMultipath
+                        | multipath.ResumptionMismatch
+                        | multipath.WrongPacketSpace(..)
+                        | multipath.NotNegotiated(..)
+                        | multipath.WrongRole(..)
+                        | multipath.PathIdLimitExceeded(..)
+                        | multipath.SequenceLimitExceeded(..)
+                        | multipath.NoCapacity(..),
+                ) => fail("PathId > u32::MAX was not rejected with PathIdOverflow"),
         }
     }
 
@@ -541,7 +614,31 @@ fn frame_boundary_violations_and_unknown_handling() -> Result[(), ()] {
     }
     match bounded_res {
         Ok(Error(FrameEncodingError(0x3e))) => (),
-        _ => fail("adversarial ACK range count allocated or bypassed check"),
+        Ok(
+            Ok(..)
+                | Error(
+                    multipath.Bounds
+                        | multipath.Truncated
+                        | multipath.VarintOverflow
+                        | multipath.PathIdOverflow(..)
+                        | multipath.InvalidValue
+                        | multipath.NonCanonicalFrameType(..)
+                        | multipath.UnknownFrameType(..)
+                        | multipath.FrameEncodingError(..)
+                        | multipath.MalformedParameter(..)
+                        | multipath.DuplicateParameter(..)
+                        | multipath.IllegalParameterValue(..)
+                        | multipath.ZeroLengthCidWithMultipath
+                        | multipath.ResumptionMismatch
+                        | multipath.WrongPacketSpace(..)
+                        | multipath.NotNegotiated(..)
+                        | multipath.WrongRole(..)
+                        | multipath.PathIdLimitExceeded(..)
+                        | multipath.SequenceLimitExceeded(..)
+                        | multipath.NoCapacity(..),
+                ),
+        )
+            | Error(..) => fail("adversarial ACK range count allocated or bypassed check"),
     }
 
     // first_ack_range > largest must fail.
@@ -630,7 +727,31 @@ fn frame_boundary_violations_and_unknown_handling() -> Result[(), ()] {
     }
     match cap_res {
         Ok(Error(NoCapacity(_))) => (),
-        _ => fail("encode_frame did not return NoCapacity inside 4-byte budget"),
+        Ok(
+            Ok(..)
+                | Error(
+                    multipath.Bounds
+                        | multipath.Truncated
+                        | multipath.VarintOverflow
+                        | multipath.PathIdOverflow(..)
+                        | multipath.InvalidValue
+                        | multipath.NonCanonicalFrameType(..)
+                        | multipath.UnknownFrameType(..)
+                        | multipath.FrameEncodingError(..)
+                        | multipath.MalformedParameter(..)
+                        | multipath.DuplicateParameter(..)
+                        | multipath.IllegalParameterValue(..)
+                        | multipath.ZeroLengthCidWithMultipath
+                        | multipath.ResumptionMismatch
+                        | multipath.WrongPacketSpace(..)
+                        | multipath.NotNegotiated(..)
+                        | multipath.WrongRole(..)
+                        | multipath.PathIdLimitExceeded(..)
+                        | multipath.SequenceLimitExceeded(..)
+                        | multipath.NoCapacity(..),
+                ),
+        )
+            | Error(..) => fail("encode_frame did not return NoCapacity inside 4-byte budget"),
     }
     if guard != b"\xde\xad" {
         fail("capacity failure left partial bytes in output")

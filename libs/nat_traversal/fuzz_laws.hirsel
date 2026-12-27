@@ -95,11 +95,55 @@ fn fuzz_nat_traversal_addr_and_state_machine_oracle() -> Result[(), ()] {
     let probe_addr = v4(10, 4000)
     match nat_traversal.add_local_address(mut c_pend, probe_addr) {
         Error(AdmissionPending) => {},
-        _ => fail("pending client must refuse add_local_address"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("pending client must refuse add_local_address"),
     }
     match nat_traversal.add_local_address(mut s_pend, probe_addr) {
         Error(AdmissionPending) => {},
-        _ => fail("pending server must refuse add_local_address"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("pending server must refuse add_local_address"),
     }
     match nat_traversal.handle_frame(
         mut c_pend,
@@ -109,7 +153,29 @@ fn fuzz_nat_traversal_addr_and_state_machine_oracle() -> Result[(), ()] {
         true,
     ) {
         Error(AdmissionPending) => {},
-        _ => fail("pending client must refuse AddAddress"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("pending client must refuse AddAddress"),
     }
     match nat_traversal.handle_frame(
         mut s_pend,
@@ -119,7 +185,29 @@ fn fuzz_nat_traversal_addr_and_state_machine_oracle() -> Result[(), ()] {
         true,
     ) {
         Error(AdmissionPending) => {},
-        _ => fail("pending server must refuse ReachOut"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("pending server must refuse ReachOut"),
     }
     assert(
         nat_traversal.next_probe_addr(c_pend) == None
@@ -130,11 +218,55 @@ fn fuzz_nat_traversal_addr_and_state_machine_oracle() -> Result[(), ()] {
     result.unwrap(nat_traversal.decide_admission(mut s_pend, Deny))
     match nat_traversal.decide_admission(mut c_pend, Allow) {
         Error(AdmissionAlreadyDecided) => {},
-        _ => fail("decided admission must not change"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("decided admission must not change"),
     }
     match nat_traversal.initiate_round(mut c_pend, 20, true) {
         Error(AdmissionDenied) => {},
-        _ => fail("denied client must refuse initiate_round"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("denied client must refuse initiate_round"),
     }
 
     let ipv6_modes: List[bool] = [true, false]
@@ -213,7 +345,29 @@ fn fuzz_nat_traversal_addr_and_state_machine_oracle() -> Result[(), ()] {
                     if let Ok(()) = nat_traversal.mark_probe_sent(mut c, now, dst, tok) {
                         match nat_traversal.mark_probe_sent(mut c, now, dst, tok) {
                             Error(DuplicateChallenge) => {},
-                            _ => fail("duplicate challenge must be refused"),
+                            Ok(..)
+                                | Error(
+                                    nat_traversal.InvalidConfig(..)
+                                        | nat_traversal.InvalidNegotiatedLimits
+                                        | nat_traversal.ExtensionNotNegotiated
+                                        | nat_traversal.WrongConnectionSide
+                                        | nat_traversal.Closed
+                                        | nat_traversal.AdmissionPending
+                                        | nat_traversal.AdmissionDenied
+                                        | nat_traversal.AdmissionAlreadyDecided
+                                        | nat_traversal.TooManyAddresses
+                                        | nat_traversal.NotEnoughAddresses
+                                        | nat_traversal.InvalidRound
+                                        | nat_traversal.InvalidSequence
+                                        | nat_traversal.SequenceExhausted
+                                        | nat_traversal.RoundExhausted
+                                        | nat_traversal.DuplicateChallenge
+                                        | nat_traversal.ChallengeLimitExceeded
+                                        | nat_traversal.PendingPathOpenLimitExceeded
+                                        | nat_traversal.TimeWentBackwards(..)
+                                        | nat_traversal.UnexpectedFrame(..)
+                                        | nat_traversal.Wire(..),
+                                ) => fail("duplicate challenge must be refused"),
                         }
                         if list.len(c_challenges) < 16 {
                             list.push(mut c_challenges, (dst, tok))
@@ -310,7 +464,29 @@ fn fuzz_nat_traversal_addr_and_state_machine_oracle() -> Result[(), ()] {
                     let _ = nat_traversal.on_timeout(mut c, now, is_v6)
                     match nat_traversal.on_timeout(mut c, now - 1, is_v6) {
                         Error(TimeWentBackwards(..)) => {},
-                        _ => fail("clock rollback must fail with TimeWentBackwards"),
+                        Ok(..)
+                            | Error(
+                                nat_traversal.InvalidConfig(..)
+                                    | nat_traversal.InvalidNegotiatedLimits
+                                    | nat_traversal.ExtensionNotNegotiated
+                                    | nat_traversal.WrongConnectionSide
+                                    | nat_traversal.Closed
+                                    | nat_traversal.AdmissionPending
+                                    | nat_traversal.AdmissionDenied
+                                    | nat_traversal.AdmissionAlreadyDecided
+                                    | nat_traversal.TooManyAddresses
+                                    | nat_traversal.NotEnoughAddresses
+                                    | nat_traversal.InvalidRound
+                                    | nat_traversal.InvalidSequence
+                                    | nat_traversal.SequenceExhausted
+                                    | nat_traversal.RoundExhausted
+                                    | nat_traversal.DuplicateChallenge
+                                    | nat_traversal.ChallengeLimitExceeded
+                                    | nat_traversal.PendingPathOpenLimitExceeded
+                                    | nat_traversal.TimeWentBackwards(..)
+                                    | nat_traversal.UnexpectedFrame(..)
+                                    | nat_traversal.Wire(..),
+                            ) => fail("clock rollback must fail with TimeWentBackwards"),
                     }
                 }
             }
@@ -329,7 +505,29 @@ fn fuzz_nat_traversal_addr_and_state_machine_oracle() -> Result[(), ()] {
         assert(nat_traversal.pending_path_open_count(c) == 0)
         match nat_traversal.on_timeout(mut c, now + 10, is_v6) {
             Error(Closed) => {},
-            _ => fail("closed state must fail with Closed"),
+            Ok(..)
+                | Error(
+                    nat_traversal.InvalidConfig(..)
+                        | nat_traversal.InvalidNegotiatedLimits
+                        | nat_traversal.ExtensionNotNegotiated
+                        | nat_traversal.WrongConnectionSide
+                        | nat_traversal.Closed
+                        | nat_traversal.AdmissionPending
+                        | nat_traversal.AdmissionDenied
+                        | nat_traversal.AdmissionAlreadyDecided
+                        | nat_traversal.TooManyAddresses
+                        | nat_traversal.NotEnoughAddresses
+                        | nat_traversal.InvalidRound
+                        | nat_traversal.InvalidSequence
+                        | nat_traversal.SequenceExhausted
+                        | nat_traversal.RoundExhausted
+                        | nat_traversal.DuplicateChallenge
+                        | nat_traversal.ChallengeLimitExceeded
+                        | nat_traversal.PendingPathOpenLimitExceeded
+                        | nat_traversal.TimeWentBackwards(..)
+                        | nat_traversal.UnexpectedFrame(..)
+                        | nat_traversal.Wire(..),
+                ) => fail("closed state must fail with Closed"),
         }
     }
     Ok(())

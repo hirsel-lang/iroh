@@ -200,7 +200,34 @@ fn fill(mut e: iroh.Endpoint, mut l: Lane, want: u64) -> Result[bool, Refusal] {
         l.fin_in = match iroh.read(mut e, l.c, l.s, mut next) {
             Ok(fin) => fin,
             Error(Quic(StreamReset(code))) if code == iroh.REFUSED => return Error(Denied),
-            Error(_) => return Error(Lost),
+            Error(
+                iroh.Quic(
+                    quic.Config
+                        | quic.RetrySetting(..)
+                        | quic.AckSetting(..)
+                        | quic.PathSetting(..)
+                        | quic.Capacity(..)
+                        | quic.CidSetting(..)
+                        | quic.CidExhausted
+                        | quic.ReceiveWindow
+                        | quic.Limit
+                        | quic.Handshake(..)
+                        | quic.UnknownConnection
+                        | quic.UnknownStream
+                        | quic.StreamState
+                        | StreamReset(..)
+                        | quic.TooLarge(..)
+                        | quic.Unsupported
+                        | quic.Path(..),
+                )
+                    | iroh.Net(..)
+                    | iroh.Key(..)
+                    | iroh.Secret(..)
+                    | iroh.InvalidId
+                    | iroh.KeyMismatch
+                    | iroh.Role
+                    | iroh.NotAdmitted,
+            ) => return Error(Lost),
         }
         list.append(mut l.incoming, next)
     }
@@ -294,8 +321,8 @@ pub fn outgoing_step(
             if let Some(take dial) = replace(mut x.opening, None) {
                 let code: u16 = match why {
                     Expired => 408,
-                    Busy => 503,
-                    _ => 403,
+                    Busy | Lost => 503,
+                    WrongEndpoint | UnapprovedPath | Malformed | Denied => 403,
                 }
                 let _ = std.wsock.try_refuse(take dial, code)
             }
@@ -395,7 +422,7 @@ fn poll_in[A](
                 x.pending = Some((take answers, take input))
                 return Ok(Pending)
             },
-            _ => return Error(Denied),
+            Ok(..) | Error(Empty | Closed | Capacity(..)) => return Error(Denied),
         }
     }
     if let Some(mut pipe) = x.pipe {
@@ -425,11 +452,12 @@ pub fn incoming_step[A](
             abort(mut e, x.lane)
             Error(why)
         },
-        Ok(Finished) => {
-            x.pipe = None
-            x.due = 0
-            Ok(Finished)
+        Ok(take step) => {
+            if let Finished = view step {
+                x.pipe = None
+                x.due = 0
+            }
+            Ok(take step)
         },
-        Ok(take step) => Ok(take step),
     }
 }

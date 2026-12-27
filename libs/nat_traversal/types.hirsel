@@ -157,6 +157,18 @@ pub fn transport_error_code(err: NatError) -> Option[u64] noalloc {
             | InvalidRound
             | InvalidSequence
             | UnexpectedFrame(_) => Some(multipath.ERR_PROTOCOL_VIOLATION),
-        _ => None,
+        InvalidConfig(..)
+            | InvalidNegotiatedLimits
+            | Closed
+            | AdmissionPending
+            | AdmissionDenied
+            | AdmissionAlreadyDecided
+            | NotEnoughAddresses
+            | SequenceExhausted
+            | RoundExhausted
+            | DuplicateChallenge
+            | ChallengeLimitExceeded
+            | PendingPathOpenLimitExceeded
+            | TimeWentBackwards(..) => None,
     }
 }

@@ -74,7 +74,7 @@ fn has_any_multipath_action(actions: List[paths.Action], conn: paths.ConnId) -> 
             InitiateHolepunch(conn: c) => if c == conn {
                 return true
             },
-            _ => {},
+            paths.PingPath(..) | paths.CloseConnection(..) | paths.EmitObservation(..) => {},
         }
     }
     false

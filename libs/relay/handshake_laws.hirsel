@@ -217,7 +217,7 @@ fn serve(take job: Peer) -> Seen waits {
         match std.http1.resume(request, mut head, mut cursor) {
             Complete => break,
             Partial => {},
-            _ => {
+            std.http1.Bad | std.http1.TooLarge => {
                 seen.trouble = Some(string.from("invalid opening"))
                 return take seen
             },
@@ -301,7 +301,7 @@ fn serve(take job: Peer) -> Seen waits {
             },
             Closed(_) => break,
             Ended => break,
-            _ => {},
+            std.websocket.Ping(..) | std.websocket.Pong(..) => {},
         }
     }
     take seen
@@ -369,13 +369,31 @@ fn socket_name(e: std.websocket.Error) -> String {
         Network(Tls(_)) => string.from("Socket(Network(Tls))"),
         Network(TimedOut) => string.from("Socket(Network(TimedOut))"),
         Network(Denied) => string.from("Socket(Network(Denied))"),
-        Network(_) => string.from("Socket(Network)"),
+        Network(
+            Refused
+                | Unreachable
+                | InUse
+                | Reset
+                | Aborted
+                | Other(..)
+                | BoundNotListening(..)
+                | Oversize(..)
+                | Exhausted
+                | NoSpace,
+        ) => string.from("Socket(Network)"),
         HttpStatus(_) => string.from("Socket(HttpStatus)"),
         BadResponse => string.from("Socket(BadResponse)"),
         MissingTrust => string.from("Socket(MissingTrust)"),
         InvalidUrl => string.from("Socket(InvalidUrl)"),
         UnexpectedEof => string.from("Socket(UnexpectedEof)"),
-        _ => string.from("Socket"),
+        std.websocket.InvalidRequest
+            | std.websocket.HeadTooLarge
+            | std.websocket.UnexpectedProtocol
+            | std.websocket.UnexpectedExtension(..)
+            | std.websocket.NoAddress
+            | std.websocket.InvalidFrame(..)
+            | std.websocket.Protocol(..)
+            | std.websocket.Closed => string.from("Socket"),
     }
 }
 
@@ -496,7 +514,20 @@ fn signature_for_another_relay_url_is_denied(
         Some(AuthDenied(reason)) => if reason != "signature invalid" {
             fail("wrong denial reason")
         },
-        _ => fail(named("login for another URL was not denied", refusal)),
+        None
+            | Some(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail(named("login for another URL was not denied", refusal)),
     }
     if list.len(seen.messages) != 1 || seen.verified {
         fail("fixture accepted a login for another URL")
@@ -514,7 +545,35 @@ fn access_denial_reports_the_server_reason(n: Net, c: Clock, tasks: Tasks) -> Re
     let (upgrade, rejected) = attempt(n, c, tasks, take forbidden, "/", 5000)
     match upgrade {
         Some(Socket(HttpStatus(403))) => {},
-        _ => fail(named("lost forbidden WebSocket upgrade", upgrade)),
+        None
+            | Some(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(
+                        std.websocket.InvalidUrl
+                            | std.websocket.InvalidRequest
+                            | std.websocket.HeadTooLarge
+                            | std.websocket.BadResponse
+                            | std.websocket.HttpStatus(..)
+                            | std.websocket.UnexpectedProtocol
+                            | std.websocket.UnexpectedExtension(..)
+                            | std.websocket.MissingTrust
+                            | std.websocket.NoAddress
+                            | std.websocket.Network(..)
+                            | std.websocket.UnexpectedEof
+                            | std.websocket.InvalidFrame(..)
+                            | std.websocket.Protocol(..)
+                            | std.websocket.Closed,
+                    )
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail(named("lost forbidden WebSocket upgrade", upgrade)),
     }
     unsigned(rejected, "client sent frames after 403")
     assert(!rejected.auth_header)
@@ -525,7 +584,20 @@ fn access_denial_reports_the_server_reason(n: Net, c: Clock, tasks: Tasks) -> Re
         Some(AuthDenied(reason)) => if reason != "not authorized" {
             fail("wrong denial reason")
         },
-        _ => fail(named("denied login reported as admitted", refusal)),
+        None
+            | Some(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail(named("denied login reported as admitted", refusal)),
     }
     if !seen.verified {
         fail("denial came from a bad signature")
@@ -538,7 +610,20 @@ fn access_denial_reports_the_server_reason(n: Net, c: Clock, tasks: Tasks) -> Re
         Some(AuthDenied(reason)) => if reason != "not authorized" {
             fail("wrong early denial reason")
         },
-        _ => fail(named("denial before the challenge not reported", early)),
+        None
+            | Some(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail(named("denial before the challenge not reported", early)),
     }
     unsigned(unsent, "client signed after an early denial")
     Ok(())
@@ -557,13 +642,39 @@ fn version_refusals_come_before_signing(n: Net, c: Clock, tasks: Tasks) -> Resul
     ) = attempt(n, c, tasks, opening(b"iroh-relay-v2", challenge_frame()), "/", 5000)
     match downgraded {
         Some(BadVersion) => {},
-        _ => fail(named("v2 selection not refused", downgraded)),
+        None
+            | Some(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail(named("v2 selection not refused", downgraded)),
     }
     unsigned(seen, "client signed after a v2 selection")
     let (unselected, seen) = attempt(n, c, tasks, opening(b"", challenge_frame()), "/", 5000)
     match unselected {
         Some(BadVersion) => {},
-        _ => fail(named("missing selection not refused", unselected)),
+        None
+            | Some(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail(named("missing selection not refused", unselected)),
     }
     unsigned(seen, "client signed without a selected version")
     let mut o = opening(b"", list.new())
@@ -571,7 +682,20 @@ fn version_refusals_come_before_signing(n: Net, c: Clock, tasks: Tasks) -> Resul
     let (upgrade_required, seen) = attempt(n, c, tasks, take o, "/", 5000)
     match upgrade_required {
         Some(NoCommonVersion) => {},
-        _ => fail(named("426 not reported as no common version", upgrade_required)),
+        None
+            | Some(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail(named("426 not reported as no common version", upgrade_required)),
     }
     unsigned(seen, "client sent frames after 426")
     Ok(())
@@ -587,7 +711,49 @@ fn one_deadline_bounds_a_silent_relay(n: Net, c: Clock, tasks: Tasks) -> Result[
     let (refusal, seen) = attempt(n, c, tasks, opening(b"iroh-relay-v3", list.new()), "/", 400)
     match refusal {
         Some(Socket(Network(TimedOut))) => {},
-        _ => fail(named("silent relay did not time out", refusal)),
+        None
+            | Some(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(
+                        std.websocket.InvalidUrl
+                            | std.websocket.InvalidRequest
+                            | std.websocket.HeadTooLarge
+                            | std.websocket.BadResponse
+                            | std.websocket.HttpStatus(..)
+                            | std.websocket.UnexpectedProtocol
+                            | std.websocket.UnexpectedExtension(..)
+                            | std.websocket.MissingTrust
+                            | std.websocket.NoAddress
+                            | std.websocket.Network(
+                                Denied
+                                    | Refused
+                                    | Unreachable
+                                    | InUse
+                                    | Reset
+                                    | TimedOut
+                                    | Aborted
+                                    | Other(..)
+                                    | Tls(..)
+                                    | BoundNotListening(..)
+                                    | Oversize(..)
+                                    | Exhausted
+                                    | NoSpace,
+                            )
+                            | std.websocket.UnexpectedEof
+                            | std.websocket.InvalidFrame(..)
+                            | std.websocket.Protocol(..)
+                            | std.websocket.Closed,
+                    )
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail(named("silent relay did not time out", refusal)),
     }
     if host.mono_ns(c) - began >= 4000000000 {
         fail("client outlived its deadline")
@@ -614,50 +780,132 @@ fn strict_handshake_frames(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] wai
     let (e, seen) = refused_frame(n, c, tasks, frame(b"\x02"))
     match e {
         UnexpectedFrame(2) => {},
-        _ => fail("confirmation before a challenge accepted"),
+        relay.BadUrl
+            | relay.Plaintext
+            | relay.Signing
+            | relay.Socket(..)
+            | relay.NoCommonVersion
+            | relay.BadVersion
+            | relay.AuthDenied(..)
+            | relay.UnexpectedFrame(..)
+            | relay.Malformed(..)
+            | relay.TextMessage
+            | relay.PeerClosed(..) => fail("confirmation before a challenge accepted"),
     }
     unsigned(seen, "signed after an early confirmation")
     let (e, seen) = refused_frame(n, c, tasks, frame(b"\x000123456789abcde"))
     match e {
         Malformed(Some(0)) => {},
-        _ => fail("15-byte challenge accepted"),
+        relay.BadUrl
+            | relay.Plaintext
+            | relay.Signing
+            | relay.Socket(..)
+            | relay.NoCommonVersion
+            | relay.BadVersion
+            | relay.AuthDenied(..)
+            | relay.UnexpectedFrame(..)
+            | relay.Malformed(None | Some(..))
+            | relay.TextMessage
+            | relay.PeerClosed(..) => fail("15-byte challenge accepted"),
     }
     unsigned(seen, "signed a short challenge")
     let (e, seen) = refused_frame(n, c, tasks, frame(b"\x000123456789abcdef!"))
     match e {
         Malformed(Some(0)) => {},
-        _ => fail("challenge with a trailing byte accepted"),
+        relay.BadUrl
+            | relay.Plaintext
+            | relay.Signing
+            | relay.Socket(..)
+            | relay.NoCommonVersion
+            | relay.BadVersion
+            | relay.AuthDenied(..)
+            | relay.UnexpectedFrame(..)
+            | relay.Malformed(None | Some(..))
+            | relay.TextMessage
+            | relay.PeerClosed(..) => fail("challenge with a trailing byte accepted"),
     }
     unsigned(seen, "signed a long challenge")
     let (e, seen) = refused_frame(n, c, tasks, clone(b"\x81\x02hi"))
     match e {
         TextMessage => {},
-        _ => fail("text message accepted"),
+        relay.BadUrl
+            | relay.Plaintext
+            | relay.Signing
+            | relay.Socket(..)
+            | relay.NoCommonVersion
+            | relay.BadVersion
+            | relay.AuthDenied(..)
+            | relay.UnexpectedFrame(..)
+            | relay.Malformed(..)
+            | relay.PeerClosed(..) => fail("text message accepted"),
     }
     unsigned(seen, "signed after a text message")
     let (e, seen) = refused_frame(n, c, tasks, frame(b"\x03\x05abcd"))
     match e {
         Malformed(Some(3)) => {},
-        _ => fail("short denial reason accepted"),
+        relay.BadUrl
+            | relay.Plaintext
+            | relay.Signing
+            | relay.Socket(..)
+            | relay.NoCommonVersion
+            | relay.BadVersion
+            | relay.AuthDenied(..)
+            | relay.UnexpectedFrame(..)
+            | relay.Malformed(None | Some(..))
+            | relay.TextMessage
+            | relay.PeerClosed(..) => fail("short denial reason accepted"),
     }
     unsigned(seen, "signed after a malformed denial")
     let (e, seen) = refused_frame(n, c, tasks, frame(b"\x03\x82\x00ab"))
     match e {
         Malformed(Some(3)) => {},
-        _ => fail("non-minimal denial length accepted"),
+        relay.BadUrl
+            | relay.Plaintext
+            | relay.Signing
+            | relay.Socket(..)
+            | relay.NoCommonVersion
+            | relay.BadVersion
+            | relay.AuthDenied(..)
+            | relay.UnexpectedFrame(..)
+            | relay.Malformed(None | Some(..))
+            | relay.TextMessage
+            | relay.PeerClosed(..) => fail("non-minimal denial length accepted"),
     }
     unsigned(seen, "signed after a non-minimal denial")
     let (e, _) = refused_frame(n, c, tasks, frame(b""))
     match e {
         Malformed(None) => {},
-        _ => fail("empty handshake frame accepted"),
+        relay.BadUrl
+            | relay.Plaintext
+            | relay.Signing
+            | relay.Socket(..)
+            | relay.NoCommonVersion
+            | relay.BadVersion
+            | relay.AuthDenied(..)
+            | relay.UnexpectedFrame(..)
+            | relay.Malformed(None | Some(..))
+            | relay.TextMessage
+            | relay.PeerClosed(..) => fail("empty handshake frame accepted"),
     }
     let mut o = opening(b"iroh-relay-v3", challenge_frame())
     o.after = challenge_frame()
     let (again, seen) = attempt(n, c, tasks, take o, "/", 5000)
     match again {
         Some(UnexpectedFrame(0)) => {},
-        _ => fail(named("second challenge accepted as confirmation", again)),
+        None
+            | Some(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail(named("second challenge accepted as confirmation", again)),
     }
     if !seen.verified {
         fail("login before the second challenge was not valid")
@@ -667,7 +915,20 @@ fn strict_handshake_frames(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] wai
     let (trailing, _) = attempt(n, c, tasks, take o, "/", 5000)
     match trailing {
         Some(Malformed(Some(2))) => {},
-        _ => fail(named("confirmation with a trailing byte accepted", trailing)),
+        None
+            | Some(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(None | Some(..))
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail(named("confirmation with a trailing byte accepted", trailing)),
     }
     Ok(())
 }
@@ -685,13 +946,39 @@ fn refusals_before_dialing(n: Net, c: Clock) -> Result[(), ()] waits {
     string.push(mut plain, "\((int.widen(address.port): u64))")
     match relay.connect(n, c, provide.random(7), System, plain, client_key(), deadline) {
         Error(Plaintext) => {},
-        _ => fail("plaintext relay not refused"),
+        Ok(..)
+            | Error(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail("plaintext relay not refused"),
     }
     let mut p256: Bytes = list.with_capacity(65)
     let wrong = result.unwrap(secret.sign_key(P256, provide.random(9), "sign(p256)", mut p256))
     match relay.connect(n, c, provide.random(7), System, url(address.port, "/"), wrong, deadline) {
         Error(Signing) => {},
-        _ => fail("P-256 key not refused"),
+        Ok(..)
+            | Error(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => fail("P-256 key not refused"),
     }
     let quiet = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 300))
     if let Ok(_) = host.accept(mut listening, quiet) {

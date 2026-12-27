@@ -205,14 +205,52 @@ fn path_state(states: List[quic.PathState], id: u32) -> Option[quic.PathState] {
 fn path_refused[T](r: Result[T, iroh.Error], expected: quic.PathRefusal) -> bool {
     match r {
         Error(Quic(Path(got))) => got == expected,
-        _ => false,
+        Ok(..)
+            | Error(
+                iroh.Quic(
+                    quic.Config
+                        | quic.RetrySetting(..)
+                        | quic.AckSetting(..)
+                        | quic.PathSetting(..)
+                        | quic.Capacity(..)
+                        | quic.CidSetting(..)
+                        | quic.CidExhausted
+                        | quic.ReceiveWindow
+                        | quic.Limit
+                        | quic.Handshake(..)
+                        | quic.UnknownConnection
+                        | quic.UnknownStream
+                        | quic.StreamState
+                        | StreamReset(..)
+                        | quic.TooLarge(..)
+                        | quic.Unsupported
+                        | quic.Path(..),
+                )
+                    | iroh.Net(..)
+                    | iroh.Key(..)
+                    | iroh.Secret(..)
+                    | iroh.InvalidId
+                    | iroh.KeyMismatch
+                    | iroh.Role
+                    | iroh.NotAdmitted,
+            ) => false,
     }
 }
 
 fn not_admitted[T](r: Result[T, iroh.Error]) -> bool {
     match r {
         Error(NotAdmitted) => true,
-        _ => false,
+        Ok(..)
+            | Error(
+                iroh.Quic(..)
+                    | iroh.Net(..)
+                    | iroh.Key(..)
+                    | iroh.Secret(..)
+                    | iroh.InvalidId
+                    | iroh.KeyMismatch
+                    | iroh.Role
+                    | iroh.NotAdmitted,
+            ) => false,
     }
 }
 

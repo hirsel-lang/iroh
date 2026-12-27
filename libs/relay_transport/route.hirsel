@@ -54,7 +54,7 @@ fn in_prefix(rt: Routes, a: Addr) -> bool noalloc {
             a3,
             ..,
         ) => a0 == rt.prefix[0] && a1 == rt.prefix[1] && a2 == rt.prefix[2] && a3 == 0,
-        _ => false,
+        V4(..) => false,
     }
 }
 

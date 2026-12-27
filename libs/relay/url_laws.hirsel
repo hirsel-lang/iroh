@@ -32,14 +32,40 @@ fn dials(url: String, canonical: String, dial: String) {
 fn plaintext(url: String) {
     match relay.target(url) {
         Error(Plaintext) => {},
-        _ => failed("plaintext relay URL not refused", url),
+        Ok(..)
+            | Error(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => failed("plaintext relay URL not refused", url),
     }
 }
 
 fn bad_target(url: String) {
     match relay.target(url) {
         Error(BadUrl) => {},
-        _ => failed("relay URL not refused", url),
+        Ok(..)
+            | Error(
+                relay.BadUrl
+                    | relay.Plaintext
+                    | relay.Signing
+                    | relay.Socket(..)
+                    | relay.NoCommonVersion
+                    | relay.BadVersion
+                    | relay.AuthDenied(..)
+                    | relay.UnexpectedFrame(..)
+                    | relay.Malformed(..)
+                    | relay.TextMessage
+                    | relay.PeerClosed(..),
+            ) => failed("relay URL not refused", url),
     }
 }
 

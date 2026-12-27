@@ -107,7 +107,16 @@ pub fn redial_after(
         None if r.live && r.since == None => {
             r.since = Some(now)
         },
-        _ => {},
+        None
+            | Some(
+                relay_transport.Socket(..)
+                    | relay_transport.PeerClosed(..)
+                    | relay_transport.Displaced
+                    | relay_transport.Unanswered
+                    | relay_transport.Malformed(..)
+                    | relay_transport.TextMessage
+                    | relay_transport.Detached,
+            ) => {},
     }
     let due = match r.phase {
         Attached => return Attached,
@@ -138,7 +147,46 @@ pub fn redial_failed(mut r: Redialer, take e: relay.Error, now: u64) {
     }
     let unsent = match e {
         Socket(HttpStatus(_) | NoAddress | Network(Denied | Refused)) => true,
-        _ => false,
+        relay.BadUrl
+            | relay.Plaintext
+            | relay.Signing
+            | relay.Socket(
+                std.websocket.InvalidUrl
+                    | std.websocket.InvalidRequest
+                    | std.websocket.HeadTooLarge
+                    | std.websocket.BadResponse
+                    | std.websocket.HttpStatus(..)
+                    | std.websocket.UnexpectedProtocol
+                    | std.websocket.UnexpectedExtension(..)
+                    | std.websocket.MissingTrust
+                    | std.websocket.NoAddress
+                    | std.websocket.Network(
+                        Denied
+                            | Refused
+                            | Unreachable
+                            | InUse
+                            | Reset
+                            | TimedOut
+                            | Aborted
+                            | Other(..)
+                            | Tls(..)
+                            | BoundNotListening(..)
+                            | Oversize(..)
+                            | Exhausted
+                            | NoSpace,
+                    )
+                    | std.websocket.UnexpectedEof
+                    | std.websocket.InvalidFrame(..)
+                    | std.websocket.Protocol(..)
+                    | std.websocket.Closed,
+            )
+            | relay.NoCommonVersion
+            | relay.BadVersion
+            | relay.AuthDenied(..)
+            | relay.UnexpectedFrame(..)
+            | relay.Malformed(..)
+            | relay.TextMessage
+            | relay.PeerClosed(..) => false,
     }
     let last = match e {
         BadUrl | Plaintext | Signing | NoCommonVersion | BadVersion | AuthDenied(_) => true,
@@ -222,7 +270,12 @@ fn ended(mut r: Redialer, why: Fault, notice: Option[Restart], now: u64) {
     }
     let foreign = match why {
         Displaced => !explained(mut r, now),
-        _ => false,
+        relay_transport.Socket(..)
+            | relay_transport.PeerClosed(..)
+            | relay_transport.Unanswered
+            | relay_transport.Malformed(..)
+            | relay_transport.TextMessage
+            | relay_transport.Detached => false,
     }
     let (attached, waiting) = match r.phase {
         Attached => (true, false),

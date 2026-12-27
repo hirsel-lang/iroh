@@ -242,7 +242,7 @@ pub fn classify(moved_at: Option[u64], pending_at: u64, spans: List[Span]) -> Co
             Some(from) if from <= s.done_at && s.opened_at <= pending_at => {
                 c.partial += 1
             },
-            _ => list.push(mut c.apart, took),
+            None | Some(..) => list.push(mut c.apart, took),
         }
     }
     take c
@@ -496,7 +496,7 @@ pub fn run(
             }
             None
         },
-        Error(_) => None,
+        Error(Closed) => None,
     }
     let mut keys: List[Bytes] = list.with_capacity(plan.clients)
     let mut started = true
@@ -512,7 +512,7 @@ pub fn run(
             Error(Empty) => {
                 failure = Some(TimedOut(Start))
             },
-            Error(_) => {
+            Error(Closed) => {
                 failure = Some(Silent(i))
             },
         }
@@ -530,7 +530,7 @@ pub fn run(
                 Error(Empty) => {
                     failure = Some(TimedOut(Start))
                 },
-                Error(_) => {
+                Error(Closed) => {
                     failure = Some(Ended("the small-request peer ended before reporting its key"))
                 },
             }
@@ -538,7 +538,7 @@ pub fn run(
     }
     let go = match server_key {
         Some(sk) if started && unset(failure) => Some(clone(sk)),
-        _ => None,
+        None | Some(..) => None,
     }
     match go {
         Some(sk) => {
@@ -674,7 +674,7 @@ fn ended(rx: Receiver[Option[Bytes]], clock: Clock, until: u64) -> bool waits {
         match channel.receive_until(rx, At(clock, until)) {
             Ok(_) => (),
             Error(Empty) => return false,
-            Error(_) => return true,
+            Error(Closed) => return true,
         }
     }
 }
@@ -754,7 +754,16 @@ pkg fn label(e: iroh.Error) -> String {
             StreamReset(_) => "quic: stream reset",
             Capacity(_) => "quic: capacity",
             Handshake(_) => "quic: handshake",
-            _ => "quic: configuration",
+            quic.Config
+                | quic.RetrySetting(..)
+                | quic.AckSetting(..)
+                | quic.PathSetting(..)
+                | quic.CidSetting(..)
+                | quic.CidExhausted
+                | quic.ReceiveWindow
+                | quic.TooLarge(..)
+                | quic.Unsupported
+                | quic.Path(..) => "quic: configuration",
         },
         Net(_) => "socket error",
         Key(_) => "key error",
@@ -914,7 +923,8 @@ fn client(take p: ClientPlan) -> Result[ClientResult, Failure] waits {
     let target = match channel.receive_until(go, At(clock, deadline)) {
         Ok(Some(take t)) => take t,
         Error(Empty) => return Error(TimedOut(Start)),
-        _ => return Error(Ended("the run stopped before dialing")),
+        Ok(None | Some(..))
+            | Error(Empty | Closed) => return Error(Ended("the run stopped before dialing")),
     }
     let dialed_at = host.mono_ns(clock)
     let c = match iroh.dial(mut e, dialed_at, server_at, target) {
@@ -1004,7 +1014,17 @@ fn client(take p: ClientPlan) -> Result[ClientResult, Failure] waits {
                 Closed(h, reason) if h == c => {
                     failed = Some(closed(reason))
                 },
-                _ => (),
+                quic.Connected(..)
+                    | quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..)
+                    | quic.Closed(..) => (),
             }
         }
         list.clear(mut events)
@@ -1032,8 +1052,11 @@ fn client(take p: ClientPlan) -> Result[ClientResult, Failure] waits {
         while opened < run.streams && list.len(calls) < run.max_streams {
             let s = match iroh.open(mut e, c, true) {
                 Ok(s) => s,
-                Error(Quic(Limit)) => break,
-                Error(err) => return Error(Endpoint(label(err))),
+                Error(err) => if let Quic(Limit) = err {
+                    break
+                } else {
+                    return Error(Endpoint(label(err)))
+                },
             }
             opened += 1
             list.push(
@@ -1069,7 +1092,7 @@ fn client(take p: ClientPlan) -> Result[ClientResult, Failure] waits {
             let go_on = match resume {
                 Some(rx) => match channel.try_receive(rx) {
                     Error(Empty) => false,
-                    _ => true,
+                    Ok(..) | Error(Empty | Closed) => true,
                 },
                 None => true,
             }
@@ -1219,7 +1242,8 @@ fn small(take p: SmallPlan) -> Result[SmallResult, Failure] waits {
     let target = match channel.receive_until(go, At(clock, deadline)) {
         Ok(Some(take t)) => take t,
         Error(Empty) => return Error(TimedOut(Start)),
-        _ => return Error(Ended("the run stopped before dialing")),
+        Ok(None | Some(..))
+            | Error(Empty | Closed) => return Error(Ended("the run stopped before dialing")),
     }
     let dialed_at = host.mono_ns(clock)
     let c = match iroh.dial(mut e, dialed_at, server_at, target) {
@@ -1293,7 +1317,17 @@ fn small(take p: SmallPlan) -> Result[SmallResult, Failure] waits {
                 Closed(h, reason) if h == c => {
                     failed = Some(closed(reason))
                 },
-                _ => (),
+                quic.Connected(..)
+                    | quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..)
+                    | quic.Closed(..) => (),
             }
         }
         list.clear(mut events)
@@ -1328,8 +1362,11 @@ fn small(take p: SmallPlan) -> Result[SmallResult, Failure] waits {
             let opened_at = host.mono_ns(clock)
             let s = match iroh.open(mut e, c, true) {
                 Ok(s) => s,
-                Error(Quic(Limit)) => continue,
-                Error(err) => return Error(Endpoint(label(err))),
+                Error(err) => if let Quic(Limit) = err {
+                    continue
+                } else {
+                    return Error(Endpoint(label(err)))
+                },
             }
             list.push(
                 mut calls,
@@ -1405,7 +1442,10 @@ fn server(take p: ServerPlan) -> Result[Served, Failure] waits {
     let peers = match channel.receive_until(ids, At(clock, deadline)) {
         Ok(Some(take keys)) => take keys,
         Error(Empty) => return Error(TimedOut(Start)),
-        _ => return Ok(Served(connections: 0, streams: 0, small: 0, faults: list.new())),
+        Ok(None | Some(..))
+            | Error(
+                Empty | Closed,
+            ) => return Ok(Served(connections: 0, streams: 0, small: 0, faults: list.new())),
     }
     for k in peers.bulk {
         if let Error(err) = iroh.allow(mut e, k) {
@@ -1479,7 +1519,16 @@ fn server(take p: ServerPlan) -> Result[Served, Failure] waits {
                                 forget(mut answers, c)
                                 live = order.max(live, 1) - 1
                             },
-                            Error(_) => {
+                            Error(
+                                Endpoint(..)
+                                    | PeerClosed(..)
+                                    | Ended(..)
+                                    | Peer(..)
+                                    | Silent(..)
+                                    | TimedOut(..)
+                                    | Plan(..)
+                                    | Count(..),
+                            ) => {
                                 iroh.close(mut e, c, exchange.PROTOCOL_ERROR)
                                 forget(mut answers, c)
                                 live = order.max(live, 1) - 1
@@ -1496,7 +1545,11 @@ fn server(take p: ServerPlan) -> Result[Served, Failure] waits {
                     forget(mut answers, c)
                     live = order.max(live, 1) - 1
                 },
-                _ => (),
+                quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
         }
         list.clear(mut events)

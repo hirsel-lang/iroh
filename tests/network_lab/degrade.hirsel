@@ -378,7 +378,7 @@ fn collect(mut net: Access, now: u64) -> Option[Parcel] {
                 let len = list.len(p.data)
                     + match p.tcp {
                         Data(..) => CARRIER_OVERHEAD,
-                        _ => 0,
+                        network_lab.Plain | network_lab.Ack(..) => 0,
                     }
                 let slot = if p.outbound {
                     shaped(mut net.up, c, p.at, len)
@@ -885,7 +885,7 @@ fn deliver(mut lab: Lab, take p: Parcel) {
                 }
             }
         },
-        _ => (),
+        network_lab.Hello(..) | network_lab.Ping | network_lab.Pong => (),
     }
 }
 
@@ -1066,7 +1066,19 @@ fn measure(mut s: Side, now: u64, targets: List[Addr]) -> bool {
         Error(Exhausted) => {
             s.exhausted_at = Some(now)
         },
-        Error(_) => {
+        Error(
+            path_driver.Expired
+                | path_driver.Withdrawn
+                | path_driver.Rollback
+                | path_driver.ConnectionLost
+                | path_driver.Unauthorized
+                | path_driver.Unsupported
+                | path_driver.Unvalidated
+                | path_driver.Stale
+                | path_driver.NoProgress
+                | path_driver.Busy
+                | path_driver.Transport,
+        ) => {
             s.measure_at = now + 20 * MS
         },
     }
@@ -1350,7 +1362,35 @@ fn retire_gone(mut s: Side, now: u64) {
         i -= 1
         match quic.close_path(mut s.peer.ep, s.peer.handle, s.gone[i], 0, now) {
             Error(Path(LastPath)) => (),
-            _ => {
+            Ok(..)
+                | Error(
+                    quic.Config
+                        | quic.RetrySetting(..)
+                        | quic.AckSetting(..)
+                        | quic.PathSetting(..)
+                        | quic.Capacity(..)
+                        | quic.CidSetting(..)
+                        | quic.CidExhausted
+                        | quic.ReceiveWindow
+                        | quic.Limit
+                        | quic.Handshake(..)
+                        | quic.UnknownConnection
+                        | quic.UnknownStream
+                        | quic.StreamState
+                        | StreamReset(..)
+                        | quic.TooLarge(..)
+                        | quic.Unsupported
+                        | quic.Path(
+                            quic.NotNegotiated
+                                | quic.ServerOpen
+                                | quic.NotConfirmed
+                                | quic.NoPathId
+                                | quic.NoConnectionId
+                                | quic.UnknownPath
+                                | quic.Unvalidated
+                                | quic.LastPath,
+                        ),
+                ) => {
                 let _ = list.swap_remove(mut s.gone, i)
             },
         }

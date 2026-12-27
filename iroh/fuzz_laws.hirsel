@@ -113,17 +113,20 @@ fn fuzz_block_wire_framing_and_allocation_bounds(r: Random) {
     for step in [1u64, 2u64, 7u64, 65536u64] {
         match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, valid_wire, step) {
             Ok(Block(got)) => assert(got == sample),
-            _ => fail("valid chunked block response must succeed"),
+            Ok(iroh.Block(..) | iroh.Denied | iroh.Missing)
+                | Error(..) => fail("valid chunked block response must succeed"),
         }
     }
 
     match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, b"\x01", 1) {
         Ok(Denied) => {},
-        _ => fail("DENIED status must succeed"),
+        Ok(iroh.Block(..) | iroh.Denied | iroh.Missing)
+            | Error(..) => fail("DENIED status must succeed"),
     }
     match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, b"\x02", 1) {
         Ok(Missing) => {},
-        _ => fail("MISSING status must succeed"),
+        Ok(iroh.Block(..) | iroh.Denied | iroh.Missing)
+            | Error(..) => fail("MISSING status must succeed"),
     }
 
     let malformed_cases: List[
@@ -144,7 +147,14 @@ fn fuzz_block_wire_framing_and_allocation_bounds(r: Random) {
         let step = 1 + (block_fuzz_prng(mut st) % 3)
         match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, wire, step) {
             Error(Malformed) => {},
-            _ => fail("malformed block frame must return Malformed"),
+            Ok(..)
+                | Error(
+                    Endpoint(..)
+                        | iroh.TooLong(..)
+                        | iroh.Corrupt
+                        | iroh.Malformed
+                        | iroh.Abandoned(..),
+                ) => fail("malformed block frame must return Malformed"),
         }
     }
 
@@ -155,7 +165,14 @@ fn fuzz_block_wire_framing_and_allocation_bounds(r: Random) {
         for step in [1u64, 65536u64] {
             match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, wire, step) {
                 Error(Corrupt) => {},
-                _ => fail(
+                Ok(..)
+                    | Error(
+                        Endpoint(..)
+                            | iroh.TooLong(..)
+                            | iroh.Corrupt
+                            | iroh.Malformed
+                            | iroh.Abandoned(..),
+                    ) => fail(
                     "overrun past announced zero length must return Corrupt without underflow",
                 ),
             }
@@ -173,7 +190,14 @@ fn fuzz_block_wire_framing_and_allocation_bounds(r: Random) {
         65536,
     ) {
         Error(Corrupt) => {},
-        _ => fail(
+        Ok(..)
+            | Error(
+                Endpoint(..)
+                    | iroh.TooLong(..)
+                    | iroh.Corrupt
+                    | iroh.Malformed
+                    | iroh.Abandoned(..),
+            ) => fail(
             "huge announced length with short FIN must return Corrupt without pre-allocating",
         ),
     }
@@ -189,13 +213,27 @@ fn fuzz_block_wire_framing_and_allocation_bounds(r: Random) {
         65536,
     ) {
         Error(Corrupt) => {},
-        _ => fail("u64::MAX announced length with max=u64::MAX must not overflow or OOM"),
+        Ok(..)
+            | Error(
+                Endpoint(..)
+                    | iroh.TooLong(..)
+                    | iroh.Corrupt
+                    | iroh.Malformed
+                    | iroh.Abandoned(..),
+            ) => fail("u64::MAX announced length with max=u64::MAX must not overflow or OOM"),
     }
 
     let too_long_wire = make_found_frame(1025, b"")
     match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, too_long_wire, 1) {
         Error(TooLong(n)) => assert(n == 1025),
-        _ => fail("announced size > max must return TooLong"),
+        Ok(..)
+            | Error(
+                Endpoint(..)
+                    | iroh.TooLong(..)
+                    | iroh.Corrupt
+                    | iroh.Malformed
+                    | iroh.Abandoned(..),
+            ) => fail("announced size > max must return TooLong"),
     }
 
     let mut flipped = clone(sample)
@@ -203,7 +241,14 @@ fn fuzz_block_wire_framing_and_allocation_bounds(r: Random) {
     let bad_digest_wire = make_found_frame(list.len(flipped), flipped)
     match send_raw_response_and_fetch(mut h, sc, cc, sample_d, 1024, bad_digest_wire, 3) {
         Error(Corrupt) => {},
-        _ => fail("flipped block payload must fail digest verification with Corrupt"),
+        Ok(..)
+            | Error(
+                Endpoint(..)
+                    | iroh.TooLong(..)
+                    | iroh.Corrupt
+                    | iroh.Malformed
+                    | iroh.Abandoned(..),
+            ) => fail("flipped block payload must fail digest verification with Corrupt"),
     }
 
     let mut srv_hub = hub(result.unwrap(iroh.create(r, iroh.BLOCK_ALPN)), 5210)

@@ -100,7 +100,15 @@ fn refusal_and_revocation_isolate_peers(r: Random) {
                     list.push(mut delivered, clone(quic.payload_bytes(data)))
                     let _ = c
                 },
-                _ => (),
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.DatagramRoomChanged(..)
+                    | quic.Closed(..) => (),
             }
         }
         list.clear(mut h.events)
@@ -137,7 +145,14 @@ fn refusal_and_revocation_isolate_peers(r: Random) {
     let refused = option.unwrap(connected_handle(h.peers[2].events))
     match closed_reason(h.peers[2].events, refused) {
         Some(Application(code: code)) if code == iroh.REFUSED => (),
-        _ => fail("the refused peer saw no REFUSED close"),
+        None
+            | Some(
+                quic.Transport(..)
+                    | quic.Application(..)
+                    | quic.Idle
+                    | quic.Reset
+                    | quic.Refused(..),
+            ) => fail("the refused peer saw no REFUSED close"),
     }
     let denied_id = iroh.id(h.peers[0].e)
     let kept = option.unwrap(connected_handle(h.peers[1].events))

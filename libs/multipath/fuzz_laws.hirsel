@@ -194,7 +194,17 @@ fn fuzz_extension_frames_and_params_oracle() -> Result[(), ()] {
                     assert(scratch_ranges[base_len + i] == ack.ranges[i])
                 }
             },
-            _ => {
+            multipath.PathAbandon(..)
+                | multipath.PathStatusBackup(..)
+                | multipath.PathStatusAvailable(..)
+                | multipath.PathNewConnectionId(..)
+                | multipath.PathRetireConnectionId(..)
+                | multipath.MaxPathId(..)
+                | multipath.PathsBlocked(..)
+                | multipath.PathCidsBlocked(..)
+                | multipath.AddAddress(..)
+                | multipath.ReachOut(..)
+                | multipath.RemoveAddress(..) => {
                 assert(list.len(scratch_ranges) == base_len && dec_into.frame == f)
             },
         }
@@ -259,7 +269,28 @@ fn fuzz_extension_frames_and_params_oracle() -> Result[(), ()] {
                 list.append(mut non_canon, b"\x00\x00\x00\x00\x00\x00\x00\x00")
                 match multipath.decode_frame(non_canon, 0, list.len(non_canon)) {
                     Error(NonCanonicalFrameType(got)) => assert(got == ft),
-                    _ => fail("non-canonical frame type must fail"),
+                    Ok(..)
+                        | Error(
+                            multipath.Bounds
+                                | multipath.Truncated
+                                | multipath.VarintOverflow
+                                | multipath.PathIdOverflow(..)
+                                | multipath.InvalidValue
+                                | multipath.NonCanonicalFrameType(..)
+                                | multipath.UnknownFrameType(..)
+                                | multipath.FrameEncodingError(..)
+                                | multipath.MalformedParameter(..)
+                                | multipath.DuplicateParameter(..)
+                                | multipath.IllegalParameterValue(..)
+                                | multipath.ZeroLengthCidWithMultipath
+                                | multipath.ResumptionMismatch
+                                | multipath.WrongPacketSpace(..)
+                                | multipath.NotNegotiated(..)
+                                | multipath.WrongRole(..)
+                                | multipath.PathIdLimitExceeded(..)
+                                | multipath.SequenceLimitExceeded(..)
+                                | multipath.NoCapacity(..),
+                        ) => fail("non-canonical frame type must fail"),
                 }
             }
         }
@@ -274,7 +305,28 @@ fn fuzz_extension_frames_and_params_oracle() -> Result[(), ()] {
     list.push(mut huge_ack_count, 0u8)
     match multipath.decode_frame(huge_ack_count, 0, list.len(huge_ack_count)) {
         Error(FrameEncodingError(ft)) => assert(ft == multipath.FRAME_PATH_ACK),
-        _ => fail("amplified PATH_ACK range count must be rejected without OOM"),
+        Ok(..)
+            | Error(
+                multipath.Bounds
+                    | multipath.Truncated
+                    | multipath.VarintOverflow
+                    | multipath.PathIdOverflow(..)
+                    | multipath.InvalidValue
+                    | multipath.NonCanonicalFrameType(..)
+                    | multipath.UnknownFrameType(..)
+                    | multipath.FrameEncodingError(..)
+                    | multipath.MalformedParameter(..)
+                    | multipath.DuplicateParameter(..)
+                    | multipath.IllegalParameterValue(..)
+                    | multipath.ZeroLengthCidWithMultipath
+                    | multipath.ResumptionMismatch
+                    | multipath.WrongPacketSpace(..)
+                    | multipath.NotNegotiated(..)
+                    | multipath.WrongRole(..)
+                    | multipath.PathIdLimitExceeded(..)
+                    | multipath.SequenceLimitExceeded(..)
+                    | multipath.NoCapacity(..),
+            ) => fail("amplified PATH_ACK range count must be rejected without OOM"),
     }
 
     for i in 0u64 .. 1200 {
@@ -636,7 +688,24 @@ fn fuzz_multipath_registry_state_machine_oracle() -> Result[(), ()] {
     let rm_before = multipath.remote_max_path_id(big_r)
     match multipath.on_recv_frame(mut big_r, OneRtt, MaxPathId(max_path_id: 10)) {
         Error(PathCapacityExceeded) => assert(multipath.remote_max_path_id(big_r) == rm_before),
-        _ => fail("MaxPathId exceeding max_tracked_paths must fail atomically"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("MaxPathId exceeding max_tracked_paths must fail atomically"),
     }
     let _ = prev_rm
 
@@ -672,7 +741,24 @@ fn fuzz_multipath_registry_state_machine_oracle() -> Result[(), ()] {
             assert(multipath.active_remote_cid_seq(ret_r, 0) == active_before)
             assert(multipath.pending_retire_count(ret_r) == 2)
         },
-        _ => fail("switch_remote_cid over max_pending_retires must fail atomically"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("switch_remote_cid over max_pending_retires must fail atomically"),
     }
     match multipath.on_recv_frame(
         mut ret_r,
@@ -689,7 +775,24 @@ fn fuzz_multipath_registry_state_machine_oracle() -> Result[(), ()] {
             assert(multipath.active_remote_cid_seq(ret_r, 0) == active_before)
             assert(multipath.pending_retire_count(ret_r) == 2)
         },
-        _ => fail("retire-flood PathNewConnectionId must fail atomically"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("retire-flood PathNewConnectionId must fail atomically"),
     }
     Ok(())
 }

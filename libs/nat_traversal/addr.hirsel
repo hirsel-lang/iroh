@@ -15,7 +15,7 @@ pub fn to_ipv4_mapped(ip: Ip) -> Option[Ip] noalloc {
     match ip {
         V6(..) => match std.net.unmap_v4(ip) {
             V4(a, b, c, d) => Some(V4(a, b, c, d)),
-            _ => None,
+            V6(..) => None,
         },
         V4(..) => None,
     }

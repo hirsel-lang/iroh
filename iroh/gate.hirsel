@@ -24,14 +24,32 @@ fn event_handle(ev: quic.Event) -> quic.ConnectionHandle {
 fn is_connected(ev: quic.Event) -> bool {
     match ev {
         Connected(..) => true,
-        _ => false,
+        quic.Opened(..)
+            | quic.Readable(..)
+            | quic.EarlyDataRejected(..)
+            | quic.Writable(..)
+            | quic.Acked(..)
+            | quic.Reset(..)
+            | quic.Stopped(..)
+            | quic.Datagram(..)
+            | quic.DatagramRoomChanged(..)
+            | quic.Closed(..) => false,
     }
 }
 
 fn is_closed(ev: quic.Event) -> bool {
     match ev {
         Closed(..) => true,
-        _ => false,
+        quic.Connected(..)
+            | quic.Opened(..)
+            | quic.Readable(..)
+            | quic.EarlyDataRejected(..)
+            | quic.Writable(..)
+            | quic.Acked(..)
+            | quic.Reset(..)
+            | quic.Stopped(..)
+            | quic.Datagram(..)
+            | quic.DatagramRoomChanged(..) => false,
     }
 }
 

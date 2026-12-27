@@ -340,21 +340,21 @@ pub fn path_kind(p: NetworkPath) -> AddrKind noalloc {
 pub fn is_ip(addr: TransportAddr) -> bool noalloc {
     match addr {
         Ip(_) => true,
-        _ => false,
+        Relay(..) | Custom(..) => false,
     }
 }
 
 pub fn is_relay(addr: TransportAddr) -> bool noalloc {
     match addr {
         Relay(..) => true,
-        _ => false,
+        Ip(..) | Custom(..) => false,
     }
 }
 
 pub fn is_custom(addr: TransportAddr) -> bool noalloc {
     match addr {
         Custom(..) => true,
-        _ => false,
+        Ip(..) | Relay(..) => false,
     }
 }
 

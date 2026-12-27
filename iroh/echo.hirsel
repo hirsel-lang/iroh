@@ -52,7 +52,14 @@ pub fn echo_event(mut srv: EchoServer, ev: quic.Event) {
         Reset(c: c, s: s, ..) => forget(mut srv, Some(s), c),
         Stopped(c: c, s: s, ..) => forget(mut srv, Some(s), c),
         Closed(c, _) => forget(mut srv, None, c),
-        _ => (),
+        quic.Connected(..)
+            | quic.Opened(..)
+            | quic.Readable(..)
+            | quic.EarlyDataRejected(..)
+            | quic.Writable(..)
+            | quic.Acked(..)
+            | quic.Datagram(..)
+            | quic.DatagramRoomChanged(..) => (),
     }
 }
 

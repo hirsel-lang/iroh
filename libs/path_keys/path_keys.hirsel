@@ -104,7 +104,13 @@ pub fn cipher_limits(cipher: schedule.PacketCipher) -> Limits noalloc {
             confidentiality: NO_LIMIT,
             integrity: 1u64 << 36,
         ),
-        _ => Limits(update_at: 1u64 << 22, confidentiality: 1u64 << 23, integrity: 1u64 << 52),
+        Aes128CmHmacSha1_80
+            | Aes128Gcm
+            | Aes256Gcm => Limits(
+            update_at: 1u64 << 22,
+            confidentiality: 1u64 << 23,
+            integrity: 1u64 << 52,
+        ),
     }
 }
 
@@ -507,14 +513,16 @@ fn settle(
 ) -> Result[Opened, PathKeysError] {
     let length = match opened {
         Ok(n) => n,
-        Error(Tampered) => {
+        Error(e) => {
+            let Tampered = e else {
+                return Error(Packet(e))
+            }
             k.failed = int.saturating_add(k.failed, 1)
             if k.failed > k.limits.integrity {
                 return Error(Integrity)
             }
             return Error(Protection)
         },
-        Error(e) => return Error(Packet(e)),
     }
     let mut committed = false
     let mut answered = false
@@ -594,6 +602,14 @@ pub fn transport_code(e: PathKeysError) -> Option[u64] noalloc {
         KeyUpdate => Some(KEY_UPDATE_ERROR),
         Exhausted => Some(AEAD_LIMIT_REACHED),
         Integrity => Some(AEAD_LIMIT_REACHED),
-        _ => None,
+        Paths
+            | Unknown
+            | Present
+            | Range
+            | Blocked
+            | Protection
+            | Schedule(..)
+            | Packet(..)
+            | Capacity(..) => None,
     }
 }

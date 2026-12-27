@@ -87,7 +87,15 @@ fn step(
                     fail("the dialer's connection closed before its echo")
                 }
             },
-            _ => {},
+            quic.Opened(..)
+                | quic.Readable(..)
+                | quic.EarlyDataRejected(..)
+                | quic.Writable(..)
+                | quic.Acked(..)
+                | quic.Reset(..)
+                | quic.Stopped(..)
+                | quic.Datagram(..)
+                | quic.DatagramRoomChanged(..) => {},
         }
     }
     list.clear(mut a_events)
@@ -284,7 +292,19 @@ fn another_endpoint_cannot_use_the_login(n: Net, c: Clock, r: Random, tasks: Tas
     let _ = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut peer))
     match relay_transport.dial(mut a.t, mut stranger, host.mono_ns(c), peer) {
         Error(WrongEndpoint) => {},
-        _ => fail("a dial through another endpoint's login was accepted"),
+        Ok(..)
+            | Error(
+                relay_transport.Iroh(..)
+                    | relay_transport.Net(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Relay(..)
+                    | relay_transport.Wire(..),
+            ) => fail("a dial through another endpoint's login was accepted"),
     }
     let to = match relay_transport.route(mut a.t, peer) {
         Ok(addr) => addr,
@@ -294,7 +314,19 @@ fn another_endpoint_cannot_use_the_login(n: Net, c: Clock, r: Random, tasks: Tas
     for _ in 0u64 .. 20 {
         match relay_transport.drive(mut a.t, mut stranger, c, mut a.events, host.mono_ns(c) + MS) {
             Error(WrongEndpoint) => {},
-            _ => fail("a drive of another endpoint was accepted"),
+            Ok(..)
+                | Error(
+                    relay_transport.Iroh(..)
+                        | relay_transport.Net(..)
+                        | relay_transport.InvalidId
+                        | relay_transport.OwnId
+                        | relay_transport.RouteLimit
+                        | relay_transport.WrongEndpoint
+                        | relay_transport.WrongRelay
+                        | relay_transport.Config
+                        | relay_transport.Relay(..)
+                        | relay_transport.Wire(..),
+                ) => fail("a drive of another endpoint was accepted"),
         }
     }
     let seen = stop_relay(take hub)
@@ -403,14 +435,53 @@ fn relay_control_frames_take_effect(n: Net, c: Clock, r: Random, tasks: Tasks) w
             Error(Relay(Displaced)) => {
                 displaced = true
             },
-            Error(_) => fail("a displaced session failed with another error"),
+            Error(
+                relay_transport.Iroh(..)
+                    | relay_transport.Net(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Relay(
+                        relay_transport.Socket(..)
+                            | relay_transport.PeerClosed(..)
+                            | relay_transport.Displaced
+                            | relay_transport.Unanswered
+                            | relay_transport.Malformed(..)
+                            | relay_transport.TextMessage
+                            | relay_transport.Detached,
+                    )
+                    | relay_transport.Wire(..),
+            ) => fail("a displaced session failed with another error"),
         }
     }
     assert(displaced && !relay_transport.is_up(a.t))
     let _ = result.unwrap(iroh.dial(mut a.e, host.mono_ns(c), to, other))
     match relay_transport.drive(mut a.t, mut a.e, c, mut a.events, host.mono_ns(c) + MS) {
         Error(Relay(Displaced)) => {},
-        _ => fail("a relay-only drive without a session did not fail"),
+        Ok(..)
+            | Error(
+                relay_transport.Iroh(..)
+                    | relay_transport.Net(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Relay(
+                        relay_transport.Socket(..)
+                            | relay_transport.PeerClosed(..)
+                            | relay_transport.Displaced
+                            | relay_transport.Unanswered
+                            | relay_transport.Malformed(..)
+                            | relay_transport.TextMessage
+                            | relay_transport.Detached,
+                    )
+                    | relay_transport.Wire(..),
+            ) => fail("a relay-only drive without a session did not fail"),
     }
     assert(unsent(a.t) > 0)
     let seen = stop_relay(take hub)
@@ -467,7 +538,27 @@ fn silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks, sending: bool) waits 
     }
     match failed {
         Some(Relay(Unanswered)) => {},
-        _ => fail("a muted relay did not fault the session as unanswered"),
+        None
+            | Some(
+                relay_transport.Iroh(..)
+                    | relay_transport.Net(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Relay(
+                        relay_transport.Socket(..)
+                            | relay_transport.PeerClosed(..)
+                            | relay_transport.Displaced
+                            | relay_transport.Unanswered
+                            | relay_transport.Malformed(..)
+                            | relay_transport.TextMessage
+                            | relay_transport.Detached,
+                    )
+                    | relay_transport.Wire(..),
+            ) => fail("a muted relay did not fault the session as unanswered"),
     }
     let seen = stop_relay(take hub)
     let owed = if sending {
@@ -532,7 +623,17 @@ fn dead_relay_leaves_direct_udp_working(n: Net, c: Clock, r: Random, tasks: Task
             Error(Relay(_)) => {
                 faults += 1
             },
-            Error(_) => fail("the UDP side of a drive failed"),
+            Error(
+                relay_transport.Iroh(..)
+                    | relay_transport.Net(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Wire(..),
+            ) => fail("the UDP side of a drive failed"),
         }
         result.unwrap(iroh.drive(mut direct, c, mut c_udp, mut direct_events, host.mono_ns(c) + MS))
         step(mut x, mut a.e, mut a.events, mut direct, mut direct_events)

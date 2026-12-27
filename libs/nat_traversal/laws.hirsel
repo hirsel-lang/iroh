@@ -173,7 +173,29 @@ fn retry_delay_schedule_server_ipv6() -> Result[(), ()] {
     assert(!late.matched && nat_traversal.next_timeout_ns(s) == None)
     match nat_traversal.pop_pending_path_open(mut s, now) {
         Error(WrongConnectionSide) => {},
-        _ => fail("server must never pop pending path opens"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("server must never pop pending path opens"),
     }
     Ok(())
 }
@@ -252,7 +274,29 @@ fn explicit_admission_blocks_disclosure_and_route_use_in_both_roles() -> Result[
     // Pending client cannot disclose local addresses, accept routes, initiate rounds, or probe.
     match nat_traversal.add_local_address(mut c, c_addr) {
         Error(AdmissionPending) => {},
-        _ => fail("pending client must refuse add_local_address"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("pending client must refuse add_local_address"),
     }
     assert(list.len(result.unwrap(nat_traversal.local_addresses(c))) == 0)
     match nat_traversal.handle_frame(
@@ -263,16 +307,82 @@ fn explicit_admission_blocks_disclosure_and_route_use_in_both_roles() -> Result[
         false,
     ) {
         Error(AdmissionPending) => {},
-        _ => fail("pending client must refuse AddAddress"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("pending client must refuse AddAddress"),
     }
     assert(list.len(result.unwrap(nat_traversal.remote_addresses(c))) == 0)
     match nat_traversal.initiate_round(mut c, EPOCH, false) {
         Error(AdmissionPending) => {},
-        _ => fail("pending client must refuse initiate_round"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("pending client must refuse initiate_round"),
     }
     match nat_traversal.mark_probe_sent(mut c, EPOCH, s_addr, 11) {
         Error(AdmissionPending) => {},
-        _ => fail("pending client must refuse mark_probe_sent"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("pending client must refuse mark_probe_sent"),
     }
     match nat_traversal.handle_path_response(
         mut c,
@@ -281,14 +391,58 @@ fn explicit_admission_blocks_disclosure_and_route_use_in_both_roles() -> Result[
         11,
     ) {
         Error(AdmissionPending) => {},
-        _ => fail("pending client must refuse handle_path_response"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("pending client must refuse handle_path_response"),
     }
     assert(nat_traversal.next_probe_addr(c) == None)
 
     // Pending server cannot emit AddAddress or accept ReachOut.
     match nat_traversal.add_local_address(mut s, s_addr) {
         Error(AdmissionPending) => {},
-        _ => fail("pending server must refuse add_local_address"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("pending server must refuse add_local_address"),
     }
     assert(list.len(result.unwrap(nat_traversal.local_addresses(s))) == 0)
     match nat_traversal.handle_frame(
@@ -299,7 +453,29 @@ fn explicit_admission_blocks_disclosure_and_route_use_in_both_roles() -> Result[
         false,
     ) {
         Error(AdmissionPending) => {},
-        _ => fail("pending server must refuse ReachOut"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("pending server must refuse ReachOut"),
     }
     assert(nat_traversal.pending_probe_count(s) == 0)
     assert(nat_traversal.next_probe_addr(s) == None)
@@ -311,15 +487,81 @@ fn explicit_admission_blocks_disclosure_and_route_use_in_both_roles() -> Result[
     assert(nat_traversal.admission(s) == nat_traversal.Denied)
     match nat_traversal.decide_admission(mut c, nat_traversal.Allow) {
         Error(AdmissionAlreadyDecided) => {},
-        _ => fail("denied admission must not flip to Allow"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("denied admission must not flip to Allow"),
     }
     match nat_traversal.add_local_address(mut c, c_addr) {
         Error(AdmissionDenied) => {},
-        _ => fail("denied client must refuse add_local_address"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("denied client must refuse add_local_address"),
     }
     match nat_traversal.add_local_address(mut s, s_addr) {
         Error(AdmissionDenied) => {},
-        _ => fail("denied server must refuse add_local_address"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("denied server must refuse add_local_address"),
     }
     match nat_traversal.handle_frame(
         mut s,
@@ -329,7 +571,29 @@ fn explicit_admission_blocks_disclosure_and_route_use_in_both_roles() -> Result[
         false,
     ) {
         Error(AdmissionDenied) => {},
-        _ => fail("denied server must refuse ReachOut"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("denied server must refuse ReachOut"),
     }
     assert(nat_traversal.pending_probe_count(s) == 0)
     assert(!nat_traversal.should_send_challenge_with_response(c, false))
@@ -343,7 +607,29 @@ fn explicit_admission_blocks_disclosure_and_route_use_in_both_roles() -> Result[
     assert(!nat_traversal.should_send_challenge_with_response(s_ok, false))
     match nat_traversal.decide_admission(mut c_ok, nat_traversal.Deny) {
         Error(AdmissionAlreadyDecided) => {},
-        _ => fail("granted admission must not flip to Deny"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("granted admission must not flip to Deny"),
     }
     let add_f = option.unwrap(result.unwrap(nat_traversal.add_local_address(mut s_ok, s_addr)))
     assert(add_f == multipath.AddAddress(seq_no: 0, addr: s_addr))
@@ -368,11 +654,55 @@ fn negotiated_limits_and_invalid_configs_enforced() -> Result[(), ()] {
     result.unwrap(nat_traversal.decide_admission(mut off, nat_traversal.Allow))
     match nat_traversal.add_local_address(mut off, v4(1, 5000)) {
         Error(ExtensionNotNegotiated) => {},
-        _ => fail("unnegotiated state must refuse add_local_address"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("unnegotiated state must refuse add_local_address"),
     }
     match nat_traversal.initiate_round(mut off, EPOCH, false) {
         Error(ExtensionNotNegotiated) => {},
-        _ => fail("unnegotiated state must refuse initiate_round"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("unnegotiated state must refuse initiate_round"),
     }
 
     // Invalid manually constructed negotiated limits (0 or missing multipath) are refused.
@@ -386,7 +716,29 @@ fn negotiated_limits_and_invalid_configs_enforced() -> Result[(), ()] {
     )
     match nat_traversal.from_negotiated(bad_neg, nat_traversal.default_config()) {
         Error(InvalidNegotiatedLimits) => {},
-        _ => fail("NAT without multipath must be refused"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("NAT without multipath must be refused"),
     }
 
     let mut bad_cfg = nat_traversal.default_config()
@@ -394,7 +746,29 @@ fn negotiated_limits_and_invalid_configs_enforced() -> Result[(), ()] {
     let (c_neg, _) = negotiate_pair(2, 3)
     match nat_traversal.from_negotiated(c_neg, bad_cfg) {
         Error(InvalidConfig(_)) => {},
-        _ => fail("zero max_probe_attempts must be refused"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("zero max_probe_attempts must be refused"),
     }
 
     // Asymmetric limits: client allows 2 remotes & 3 locals; server allows 3 remotes & 2 locals.
@@ -413,7 +787,29 @@ fn negotiated_limits_and_invalid_configs_enforced() -> Result[(), ()] {
     )
     match nat_traversal.add_local_address(mut c, v4(4, 5004)) {
         Error(TooManyAddresses) => {},
-        _ => fail("client 4th local address must exceed cap 3"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("client 4th local address must exceed cap 3"),
     }
 
     // Server local cap = 2 (client's max_remote_nat_traversal_addresses).
@@ -428,7 +824,29 @@ fn negotiated_limits_and_invalid_configs_enforced() -> Result[(), ()] {
     )
     match nat_traversal.add_local_address(mut s, v4_alt(3, 6003)) {
         Error(TooManyAddresses) => {},
-        _ => fail("server 3rd local address must exceed cap 2"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("server 3rd local address must exceed cap 2"),
     }
 
     // Client remote cap = 2.
@@ -442,7 +860,29 @@ fn negotiated_limits_and_invalid_configs_enforced() -> Result[(), ()] {
     )
     match nat_traversal.handle_add_address(mut c, EPOCH, 2, v4_alt(3, 6003)) {
         Error(TooManyAddresses) => {},
-        _ => fail("client 3rd remote address must exceed cap 2"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("client 3rd remote address must exceed cap 2"),
     }
 
     // Server remote cap = 3 within one round; 4th distinct ReachOut fails with TooManyAddresses.
@@ -454,7 +894,29 @@ fn negotiated_limits_and_invalid_configs_enforced() -> Result[(), ()] {
     assert(!dup.queued)
     match nat_traversal.handle_reach_out(mut s, EPOCH, 1, v4(4, 5004), false) {
         Error(TooManyAddresses) => {},
-        _ => fail("server 4th remote in same round must exceed cap 3"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("server 4th remote in same round must exceed cap 3"),
     }
     Ok(())
 }
@@ -475,7 +937,49 @@ fn role_wire_space_and_frame_validation() -> Result[(), ()] {
         false,
     ) {
         Error(Wire(WrongRole(_))) => {},
-        _ => fail("server must reject AddAddress as Wire(WrongRole)"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(
+                        multipath.Bounds
+                            | multipath.Truncated
+                            | multipath.VarintOverflow
+                            | multipath.PathIdOverflow(..)
+                            | multipath.InvalidValue
+                            | multipath.NonCanonicalFrameType(..)
+                            | multipath.UnknownFrameType(..)
+                            | multipath.FrameEncodingError(..)
+                            | multipath.MalformedParameter(..)
+                            | multipath.DuplicateParameter(..)
+                            | multipath.IllegalParameterValue(..)
+                            | multipath.ZeroLengthCidWithMultipath
+                            | multipath.ResumptionMismatch
+                            | multipath.WrongPacketSpace(..)
+                            | multipath.NotNegotiated(..)
+                            | multipath.WrongRole(..)
+                            | multipath.PathIdLimitExceeded(..)
+                            | multipath.SequenceLimitExceeded(..)
+                            | multipath.NoCapacity(..),
+                    ),
+            ) => fail("server must reject AddAddress as Wire(WrongRole)"),
     }
     match nat_traversal.handle_frame(
         mut s,
@@ -485,7 +989,49 @@ fn role_wire_space_and_frame_validation() -> Result[(), ()] {
         false,
     ) {
         Error(Wire(WrongRole(_))) => {},
-        _ => fail("server must reject RemoveAddress as Wire(WrongRole)"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(
+                        multipath.Bounds
+                            | multipath.Truncated
+                            | multipath.VarintOverflow
+                            | multipath.PathIdOverflow(..)
+                            | multipath.InvalidValue
+                            | multipath.NonCanonicalFrameType(..)
+                            | multipath.UnknownFrameType(..)
+                            | multipath.FrameEncodingError(..)
+                            | multipath.MalformedParameter(..)
+                            | multipath.DuplicateParameter(..)
+                            | multipath.IllegalParameterValue(..)
+                            | multipath.ZeroLengthCidWithMultipath
+                            | multipath.ResumptionMismatch
+                            | multipath.WrongPacketSpace(..)
+                            | multipath.NotNegotiated(..)
+                            | multipath.WrongRole(..)
+                            | multipath.PathIdLimitExceeded(..)
+                            | multipath.SequenceLimitExceeded(..)
+                            | multipath.NoCapacity(..),
+                    ),
+            ) => fail("server must reject RemoveAddress as Wire(WrongRole)"),
     }
     match nat_traversal.handle_frame(
         mut c,
@@ -495,7 +1041,49 @@ fn role_wire_space_and_frame_validation() -> Result[(), ()] {
         false,
     ) {
         Error(Wire(WrongRole(_))) => {},
-        _ => fail("client must reject ReachOut as Wire(WrongRole)"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(
+                        multipath.Bounds
+                            | multipath.Truncated
+                            | multipath.VarintOverflow
+                            | multipath.PathIdOverflow(..)
+                            | multipath.InvalidValue
+                            | multipath.NonCanonicalFrameType(..)
+                            | multipath.UnknownFrameType(..)
+                            | multipath.FrameEncodingError(..)
+                            | multipath.MalformedParameter(..)
+                            | multipath.DuplicateParameter(..)
+                            | multipath.IllegalParameterValue(..)
+                            | multipath.ZeroLengthCidWithMultipath
+                            | multipath.ResumptionMismatch
+                            | multipath.WrongPacketSpace(..)
+                            | multipath.NotNegotiated(..)
+                            | multipath.WrongRole(..)
+                            | multipath.PathIdLimitExceeded(..)
+                            | multipath.SequenceLimitExceeded(..)
+                            | multipath.NoCapacity(..),
+                    ),
+            ) => fail("client must reject ReachOut as Wire(WrongRole)"),
     }
 
     // Non-1-RTT packet spaces rejected.
@@ -507,7 +1095,49 @@ fn role_wire_space_and_frame_validation() -> Result[(), ()] {
         false,
     ) {
         Error(Wire(WrongPacketSpace(_))) => {},
-        _ => fail("AddAddress in Handshake space must be rejected"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(
+                        multipath.Bounds
+                            | multipath.Truncated
+                            | multipath.VarintOverflow
+                            | multipath.PathIdOverflow(..)
+                            | multipath.InvalidValue
+                            | multipath.NonCanonicalFrameType(..)
+                            | multipath.UnknownFrameType(..)
+                            | multipath.FrameEncodingError(..)
+                            | multipath.MalformedParameter(..)
+                            | multipath.DuplicateParameter(..)
+                            | multipath.IllegalParameterValue(..)
+                            | multipath.ZeroLengthCidWithMultipath
+                            | multipath.ResumptionMismatch
+                            | multipath.WrongPacketSpace(..)
+                            | multipath.NotNegotiated(..)
+                            | multipath.WrongRole(..)
+                            | multipath.PathIdLimitExceeded(..)
+                            | multipath.SequenceLimitExceeded(..)
+                            | multipath.NoCapacity(..),
+                    ),
+            ) => fail("AddAddress in Handshake space must be rejected"),
     }
     match nat_traversal.handle_frame(
         mut s,
@@ -517,7 +1147,49 @@ fn role_wire_space_and_frame_validation() -> Result[(), ()] {
         false,
     ) {
         Error(Wire(WrongPacketSpace(_))) => {},
-        _ => fail("ReachOut in ZeroRtt space must be rejected"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(
+                        multipath.Bounds
+                            | multipath.Truncated
+                            | multipath.VarintOverflow
+                            | multipath.PathIdOverflow(..)
+                            | multipath.InvalidValue
+                            | multipath.NonCanonicalFrameType(..)
+                            | multipath.UnknownFrameType(..)
+                            | multipath.FrameEncodingError(..)
+                            | multipath.MalformedParameter(..)
+                            | multipath.DuplicateParameter(..)
+                            | multipath.IllegalParameterValue(..)
+                            | multipath.ZeroLengthCidWithMultipath
+                            | multipath.ResumptionMismatch
+                            | multipath.WrongPacketSpace(..)
+                            | multipath.NotNegotiated(..)
+                            | multipath.WrongRole(..)
+                            | multipath.PathIdLimitExceeded(..)
+                            | multipath.SequenceLimitExceeded(..)
+                            | multipath.NoCapacity(..),
+                    ),
+            ) => fail("ReachOut in ZeroRtt space must be rejected"),
     }
 
     // Non-NAT multipath frames rejected cleanly.
@@ -529,36 +1201,190 @@ fn role_wire_space_and_frame_validation() -> Result[(), ()] {
         false,
     ) {
         Error(UnexpectedFrame(_)) => {},
-        _ => fail("non-NAT frame must be rejected with UnexpectedFrame"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("non-NAT frame must be rejected with UnexpectedFrame"),
     }
 
     // Wrong-side API calls rejected.
     match nat_traversal.initiate_round(mut s, EPOCH, false) {
         Error(WrongConnectionSide) => {},
-        _ => fail("server must not initiate NAT round"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("server must not initiate NAT round"),
     }
     match nat_traversal.remote_addresses(s) {
         Error(WrongConnectionSide) => {},
-        _ => fail("server has no client remote_addresses list"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("server has no client remote_addresses list"),
     }
     match nat_traversal.check_remote_address(s, 0, a) {
         Error(WrongConnectionSide) => {},
-        _ => fail("server cannot check_remote_address"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("server cannot check_remote_address"),
     }
     match nat_traversal.push_pending_path_open(mut s, EPOCH, nat_traversal.four_tuple_remote(a)) {
         Error(WrongConnectionSide) => {},
-        _ => fail("server cannot push pending path opens"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("server cannot push pending path opens"),
     }
 
     // Invalid round 0 rejected.
     match nat_traversal.handle_reach_out(mut s, EPOCH, 0, a, false) {
         Error(InvalidRound) => {},
-        _ => fail("round 0 must be refused"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("round 0 must be refused"),
     }
     // Client cannot initiate round without any local addresses.
     match nat_traversal.initiate_round(mut c, EPOCH, false) {
         Error(NotEnoughAddresses) => {},
-        _ => fail("initiate_round without local addresses must return NotEnoughAddresses"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("initiate_round without local addresses must return NotEnoughAddresses"),
     }
     Ok(())
 }
@@ -594,13 +1420,57 @@ fn response_matching_spoof_resistance_replay_and_expiry() -> Result[(), ()] {
     // Duplicate live challenge refused.
     match nat_traversal.mark_probe_sent(mut c, EPOCH, p2, 0xaa01) {
         Error(DuplicateChallenge) => {},
-        _ => fail("duplicate challenge must be refused"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("duplicate challenge must be refused"),
     }
     result.unwrap(nat_traversal.mark_probe_sent(mut c, EPOCH, p2, 0xaa02))
     // Cap = 2 enforced.
     match nat_traversal.mark_probe_sent(mut c, EPOCH, s_addr1, 0xaa03) {
         Error(ChallengeLimitExceeded) => {},
-        _ => fail("3rd concurrent challenge must exceed cap 2"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("3rd concurrent challenge must exceed cap 2"),
     }
 
     // Wrong IP or wrong port does NOT match and does NOT consume the challenge.
@@ -650,7 +1520,29 @@ fn response_matching_spoof_resistance_replay_and_expiry() -> Result[(), ()] {
         0xaa02,
     ) {
         Error(PendingPathOpenLimitExceeded) => {},
-        _ => fail("2nd pending path open must exceed cap 1"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("2nd pending path open must exceed cap 1"),
     }
     // Challenge 0xaa02 was not consumed on PendingPathOpenLimitExceeded!
     assert(nat_traversal.sent_challenge_count(c) == 1)
@@ -683,7 +1575,29 @@ fn response_matching_spoof_resistance_replay_and_expiry() -> Result[(), ()] {
             assert(p == EPOCH + 2500 * MS_NS)
             assert(n == EPOCH + 2400 * MS_NS)
         },
-        _ => fail("clock rollback must return TimeWentBackwards"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("clock rollback must return TimeWentBackwards"),
     }
 
     // Server expired round ignores retransmitted ReachOut for same round, accepts strictly newer round.
@@ -708,7 +1622,29 @@ fn response_matching_spoof_resistance_replay_and_expiry() -> Result[(), ()] {
     assert(nat_traversal.next_timeout_ns(s) == None)
     match nat_traversal.handle_reach_out(mut s, EPOCH + 2800 * MS_NS, 4, v4(3, 8003), false) {
         Error(Closed) => {},
-        _ => fail("closed server must refuse ReachOut"),
+        Ok(..)
+            | Error(
+                nat_traversal.InvalidConfig(..)
+                    | nat_traversal.InvalidNegotiatedLimits
+                    | nat_traversal.ExtensionNotNegotiated
+                    | nat_traversal.WrongConnectionSide
+                    | nat_traversal.Closed
+                    | nat_traversal.AdmissionPending
+                    | nat_traversal.AdmissionDenied
+                    | nat_traversal.AdmissionAlreadyDecided
+                    | nat_traversal.TooManyAddresses
+                    | nat_traversal.NotEnoughAddresses
+                    | nat_traversal.InvalidRound
+                    | nat_traversal.InvalidSequence
+                    | nat_traversal.SequenceExhausted
+                    | nat_traversal.RoundExhausted
+                    | nat_traversal.DuplicateChallenge
+                    | nat_traversal.ChallengeLimitExceeded
+                    | nat_traversal.PendingPathOpenLimitExceeded
+                    | nat_traversal.TimeWentBackwards(..)
+                    | nat_traversal.UnexpectedFrame(..)
+                    | nat_traversal.Wire(..),
+            ) => fail("closed server must refuse ReachOut"),
     }
     Ok(())
 }

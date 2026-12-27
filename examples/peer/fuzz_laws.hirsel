@@ -47,7 +47,9 @@ fn fuzz_peer_id_line_and_cli_parsers() -> Result[(), ()] {
                 assert(string.as_bytes(txt) == raw)
             },
             Error(WeakKey) => {},
-            Error(_) => fail("64 lower hex digits must either parse or be WeakKey"),
+            Error(
+                cli.Length(..) | cli.NotHex(..),
+            ) => fail("64 lower hex digits must either parse or be WeakKey"),
         }
     }
 

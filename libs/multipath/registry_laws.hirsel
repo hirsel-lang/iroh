@@ -593,7 +593,28 @@ fn path_id_range_set_coalescing_and_bounds() -> Result[(), ()] {
     }
     match multipath.path_id_set_insert(mut s, 300) {
         Error(Bounds) => {},
-        _ => fail("exceeding max_ranges must fail with Bounds"),
+        Ok(..)
+            | Error(
+                multipath.Bounds
+                    | multipath.Truncated
+                    | multipath.VarintOverflow
+                    | multipath.PathIdOverflow(..)
+                    | multipath.InvalidValue
+                    | multipath.NonCanonicalFrameType(..)
+                    | multipath.UnknownFrameType(..)
+                    | multipath.FrameEncodingError(..)
+                    | multipath.MalformedParameter(..)
+                    | multipath.DuplicateParameter(..)
+                    | multipath.IllegalParameterValue(..)
+                    | multipath.ZeroLengthCidWithMultipath
+                    | multipath.ResumptionMismatch
+                    | multipath.WrongPacketSpace(..)
+                    | multipath.NotNegotiated(..)
+                    | multipath.WrongRole(..)
+                    | multipath.PathIdLimitExceeded(..)
+                    | multipath.SequenceLimitExceeded(..)
+                    | multipath.NoCapacity(..),
+            ) => fail("exceeding max_ranges must fail with Bounds"),
     }
     Ok(())
 }
@@ -887,7 +908,24 @@ fn issue_max_path_id_and_reordered_delivery() -> Result[(), ()] {
     // Client has remote CIDs for path 1, but remote_max_path_id is still 0, so open must block.
     match multipath.allocate_path_id(mut client) {
         Error(MaxPathIdReached) => {},
-        _ => fail("client must block before MAX_PATH_ID arrives"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("client must block before MAX_PATH_ID arrives"),
     }
     let _ = deliver_wire_to(mut client, pkt_max)
     ack_all_sent(mut server, sent_max)
@@ -945,7 +983,24 @@ fn abandon_cycle_non_reuse_and_late_cid_discard() -> Result[(), ()] {
     // Cannot locally abandon the last open path (path 0).
     match multipath.abandon_path(mut client, 0, 0, false) {
         Error(LastOpenPath) => {},
-        _ => fail("local abandon of last open path must fail"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("local abandon of last open path must fail"),
     }
 
     // Run 8 full abandon/reopen cycles across epochs (path IDs 0 -> 1 -> ... -> 8).
@@ -995,7 +1050,16 @@ fn abandon_cycle_non_reuse_and_late_cid_discard() -> Result[(), ()] {
                     fail("server did not replenish local_max_path_id on remote abandon")
                 }
             },
-            _ => fail("expected PathAbandonedByPeer on server"),
+            multipath.RecvNoChange
+                | multipath.RemoteMaxPathIdIncreased(..)
+                | multipath.PathsBlockedObserved(..)
+                | multipath.PathCidsBlockedObserved(..)
+                | multipath.RemoteCidStored(..)
+                | multipath.RemoteCidUpdated(..)
+                | multipath.RemoteCidRetiredImmediate(..)
+                | multipath.LocalCidRetired(..)
+                | multipath.LocalCidAlreadyRetired(..)
+                | multipath.IgnoredClosedPath(..) => fail("expected PathAbandonedByPeer on server"),
         }
         // Client receives server's echo PATH_ABANDON(current) -> replenishes client local_max_path_id.
         let c_res = result
@@ -1010,7 +1074,18 @@ fn abandon_cycle_non_reuse_and_late_cid_discard() -> Result[(), ()] {
                     fail("client did not replenish local_max_path_id on peer abandon echo")
                 }
             },
-            _ => fail("expected PathAbandonedByPeer on client echo"),
+            multipath.RecvNoChange
+                | multipath.RemoteMaxPathIdIncreased(..)
+                | multipath.PathsBlockedObserved(..)
+                | multipath.PathCidsBlockedObserved(..)
+                | multipath.RemoteCidStored(..)
+                | multipath.RemoteCidUpdated(..)
+                | multipath.RemoteCidRetiredImmediate(..)
+                | multipath.LocalCidRetired(..)
+                | multipath.LocalCidAlreadyRetired(..)
+                | multipath.IgnoredClosedPath(
+                    ..,
+                ) => fail("expected PathAbandonedByPeer on client echo"),
         }
         // Duplicate PATH_ABANDON must be ignored and must not double-replenish.
         if result
@@ -1042,7 +1117,24 @@ fn abandon_cycle_non_reuse_and_late_cid_discard() -> Result[(), ()] {
                     fail("wrong path_id on PathAlreadyClosed")
                 }
             },
-            _ => fail("server must refuse to reopen retired path ID"),
+            Ok(..)
+                | Error(
+                    multipath.Wire(..)
+                        | multipath.InvalidConfig
+                        | multipath.PathCapacityExceeded
+                        | multipath.CidLengthMismatch
+                        | multipath.DuplicateLocalCid
+                        | multipath.LocalCidLimitExceeded(..)
+                        | multipath.ServerCannotOpenPath
+                        | multipath.ClientCannotAcceptRemotePath
+                        | multipath.MaxPathIdReached
+                        | multipath.RemoteCidsExhausted(..)
+                        | multipath.PathAlreadyClosed(..)
+                        | multipath.LastOpenPath
+                        | multipath.ConnectionIdLimitExceeded(..)
+                        | multipath.ProtocolViolation(..)
+                        | multipath.UnhandledFrame(..),
+                ) => fail("server must refuse to reopen retired path ID"),
         }
         // Peer PATH_NEW_CONNECTION_ID for retired path is ignored.
         if result
@@ -1093,7 +1185,18 @@ fn abandon_cycle_non_reuse_and_late_cid_discard() -> Result[(), ()] {
                 fail("remote abandon of last path must report was_last_open_path")
             }
         },
-        _ => fail("expected PathAbandonedByPeer for last open path"),
+        multipath.RecvNoChange
+            | multipath.RemoteMaxPathIdIncreased(..)
+            | multipath.PathsBlockedObserved(..)
+            | multipath.PathCidsBlockedObserved(..)
+            | multipath.RemoteCidStored(..)
+            | multipath.RemoteCidUpdated(..)
+            | multipath.RemoteCidRetiredImmediate(..)
+            | multipath.LocalCidRetired(..)
+            | multipath.LocalCidAlreadyRetired(..)
+            | multipath.IgnoredClosedPath(
+                ..,
+            ) => fail("expected PathAbandonedByPeer for last open path"),
     }
     // Client can still open a fresh replacement path (monotonic ID = 9) during grace period!
     let replacement = result.unwrap(multipath.allocate_path_id(mut client))
@@ -1148,7 +1251,24 @@ fn control_frame_loss_ack_and_delayed_path_cids_blocked() -> Result[(), ()] {
     // Client tries to open path 1 before server CIDs arrive -> RemoteCidsExhausted + PATH_CIDS_BLOCKED(1, 0).
     match multipath.allocate_path_id(mut client) {
         Error(RemoteCidsExhausted(1)) => {},
-        _ => fail("expected RemoteCidsExhausted(1)"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("expected RemoteCidsExhausted(1)"),
     }
     let mut blocked_wire1: Bytes = list.new()
     let mut blocked_sent1: List[multipath.SentControlFrame] = list.new()
@@ -1201,7 +1321,24 @@ fn control_frame_loss_ack_and_delayed_path_cids_blocked() -> Result[(), ()] {
     }
     match multipath.allocate_path_id(mut client) {
         Error(MaxPathIdReached) => {},
-        _ => fail("expected MaxPathIdReached at path 3"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("expected MaxPathIdReached at path 3"),
     }
     let mut pb_wire1: Bytes = list.new()
     let mut pb_sent1: List[multipath.SentControlFrame] = list.new()
@@ -1336,18 +1473,129 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
     ))
     match multipath.registry_new(non_mp, cfg, c_init, s_init, None, 0) {
         Error(Wire(NotNegotiated(0))) => {},
-        _ => fail("non-multipath negotiation must fail"),
+        Ok(..)
+            | Error(
+                multipath.Wire(
+                    multipath.Bounds
+                        | multipath.Truncated
+                        | multipath.VarintOverflow
+                        | multipath.PathIdOverflow(..)
+                        | multipath.InvalidValue
+                        | multipath.NonCanonicalFrameType(..)
+                        | multipath.UnknownFrameType(..)
+                        | multipath.FrameEncodingError(..)
+                        | multipath.MalformedParameter(..)
+                        | multipath.DuplicateParameter(..)
+                        | multipath.IllegalParameterValue(..)
+                        | multipath.ZeroLengthCidWithMultipath
+                        | multipath.ResumptionMismatch
+                        | multipath.WrongPacketSpace(..)
+                        | multipath.NotNegotiated(..)
+                        | multipath.WrongRole(..)
+                        | multipath.PathIdLimitExceeded(..)
+                        | multipath.SequenceLimitExceeded(..)
+                        | multipath.NoCapacity(..),
+                )
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("non-multipath negotiation must fail"),
     }
 
     // Zero-length CIDs refused.
     let mp = mp_negotiated(Client, 3, 3)
     match multipath.registry_new(mp, cfg, b"", s_init, None, 0) {
         Error(Wire(ZeroLengthCidWithMultipath)) => {},
-        _ => fail("zero-length local CID must fail"),
+        Ok(..)
+            | Error(
+                multipath.Wire(
+                    multipath.Bounds
+                        | multipath.Truncated
+                        | multipath.VarintOverflow
+                        | multipath.PathIdOverflow(..)
+                        | multipath.InvalidValue
+                        | multipath.NonCanonicalFrameType(..)
+                        | multipath.UnknownFrameType(..)
+                        | multipath.FrameEncodingError(..)
+                        | multipath.MalformedParameter(..)
+                        | multipath.DuplicateParameter(..)
+                        | multipath.IllegalParameterValue(..)
+                        | multipath.ZeroLengthCidWithMultipath
+                        | multipath.ResumptionMismatch
+                        | multipath.WrongPacketSpace(..)
+                        | multipath.NotNegotiated(..)
+                        | multipath.WrongRole(..)
+                        | multipath.PathIdLimitExceeded(..)
+                        | multipath.SequenceLimitExceeded(..)
+                        | multipath.NoCapacity(..),
+                )
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("zero-length local CID must fail"),
     }
     match multipath.registry_new(mp, cfg, c_init, b"", None, 0) {
         Error(Wire(ZeroLengthCidWithMultipath)) => {},
-        _ => fail("zero-length remote CID must fail"),
+        Ok(..)
+            | Error(
+                multipath.Wire(
+                    multipath.Bounds
+                        | multipath.Truncated
+                        | multipath.VarintOverflow
+                        | multipath.PathIdOverflow(..)
+                        | multipath.InvalidValue
+                        | multipath.NonCanonicalFrameType(..)
+                        | multipath.UnknownFrameType(..)
+                        | multipath.FrameEncodingError(..)
+                        | multipath.MalformedParameter(..)
+                        | multipath.DuplicateParameter(..)
+                        | multipath.IllegalParameterValue(..)
+                        | multipath.ZeroLengthCidWithMultipath
+                        | multipath.ResumptionMismatch
+                        | multipath.WrongPacketSpace(..)
+                        | multipath.NotNegotiated(..)
+                        | multipath.WrongRole(..)
+                        | multipath.PathIdLimitExceeded(..)
+                        | multipath.SequenceLimitExceeded(..)
+                        | multipath.NoCapacity(..),
+                )
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("zero-length remote CID must fail"),
     }
 
     // Invalid config bounds refused.
@@ -1355,19 +1603,70 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
     bad_cfg.local_cid_limit = 1
     match multipath.registry_new(mp, bad_cfg, c_init, s_init, None, 0) {
         Error(InvalidConfig) => {},
-        _ => fail("local_cid_limit < 2 must fail"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("local_cid_limit < 2 must fail"),
     }
     bad_cfg = cfg
     bad_cfg.remote_cid_window = 9
     match multipath.registry_new(mp, bad_cfg, c_init, s_init, None, 0) {
         Error(InvalidConfig) => {},
-        _ => fail("remote_cid_window > 8 must fail"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("remote_cid_window > 8 must fail"),
     }
     bad_cfg = cfg
     bad_cfg.max_tracked_paths = 2
     match multipath.registry_new(mp, bad_cfg, c_init, s_init, None, 0) {
         Error(PathCapacityExceeded) => {},
-        _ => fail("initial paths > max_tracked_paths must fail"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("initial paths > max_tracked_paths must fail"),
     }
 
     let mut client = result.unwrap(multipath.registry_new(mp, cfg, c_init, s_init, None, 0))
@@ -1377,11 +1676,45 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
     // Role refusals.
     match multipath.allocate_path_id(mut server) {
         Error(ServerCannotOpenPath) => {},
-        _ => fail("server must not allocate path IDs"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("server must not allocate path IDs"),
     }
     match multipath.accept_remote_path(mut client, 1) {
         Error(ClientCannotAcceptRemotePath) => {},
-        _ => fail("client must not accept remote-initiated paths"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("client must not accept remote-initiated paths"),
     }
 
     // Packet space refusals (Initial/Handshake/ZeroRtt).
@@ -1395,7 +1728,44 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         mut dummy_sent,
     ) {
         Error(Wire(WrongPacketSpace(0))) => {},
-        _ => fail("write_control_frames outside OneRtt must fail"),
+        Ok(..)
+            | Error(
+                multipath.Wire(
+                    multipath.Bounds
+                        | multipath.Truncated
+                        | multipath.VarintOverflow
+                        | multipath.PathIdOverflow(..)
+                        | multipath.InvalidValue
+                        | multipath.NonCanonicalFrameType(..)
+                        | multipath.UnknownFrameType(..)
+                        | multipath.FrameEncodingError(..)
+                        | multipath.MalformedParameter(..)
+                        | multipath.DuplicateParameter(..)
+                        | multipath.IllegalParameterValue(..)
+                        | multipath.ZeroLengthCidWithMultipath
+                        | multipath.ResumptionMismatch
+                        | multipath.WrongPacketSpace(..)
+                        | multipath.NotNegotiated(..)
+                        | multipath.WrongRole(..)
+                        | multipath.PathIdLimitExceeded(..)
+                        | multipath.SequenceLimitExceeded(..)
+                        | multipath.NoCapacity(..),
+                )
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("write_control_frames outside OneRtt must fail"),
     }
     match multipath.on_recv_frame(mut client, Initial, multipath.MaxPathId(max_path_id: 5)) {
         Error(Wire(WrongPacketSpace(ft))) => {
@@ -1403,7 +1773,44 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
                 fail("wrong frame attribution for WrongPacketSpace")
             }
         },
-        _ => fail("on_recv_frame outside OneRtt must fail"),
+        Ok(..)
+            | Error(
+                multipath.Wire(
+                    multipath.Bounds
+                        | multipath.Truncated
+                        | multipath.VarintOverflow
+                        | multipath.PathIdOverflow(..)
+                        | multipath.InvalidValue
+                        | multipath.NonCanonicalFrameType(..)
+                        | multipath.UnknownFrameType(..)
+                        | multipath.FrameEncodingError(..)
+                        | multipath.MalformedParameter(..)
+                        | multipath.DuplicateParameter(..)
+                        | multipath.IllegalParameterValue(..)
+                        | multipath.ZeroLengthCidWithMultipath
+                        | multipath.ResumptionMismatch
+                        | multipath.WrongPacketSpace(..)
+                        | multipath.NotNegotiated(..)
+                        | multipath.WrongRole(..)
+                        | multipath.PathIdLimitExceeded(..)
+                        | multipath.SequenceLimitExceeded(..)
+                        | multipath.NoCapacity(..),
+                )
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("on_recv_frame outside OneRtt must fail"),
     }
 
     // Upstream cid_state.rs: retiring a queued (unsent) local CID is PROTOCOL_VIOLATION.
@@ -1432,7 +1839,19 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         multipath.PathRetireConnectionId(path_id: 0, sequence: 0),
     )) {
         LocalCidRetired(path_id: 0, sequence: 0, needs_replacement: true, ..) => {},
-        _ => fail("retiring sent seq 0 must succeed and request 1 replacement"),
+        multipath.RecvNoChange
+            | multipath.RemoteMaxPathIdIncreased(..)
+            | multipath.PathsBlockedObserved(..)
+            | multipath.PathCidsBlockedObserved(..)
+            | multipath.RemoteCidStored(..)
+            | multipath.RemoteCidUpdated(..)
+            | multipath.RemoteCidRetiredImmediate(..)
+            | multipath.LocalCidRetired(..)
+            | multipath.LocalCidAlreadyRetired(..)
+            | multipath.PathAbandonedByPeer(..)
+            | multipath.IgnoredClosedPath(
+                ..,
+            ) => fail("retiring sent seq 0 must succeed and request 1 replacement"),
     }
     let deficit_after_first = multipath.local_cid_deficit(client, 0)
     if deficit_after_first != deficit_before_retire + 1 {
@@ -1463,7 +1882,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
                 fail("retiring unsent CID must map to ERR_PROTOCOL_VIOLATION")
             }
         },
-        _ => fail("retiring queued unsent CID must fail"),
+        Ok(..) => fail("retiring queued unsent CID must fail"),
     }
 
     // PATH_CIDS_BLOCKED sequence & path_id limit violations.
@@ -1477,7 +1896,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
                 fail("PATH_CIDS_BLOCKED path_id > local_max must be PROTOCOL_VIOLATION")
             }
         },
-        _ => fail("PATH_CIDS_BLOCKED out-of-limit path_id must fail"),
+        Ok(..) => fail("PATH_CIDS_BLOCKED out-of-limit path_id must fail"),
     }
     // Active max on path 0 is seq 2, so next_seq == 3 is valid, next_seq == 4 is PROTOCOL_VIOLATION.
     if result
@@ -1501,7 +1920,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
                 fail("PATH_CIDS_BLOCKED next_seq > active_max + 1 must be PROTOCOL_VIOLATION")
             }
         },
-        _ => fail("PATH_CIDS_BLOCKED excessive next_seq must fail"),
+        Ok(..) => fail("PATH_CIDS_BLOCKED excessive next_seq must fail"),
     }
 
     // PATHS_BLOCKED & PATH_NEW_CONNECTION_ID limit / conflict / retire-flood refusals.
@@ -1511,7 +1930,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
                 fail("PATHS_BLOCKED > local_max_path_id must be PROTOCOL_VIOLATION")
             }
         },
-        _ => fail("PATHS_BLOCKED > local_max_path_id must fail"),
+        Ok(..) => fail("PATHS_BLOCKED > local_max_path_id must fail"),
     }
     match multipath.on_recv_frame(
         mut client,
@@ -1530,7 +1949,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
                 fail("PATH_NEW_CONNECTION_ID > local_max_path_id must be PROTOCOL_VIOLATION")
             }
         },
-        _ => fail("PATH_NEW_CONNECTION_ID > local_max_path_id must fail"),
+        Ok(..) => fail("PATH_NEW_CONNECTION_ID > local_max_path_id must fail"),
     }
     // Gap exceeding remote_cid_window (5) -> ERR_CONNECTION_ID_LIMIT_ERROR (0x09).
     match multipath.on_recv_frame(
@@ -1550,7 +1969,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
                 fail("window gap must map to ERR_CONNECTION_ID_LIMIT_ERROR")
             }
         },
-        _ => fail("window gap must fail"),
+        Ok(..) => fail("window gap must fail"),
     }
 
     // Retire flood past max_pending_retires -> ERR_CONNECTION_ID_LIMIT_ERROR (0x09).
@@ -1602,7 +2021,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
                 fail("retire flood must map to ERR_CONNECTION_ID_LIMIT_ERROR")
             }
         },
-        _ => fail("retire flood must fail"),
+        Ok(..) => fail("retire flood must fail"),
     }
 
     // Local supply guards: wrong length, duplicate CID across paths, unhandled frame.
@@ -1614,7 +2033,24 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         0,
     ) {
         Error(CidLengthMismatch) => {},
-        _ => fail("mismatched local CID length must fail"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("mismatched local CID length must fail"),
     }
     match multipath.supply_local_cid(
         mut client,
@@ -1624,7 +2060,24 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
         0,
     ) {
         Error(DuplicateLocalCid) => {},
-        _ => fail("duplicate local CID across paths must fail"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("duplicate local CID across paths must fail"),
     }
     match multipath.on_recv_frame(
         mut client,
@@ -1636,7 +2089,24 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
                 fail("wrong frame type on UnhandledFrame")
             }
         },
-        _ => fail("non-CID/path-ID frame must return UnhandledFrame"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("non-CID/path-ID frame must return UnhandledFrame"),
     }
 
     // PATH_CIDS_BLOCKED with next_seq > 0 before any CID is issued for an active path is refused.
@@ -1652,7 +2122,7 @@ fn protocol_violations_role_space_and_bound_refusals() -> Result[(), ()] {
                 )
             }
         },
-        _ => fail("PATH_CIDS_BLOCKED next_seq > 0 on uninitialized path must fail"),
+        Ok(..) => fail("PATH_CIDS_BLOCKED next_seq > 0 on uninitialized path must fail"),
     }
     if result
         .unwrap(multipath.on_recv_frame(
@@ -1683,7 +2153,24 @@ fn rotation_loss_draining_retire_and_server_send_blocking() -> Result[(), ()] {
     }
     match multipath.require_remote_cid_for_send(mut server, 1) {
         Error(RemoteCidsExhausted(1)) => {},
-        _ => fail("expected RemoteCidsExhausted(1) on server without client CIDs"),
+        Ok(..)
+            | Error(
+                multipath.Wire(..)
+                    | multipath.InvalidConfig
+                    | multipath.PathCapacityExceeded
+                    | multipath.CidLengthMismatch
+                    | multipath.DuplicateLocalCid
+                    | multipath.LocalCidLimitExceeded(..)
+                    | multipath.ServerCannotOpenPath
+                    | multipath.ClientCannotAcceptRemotePath
+                    | multipath.MaxPathIdReached
+                    | multipath.RemoteCidsExhausted(..)
+                    | multipath.PathAlreadyClosed(..)
+                    | multipath.LastOpenPath
+                    | multipath.ConnectionIdLimitExceeded(..)
+                    | multipath.ProtocolViolation(..)
+                    | multipath.UnhandledFrame(..),
+            ) => fail("expected RemoteCidsExhausted(1) on server without client CIDs"),
     }
     // discard_remote_cids must refuse to wipe an active non-abandoned path.
     if multipath.discard_remote_cids(mut server, 0) {
@@ -1720,7 +2207,17 @@ fn rotation_loss_draining_retire_and_server_send_blocking() -> Result[(), ()] {
                 fail("retransmitted frame violated retire_prior_to <= sequence")
             }
         },
-        _ => fail("expected PathNewConnectionId frame"),
+        multipath.PathAck(..)
+            | multipath.PathAbandon(..)
+            | multipath.PathStatusBackup(..)
+            | multipath.PathStatusAvailable(..)
+            | multipath.PathRetireConnectionId(..)
+            | multipath.MaxPathId(..)
+            | multipath.PathsBlocked(..)
+            | multipath.PathCidsBlocked(..)
+            | multipath.AddAddress(..)
+            | multipath.ReachOut(..)
+            | multipath.RemoveAddress(..) => fail("expected PathNewConnectionId frame"),
     }
 
     // Abandon path 1 (still draining, not discarded), then receive PATH_RETIRE_CONNECTION_ID(1, 0):
@@ -1740,7 +2237,19 @@ fn rotation_loss_draining_retire_and_server_send_blocking() -> Result[(), ()] {
                 fail("retiring CID on abandoned path must unmap without replacement")
             }
         },
-        _ => fail("expected LocalCidRetired for draining path 1"),
+        multipath.RecvNoChange
+            | multipath.RemoteMaxPathIdIncreased(..)
+            | multipath.PathsBlockedObserved(..)
+            | multipath.PathCidsBlockedObserved(..)
+            | multipath.RemoteCidStored(..)
+            | multipath.RemoteCidUpdated(..)
+            | multipath.RemoteCidRetiredImmediate(..)
+            | multipath.LocalCidRetired(..)
+            | multipath.LocalCidAlreadyRetired(..)
+            | multipath.PathAbandonedByPeer(..)
+            | multipath.IgnoredClosedPath(
+                ..,
+            ) => fail("expected LocalCidRetired for draining path 1"),
     }
     if multipath.local_cid_deficit(server, 1) != 0 {
         fail("retiring CID on abandoned path must not increase deficit")

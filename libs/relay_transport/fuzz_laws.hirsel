@@ -175,7 +175,15 @@ fn fuzz_routes_and_redialer_state_machine_oracle(r: Random) -> Result[(), ()] {
                 Wait(until) => assert(until > now),
                 Dial(deadline) => assert(deadline >= now),
                 Halted(Detached) => assert(detached),
-                _ => {},
+                relay_transport.Attached
+                    | relay_transport.Dialing
+                    | relay_transport.Wait(..)
+                    | relay_transport.Dial(..)
+                    | relay_transport.Halted(
+                        relay_transport.Detached
+                            | relay_transport.Displaced
+                            | relay_transport.Refused(..),
+                    ) => {},
             }
         } else if op == 3 {
             let e = clone(dial_errs[fuzz_rt_next(mut st) % list.len(dial_errs)])
@@ -190,12 +198,28 @@ fn fuzz_routes_and_redialer_state_machine_oracle(r: Random) -> Result[(), ()] {
             detached = true
             match redial_after(mut d, Some(Detached), None, now) {
                 Halted(Detached) => {},
-                _ => fail("Detached fault must halt"),
+                relay_transport.Attached
+                    | relay_transport.Dialing
+                    | relay_transport.Wait(..)
+                    | relay_transport.Dial(..)
+                    | relay_transport.Halted(
+                        relay_transport.Detached
+                            | relay_transport.Displaced
+                            | relay_transport.Refused(..),
+                    ) => fail("Detached fault must halt"),
             }
             network_changed(mut d, now + S)
             match redial_after(mut d, None, None, now + S) {
                 Halted(Detached) => {},
-                _ => fail("Detached halt must stay halted after network_changed"),
+                relay_transport.Attached
+                    | relay_transport.Dialing
+                    | relay_transport.Wait(..)
+                    | relay_transport.Dial(..)
+                    | relay_transport.Halted(
+                        relay_transport.Detached
+                            | relay_transport.Displaced
+                            | relay_transport.Refused(..),
+                    ) => fail("Detached halt must stay halted after network_changed"),
             }
         }
         assert(list.len(d.strays) <= MAX_STRAYS)
@@ -219,12 +243,19 @@ fn fuzz_routes_and_redialer_state_machine_oracle(r: Random) -> Result[(), ()] {
     match redial_after(mut edge, Some(Unanswered), extreme, near_max) {
         Wait(until) => assert(until == MAX_U64),
         Dial(deadline) => assert(deadline == MAX_U64),
-        _ => fail("extreme Restart near u64::MAX must saturate cleanly"),
+        relay_transport.Attached
+            | relay_transport.Dialing
+            | relay_transport.Halted(
+                ..,
+            ) => fail("extreme Restart near u64::MAX must saturate cleanly"),
     }
     network_changed(mut edge, near_max)
     match redial_after(mut edge, None, None, near_max) {
         Dial(deadline) => assert(deadline == MAX_U64),
-        _ => fail("Dial near u64::MAX must saturate cleanly"),
+        relay_transport.Attached
+            | relay_transport.Dialing
+            | relay_transport.Wait(..)
+            | relay_transport.Halted(..) => fail("Dial near u64::MAX must saturate cleanly"),
     }
     Ok(())
 }

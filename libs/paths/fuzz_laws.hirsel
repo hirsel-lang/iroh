@@ -64,7 +64,13 @@ fn fuzz_assert_pm_actions(
                     assert(adm == Granted)
                 }
             },
-            _ => {},
+            paths.SetPathStatus(..)
+                | paths.ClosePath(..)
+                | paths.SetPathIdleTimeout(..)
+                | paths.PingPath(..)
+                | paths.WithdrawLocalCandidate(..)
+                | paths.CloseConnection(..)
+                | paths.EmitObservation(..) => {},
         }
     }
 }
@@ -99,7 +105,23 @@ fn fuzz_path_manager_and_candidates_state_machine_oracle() -> Result[(), ()] {
             assert(paths.candidate_len(pool) == 0)
             assert(paths.candidate_pending_resolves(pool) == 1)
         },
-        _ => fail("candidate_insert_many must roll back atomically on relay limit error"),
+        Ok(..)
+            | Error(
+                paths.InvalidConfig(..)
+                    | paths.UnknownConnection(..)
+                    | paths.DuplicateConnection(..)
+                    | paths.UnknownPath(..)
+                    | paths.PathLimitExceeded(..)
+                    | paths.CandidateLimitExceeded(..)
+                    | paths.LocalCandidateLimitExceeded(..)
+                    | paths.RemoteNatCandidateLimitExceeded(..)
+                    | paths.RelayCandidateLimitExceeded(..)
+                    | paths.ConnectionLimitExceeded(..)
+                    | paths.MultipathNotNegotiated(..)
+                    | paths.ServerCannotOpenPath(..)
+                    | paths.TimeWentBackwards(..)
+                    | paths.AdmissionAlreadyDecided(..),
+            ) => fail("candidate_insert_many must roll back atomically on relay limit error"),
     }
 
     let mut p_now = 200u64
@@ -422,7 +444,23 @@ fn fuzz_path_manager_and_candidates_state_machine_oracle() -> Result[(), ()] {
     let _ = result.unwrap(paths.on_timer(mut m, now))
     match paths.on_timer(mut m, now - 1) {
         Error(TimeWentBackwards(..)) => {},
-        _ => fail("clock rollback in PathManager must fail"),
+        Ok(..)
+            | Error(
+                paths.InvalidConfig(..)
+                    | paths.UnknownConnection(..)
+                    | paths.DuplicateConnection(..)
+                    | paths.UnknownPath(..)
+                    | paths.PathLimitExceeded(..)
+                    | paths.CandidateLimitExceeded(..)
+                    | paths.LocalCandidateLimitExceeded(..)
+                    | paths.RemoteNatCandidateLimitExceeded(..)
+                    | paths.RelayCandidateLimitExceeded(..)
+                    | paths.ConnectionLimitExceeded(..)
+                    | paths.MultipathNotNegotiated(..)
+                    | paths.ServerCannotOpenPath(..)
+                    | paths.TimeWentBackwards(..)
+                    | paths.AdmissionAlreadyDecided(..),
+            ) => fail("clock rollback in PathManager must fail"),
     }
 
     let mut reg_m = result.unwrap(paths.new(cfg))
@@ -474,7 +512,23 @@ fn fuzz_path_manager_and_candidates_state_machine_oracle() -> Result[(), ()] {
             assert(paths.connection_count(reg_m) == 1)
             assert(paths.connection_mode(reg_m, paths.conn_id(2)) == None)
         },
-        _ => fail("failed ConnectionAdded must not leave ghost connection"),
+        Ok(..)
+            | Error(
+                paths.InvalidConfig(..)
+                    | paths.UnknownConnection(..)
+                    | paths.DuplicateConnection(..)
+                    | paths.UnknownPath(..)
+                    | paths.PathLimitExceeded(..)
+                    | paths.CandidateLimitExceeded(..)
+                    | paths.LocalCandidateLimitExceeded(..)
+                    | paths.RemoteNatCandidateLimitExceeded(..)
+                    | paths.RelayCandidateLimitExceeded(..)
+                    | paths.ConnectionLimitExceeded(..)
+                    | paths.MultipathNotNegotiated(..)
+                    | paths.ServerCannotOpenPath(..)
+                    | paths.TimeWentBackwards(..)
+                    | paths.AdmissionAlreadyDecided(..),
+            ) => fail("failed ConnectionAdded must not leave ghost connection"),
     }
 
     match paths.step(
@@ -490,7 +544,23 @@ fn fuzz_path_manager_and_candidates_state_machine_oracle() -> Result[(), ()] {
         Error(RelayCandidateLimitExceeded(2)) => {
             assert(list.len(paths.open_paths(reg_m, paths.conn_id(1))) == 2)
         },
-        _ => fail("failed PathValidated must not leave ghost path"),
+        Ok(..)
+            | Error(
+                paths.InvalidConfig(..)
+                    | paths.UnknownConnection(..)
+                    | paths.DuplicateConnection(..)
+                    | paths.UnknownPath(..)
+                    | paths.PathLimitExceeded(..)
+                    | paths.CandidateLimitExceeded(..)
+                    | paths.LocalCandidateLimitExceeded(..)
+                    | paths.RemoteNatCandidateLimitExceeded(..)
+                    | paths.RelayCandidateLimitExceeded(..)
+                    | paths.ConnectionLimitExceeded(..)
+                    | paths.MultipathNotNegotiated(..)
+                    | paths.ServerCannotOpenPath(..)
+                    | paths.TimeWentBackwards(..)
+                    | paths.AdmissionAlreadyDecided(..),
+            ) => fail("failed PathValidated must not leave ghost path"),
     }
 
     let mut rt_now = 500u64

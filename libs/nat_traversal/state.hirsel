@@ -745,7 +745,17 @@ pub fn handle_frame(
     }
     match frame {
         AddAddress(..) | RemoveAddress(..) | ReachOut(..) => {},
-        _ => return Error(UnexpectedFrame(multipath.frame_type(frame))),
+        multipath.PathAck(..)
+            | multipath.PathAbandon(..)
+            | multipath.PathStatusBackup(..)
+            | multipath.PathStatusAvailable(..)
+            | multipath.PathNewConnectionId(..)
+            | multipath.PathRetireConnectionId(..)
+            | multipath.MaxPathId(..)
+            | multipath.PathsBlocked(..)
+            | multipath.PathCidsBlocked(
+                ..,
+            ) => return Error(UnexpectedFrame(multipath.frame_type(frame))),
     }
     if let Error(w) = multipath.validate_recv_frame(s.negotiated, space, frame) {
         return Error(Wire(w))
@@ -763,7 +773,15 @@ pub fn handle_frame(
             let outcome = handle_reach_out(mut s, now_ns, round, addr, ipv6)?
             Ok(ReachOutHandled(outcome))
         },
-        _ => Error(UnexpectedFrame(multipath.frame_type(frame))),
+        multipath.PathAck(..)
+            | multipath.PathAbandon(..)
+            | multipath.PathStatusBackup(..)
+            | multipath.PathStatusAvailable(..)
+            | multipath.PathNewConnectionId(..)
+            | multipath.PathRetireConnectionId(..)
+            | multipath.MaxPathId(..)
+            | multipath.PathsBlocked(..)
+            | multipath.PathCidsBlocked(..) => Error(UnexpectedFrame(multipath.frame_type(frame))),
     }
 }
 

@@ -50,14 +50,34 @@ pub fn frame_type(f: ExtensionFrame) -> u64 noalloc {
 pub fn is_ack_eliciting(f: ExtensionFrame) -> bool noalloc {
     match f {
         PathAck(_) => false,
-        _ => true,
+        multipath.PathAbandon(..)
+            | multipath.PathStatusBackup(..)
+            | multipath.PathStatusAvailable(..)
+            | multipath.PathNewConnectionId(..)
+            | multipath.PathRetireConnectionId(..)
+            | multipath.MaxPathId(..)
+            | multipath.PathsBlocked(..)
+            | multipath.PathCidsBlocked(..)
+            | multipath.AddAddress(..)
+            | multipath.ReachOut(..)
+            | multipath.RemoveAddress(..) => true,
     }
 }
 
 pub fn is_probing_frame(f: ExtensionFrame) -> bool noalloc {
     match f {
         PathNewConnectionId(_) => true,
-        _ => false,
+        multipath.PathAck(..)
+            | multipath.PathAbandon(..)
+            | multipath.PathStatusBackup(..)
+            | multipath.PathStatusAvailable(..)
+            | multipath.PathRetireConnectionId(..)
+            | multipath.MaxPathId(..)
+            | multipath.PathsBlocked(..)
+            | multipath.PathCidsBlocked(..)
+            | multipath.AddAddress(..)
+            | multipath.ReachOut(..)
+            | multipath.RemoveAddress(..) => false,
     }
 }
 
@@ -750,7 +770,15 @@ pub fn validate_send_frame(
             }
             Ok(())
         },
-        _ => {
+        multipath.PathAck(..)
+            | multipath.PathAbandon(..)
+            | multipath.PathStatusBackup(..)
+            | multipath.PathStatusAvailable(..)
+            | multipath.PathNewConnectionId(..)
+            | multipath.PathRetireConnectionId(..)
+            | multipath.MaxPathId(..)
+            | multipath.PathsBlocked(..)
+            | multipath.PathCidsBlocked(..) => {
             if state.multipath == None {
                 return Error(NotNegotiated(ft))
             }

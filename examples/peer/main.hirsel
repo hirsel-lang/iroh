@@ -86,7 +86,9 @@ fn read_peer(input: Stdin, clock: Clock) -> Result[Bytes, Failure] waits {
             },
             Ok(_) => (),
             Error(TimedOut) => return Error(Failure("no peer id on stdin within 300 s")),
-            Error(_) => return Error(Failure("stdin could not be read")),
+            Error(
+                Aborted | Other(..) | NoSpace,
+            ) => return Error(Failure("stdin could not be read")),
         }
     }
     Error(Failure("no peer id on stdin"))
@@ -145,7 +147,15 @@ fn step(
             host.sleep_until(clock, until)
             Ok(())
         },
-        Error(_) => Error(Failure("the endpoint failed while driving the socket")),
+        Error(
+            iroh.Quic(..)
+                | iroh.Key(..)
+                | iroh.Secret(..)
+                | iroh.InvalidId
+                | iroh.KeyMismatch
+                | iroh.Role
+                | iroh.NotAdmitted,
+        ) => Error(Failure("the endpoint failed while driving the socket")),
     }
 }
 
@@ -373,7 +383,10 @@ fn serve(
                     }
                     return Error(Failure("the connection ended with \(closed_reason(reason))"))
                 },
-                _ => (),
+                quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
         }
         if received && !queued {
@@ -498,7 +511,11 @@ fn exchange(
                         "the connection closed before the echo: \(closed_reason(reason))",
                     ))
                 },
-                _ => (),
+                quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
         }
         if let Some(s) = stream {

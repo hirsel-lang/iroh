@@ -25,7 +25,7 @@ fn fuzz_pair_suite(
             list.append(mut h2, list.slice(hello_hash(), 0, 16))
             (take h1, take h2)
         },
-        _ => (hello_hash(), finished_hash()),
+        Aes128GcmSha256 | ChaCha20Poly1305Sha256 => (hello_hash(), finished_hash()),
     }
     let prof: schedule.Profile13 = QuicMultipath(suite)
     let mut client = result.unwrap(schedule.tls13(prof, Client, take client_share, sp, hh))
@@ -151,11 +151,13 @@ fn fuzz_path_keys_schedule_and_tamper_oracle() -> Result[(), ()] {
                         pkt.aad_len,
                         mut dst_tamper,
                     ) {
-                        Error(Protection) => {
+                        Error(e) => {
+                            let Protection = e else {
+                                fail("bit-flipped packet error: \(name(e))")
+                            }
                             assert(path_keys.counts(s).failed == before_fail + 1)
                             assert(dst_tamper == b"sentinel")
                         },
-                        Error(e) => fail("bit-flipped packet error: \(name(e))"),
                         Ok(_) => fail("bit-flipped packet unexpectedly authenticated!"),
                     }
                     let mut out_buf = clone(pkt.wire)
@@ -185,7 +187,18 @@ fn fuzz_path_keys_schedule_and_tamper_oracle() -> Result[(), ()] {
                                 }
                             }
                         },
-                        Error(_) => fail("unexpected open error on valid packet"),
+                        Error(
+                            path_keys.Paths
+                                | path_keys.Unknown
+                                | path_keys.Present
+                                | path_keys.Range
+                                | path_keys.Blocked
+                                | path_keys.Exhausted
+                                | path_keys.Integrity
+                                | path_keys.Schedule(..)
+                                | path_keys.Packet(..)
+                                | path_keys.Capacity(..),
+                        ) => fail("unexpected open error on valid packet"),
                     }
                 } else {
                     let before_fail = path_keys.counts(c).failed
@@ -201,11 +214,13 @@ fn fuzz_path_keys_schedule_and_tamper_oracle() -> Result[(), ()] {
                         pkt.aad_len,
                         mut dst_tamper,
                     ) {
-                        Error(Protection) => {
+                        Error(e) => {
+                            let Protection = e else {
+                                fail("bit-flipped packet error: \(name(e))")
+                            }
                             assert(path_keys.counts(c).failed == before_fail + 1)
                             assert(dst_tamper == b"sentinel")
                         },
-                        Error(e) => fail("bit-flipped packet error: \(name(e))"),
                         Ok(_) => fail("bit-flipped packet unexpectedly authenticated!"),
                     }
                     let mut dst_ok: Bytes = list.with_capacity(list.len(pkt.wire))
@@ -228,7 +243,18 @@ fn fuzz_path_keys_schedule_and_tamper_oracle() -> Result[(), ()] {
                         Error(Protection) | Error(KeyUpdate) => {
                             assert(list.len(dst_ok) == 0)
                         },
-                        Error(_) => fail("unexpected open_into error on valid packet"),
+                        Error(
+                            path_keys.Paths
+                                | path_keys.Unknown
+                                | path_keys.Present
+                                | path_keys.Range
+                                | path_keys.Blocked
+                                | path_keys.Exhausted
+                                | path_keys.Integrity
+                                | path_keys.Schedule(..)
+                                | path_keys.Packet(..)
+                                | path_keys.Capacity(..),
+                        ) => fail("unexpected open_into error on valid packet"),
                     }
                 }
             } else if op == 6 {
@@ -244,24 +270,80 @@ fn fuzz_path_keys_schedule_and_tamper_oracle() -> Result[(), ()] {
         let mut bad_buf = plain(payload())
         match path_keys.seal(mut c, 0, 1u64 << 62, mut bad_buf, 0, HEADER_LEN) {
             Error(Range) => {},
-            _ => fail("seal at 2^62 must fail with Range"),
+            Ok(..)
+                | Error(
+                    path_keys.Paths
+                        | path_keys.Unknown
+                        | path_keys.Present
+                        | path_keys.Range
+                        | path_keys.Blocked
+                        | path_keys.Exhausted
+                        | path_keys.KeyUpdate
+                        | path_keys.Integrity
+                        | path_keys.Protection
+                        | path_keys.Schedule(..)
+                        | path_keys.Packet(..)
+                        | path_keys.Capacity(..),
+                ) => fail("seal at 2^62 must fail with Range"),
         }
         let mut bad_max = plain(payload())
         match path_keys.seal(mut c, 0, 0xffffffffffffffff, mut bad_max, 0, HEADER_LEN) {
             Error(Range) => {},
-            _ => fail("seal at u64::MAX must fail with Range"),
+            Ok(..)
+                | Error(
+                    path_keys.Paths
+                        | path_keys.Unknown
+                        | path_keys.Present
+                        | path_keys.Range
+                        | path_keys.Blocked
+                        | path_keys.Exhausted
+                        | path_keys.KeyUpdate
+                        | path_keys.Integrity
+                        | path_keys.Protection
+                        | path_keys.Schedule(..)
+                        | path_keys.Packet(..)
+                        | path_keys.Capacity(..),
+                ) => fail("seal at u64::MAX must fail with Range"),
         }
         let mut reuse_buf = plain(payload())
         if c_next[0] > 0 {
             match path_keys.seal(mut c, 0, 0, mut reuse_buf, 0, HEADER_LEN) {
                 Error(Packet(Reused)) => {},
-                _ => fail("reused packet number must fail with Packet(Reused)"),
+                Ok(..)
+                    | Error(
+                        path_keys.Paths
+                            | path_keys.Unknown
+                            | path_keys.Present
+                            | path_keys.Range
+                            | path_keys.Blocked
+                            | path_keys.Exhausted
+                            | path_keys.KeyUpdate
+                            | path_keys.Integrity
+                            | path_keys.Protection
+                            | path_keys.Schedule(..)
+                            | path_keys.Packet(Reused | Range | TooLong | Tampered | Capacity(..))
+                            | path_keys.Capacity(..),
+                    ) => fail("reused packet number must fail with Packet(Reused)"),
             }
         }
         let mut wrong_path_buf = plain(payload())
         match path_keys.seal(mut c, 0x100000000, 0, mut wrong_path_buf, 0, HEADER_LEN) {
             Error(Unknown) => {},
-            _ => fail("unopened path >= 2^32 must fail with Unknown"),
+            Ok(..)
+                | Error(
+                    path_keys.Paths
+                        | path_keys.Unknown
+                        | path_keys.Present
+                        | path_keys.Range
+                        | path_keys.Blocked
+                        | path_keys.Exhausted
+                        | path_keys.KeyUpdate
+                        | path_keys.Integrity
+                        | path_keys.Protection
+                        | path_keys.Schedule(..)
+                        | path_keys.Packet(..)
+                        | path_keys.Capacity(..),
+                ) => fail("unopened path >= 2^32 must fail with Unknown"),
         }
     }
 
@@ -293,12 +375,40 @@ fn fuzz_path_keys_schedule_and_tamper_oracle() -> Result[(), ()] {
         if attempt < 2 {
             match res {
                 Error(Protection) => assert(list.len(dst) == 0),
-                _ => fail("forgeries within integrity limit must return Protection"),
+                Ok(..)
+                    | Error(
+                        path_keys.Paths
+                            | path_keys.Unknown
+                            | path_keys.Present
+                            | path_keys.Range
+                            | path_keys.Blocked
+                            | path_keys.Exhausted
+                            | path_keys.KeyUpdate
+                            | path_keys.Integrity
+                            | path_keys.Protection
+                            | path_keys.Schedule(..)
+                            | path_keys.Packet(..)
+                            | path_keys.Capacity(..),
+                    ) => fail("forgeries within integrity limit must return Protection"),
             }
         } else {
             match res {
                 Error(Integrity) => assert(list.len(dst) == 0),
-                _ => fail("forgery past integrity limit must return Integrity"),
+                Ok(..)
+                    | Error(
+                        path_keys.Paths
+                            | path_keys.Unknown
+                            | path_keys.Present
+                            | path_keys.Range
+                            | path_keys.Blocked
+                            | path_keys.Exhausted
+                            | path_keys.KeyUpdate
+                            | path_keys.Integrity
+                            | path_keys.Protection
+                            | path_keys.Schedule(..)
+                            | path_keys.Packet(..)
+                            | path_keys.Capacity(..),
+                    ) => fail("forgery past integrity limit must return Integrity"),
             }
         }
     }

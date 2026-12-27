@@ -636,7 +636,8 @@ fn client_batch_packs_and_decodes() -> Result[(), ()] {
             assert(batch.ecn == 2 && batch.segment == 1200)
             assert(datagrams(msg, batch) == sent)
         },
-        _ => fail("the packed batch must decode"),
+        Ok(relay_wire.Datagrams(..) | relay_wire.Ping(..) | relay_wire.Pong(..))
+            | Error(..) => fail("the packed batch must decode"),
     }
     Ok(())
 }
@@ -709,7 +710,8 @@ fn client_batch_fills_to_the_limit() -> Result[(), ()] {
         assert(list.len(out) <= 65536)
         match dc(out) {
             Ok(Datagrams(batch, ..)) => assert(relay_wire.datagram_count(batch) == n),
-            _ => fail("a full batch must decode"),
+            Ok(relay_wire.Datagrams(..) | relay_wire.Ping(..) | relay_wire.Pong(..))
+                | Error(..) => fail("a full batch must decode"),
         }
     }
     assert(relay_wire.batch_capacity(0) == 0)

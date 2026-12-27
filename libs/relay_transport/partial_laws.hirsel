@@ -102,7 +102,18 @@ fn sendable(txs: List[UdpTx], bad: Addr, err: NetError) -> u64 {
         if to == bad {
             return match err {
                 Denied => 0,
-                _ => i,
+                Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | TimedOut
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace => i,
             }
         }
     }
@@ -338,7 +349,39 @@ fn shorting(take p: Shorting) -> Ledger waits {
                 let _ = take call
                 break
             },
-            _ => {
+            Connect(..)
+                | Resolve(..)
+                | Listen(..)
+                | Accept(..)
+                | Recv(..)
+                | Send(..)
+                | Handshake(..)
+                | SendSecret(..)
+                | ConnectUnix(..)
+                | ListenUnix(..)
+                | AcceptUnix(..)
+                | OpenDatagram
+                | BindDatagram(..)
+                | ConnectDatagram(..)
+                | SendDatagram(..)
+                | SendTo(..)
+                | RecvDatagram(..)
+                | Ready(..)
+                | LocalAddr(..)
+                | PeerAddr(..)
+                | UdpOpen(..)
+                | Hello(..)
+                | Serve(..)
+                | Verify(..)
+                | Present(..)
+                | ConnectWith(..)
+                | ListenWith(..)
+                | TcpSetOption(..)
+                | TcpQuickAck(..)
+                | TcpOptions(..)
+                | TcpInfo(..)
+                | RecvStamped(..)
+                | SendStamped(..) => {
                 let _ = answer(mut port, take call, Failed(Denied))
             },
         }
@@ -403,7 +446,15 @@ fn sender(mut a: Node, mut to_b: Upload, mut to_d: Upload) {
             Closed(
                 ..,
             ) => fail("the sender lost a connection: what it committed and what left disagree"),
-            _ => {},
+            quic.Opened(..)
+                | quic.Readable(..)
+                | quic.EarlyDataRejected(..)
+                | quic.Writable(..)
+                | quic.Acked(..)
+                | quic.Reset(..)
+                | quic.Stopped(..)
+                | quic.Datagram(..)
+                | quic.DatagramRoomChanged(..) => {},
         }
     }
     list.clear(mut a.events)
@@ -429,7 +480,15 @@ fn receiver(mut x: Download, mut e: iroh.Endpoint, mut events: List[quic.Event])
                 x.stream = Some((h, id))
             },
             Closed(..) => fail("a receiver's connection closed before its stream ended"),
-            _ => {},
+            quic.Connected(..)
+                | quic.Readable(..)
+                | quic.EarlyDataRejected(..)
+                | quic.Writable(..)
+                | quic.Acked(..)
+                | quic.Reset(..)
+                | quic.Stopped(..)
+                | quic.Datagram(..)
+                | quic.DatagramRoomChanged(..) => {},
         }
     }
     list.clear(mut events)
@@ -640,7 +699,17 @@ fn beside_refusal(
             Error(Net(e)) => {
                 failed = Some(e)
             },
-            Error(_) => fail("the relay failed beside a refused datagram"),
+            Error(
+                relay_transport.Iroh(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Relay(..)
+                    | relay_transport.Wire(..),
+            ) => fail("the relay failed beside a refused datagram"),
         }
     }
     let committed = relay_transport.committed(a.t)
@@ -681,7 +750,22 @@ fn a_refused_address_costs_only_its_own_datagrams(n: Net, c: Clock, r: Random, t
     }
     match beside_refusal(n, c, r, tasks, Address(NOWHERE, Other(5))) {
         Some(Other(5)) => {},
-        _ => fail("an unknown socket error did not reach the caller"),
+        None
+            | Some(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | TimedOut
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => fail("an unknown socket error did not reach the caller"),
     }
 }
 
@@ -858,7 +942,26 @@ fn stalled_relay_leaves_a_direct_stream_flowing(n: Net, c: Clock, r: Random, tas
                 faults += 1
                 to_d.released = BYTES
             },
-            Error(_) => fail("a combined drive failed other than by the muted relay"),
+            Error(
+                relay_transport.Iroh(..)
+                    | relay_transport.Net(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Relay(
+                        relay_transport.Socket(..)
+                            | relay_transport.PeerClosed(..)
+                            | relay_transport.Displaced
+                            | relay_transport.Unanswered
+                            | relay_transport.Malformed(..)
+                            | relay_transport.TextMessage
+                            | relay_transport.Detached,
+                    )
+                    | relay_transport.Wire(..),
+            ) => fail("a combined drive failed other than by the muted relay"),
         }
         if !muted && list.len(at_d.got) >= BYTES / 4 && list.len(at_b.got) > 0 {
             command(hub, Mute(0))

@@ -97,7 +97,20 @@ fn carry(
         match host.udp_recv(mut at, mut buf, mut packets, At(clock, deadline)) {
             Ok(_) => (),
             Error(TimedOut) => (),
-            Error(_) => fail("receive failed"),
+            Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | Exhausted
+                    | NoSpace,
+            ) => fail("receive failed"),
         }
     }
     if list.len(packets) != 1 {

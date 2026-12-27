@@ -254,7 +254,11 @@ fn redials_follow_how_the_last_session_and_dial_ended(r: Random) {
         match step(mut d, lost(), None, HOUR + 17 * S) {
             Denied => assert(last),
             Later(_) => assert(!last),
-            _ => fail("neither halted nor waiting"),
+            relay_transport.Up
+                | relay_transport.Busy
+                | relay_transport.Now(..)
+                | relay_transport.Closed
+                | relay_transport.Evicted => fail("neither halted nor waiting"),
         }
     }
 

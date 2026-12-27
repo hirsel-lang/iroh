@@ -83,9 +83,11 @@ fn wrong_download_content_is_refused(
     let mut plan = bench.plan(1, 1, 1, 0, 4096, false, 1452)
     plan.server.fill = 0xac
     match bench.run(tasks, n, clock, r, take plan) {
-        Error(Fault(WrongContent(offset: 0, found: 0xac))) => Ok(()),
         Ok(_) => fail("the run completed"),
         Error(f) => {
+            if let Fault(WrongContent(offset: 0, found: 0xac)) = f {
+                return Ok(())
+            }
             let mut text = string.new()
             bench.push_failure(mut text, f)
             fail(take text)
@@ -105,9 +107,11 @@ fn short_download_is_refused(
     let mut plan = bench.plan(1, 1, 1, 0, 4096, false, 1452)
     plan.server.download = 4095
     match bench.run(tasks, n, clock, r, take plan) {
-        Error(Fault(Short(expected: 4096, received: 4095))) => Ok(()),
         Ok(_) => fail("the run completed"),
         Error(f) => {
+            if let Fault(Short(expected: 4096, received: 4095)) = f {
+                return Ok(())
+            }
             let mut text = string.new()
             bench.push_failure(mut text, f)
             fail(take text)
@@ -128,9 +132,13 @@ fn wrong_upload_content_closes_the_connection(
     let mut plan = bench.plan(1, 1, 1, 4096, 4096, false, 1452)
     plan.client.fill = 0xac
     match bench.run(tasks, n, clock, r, take plan) {
-        Error(PeerClosed(code)) if code == exchange.PROTOCOL_ERROR => Ok(()),
         Ok(_) => fail("the run completed"),
         Error(f) => {
+            if let PeerClosed(code) = f {
+                if code == exchange.PROTOCOL_ERROR {
+                    return Ok(())
+                }
+            }
             let mut text = string.new()
             bench.push_failure(mut text, f)
             fail(take text)
@@ -153,13 +161,14 @@ fn client_ending_before_its_key_is_named(
     plan.limit_ns = 60000000000
     let began = host.mono_ns(clock)
     match bench.run(tasks, n, clock, r, take plan) {
-        Error(Silent(0)) => if host.mono_ns(clock) - began < 30000000000 {
-            Ok(())
-        } else {
-            fail("the run waited for the deadline to name the client")
-        },
         Ok(_) => fail("the run completed"),
         Error(f) => {
+            if let Silent(0) = f {
+                if host.mono_ns(clock) - began < 30000000000 {
+                    return Ok(())
+                }
+                fail("the run waited for the deadline to name the client")
+            }
             let mut text = string.new()
             bench.push_failure(mut text, f)
             fail(take text)
@@ -183,15 +192,15 @@ fn client_never_reporting_its_key_times_out(
     plan.limit_ns = 1000000000
     let began = host.mono_ns(clock)
     match bench.run(tasks, n, clock, r, take plan) {
-        Error(TimedOut(Start)) => {
-            let took = host.mono_ns(clock) - began
-            if took < 1000000000 || took > 6000000000 {
-                fail("the run returned after \(took) ns")
-            }
-            Ok(())
-        },
         Ok(_) => fail("the run completed"),
         Error(f) => {
+            if let TimedOut(Start) = f {
+                let took = host.mono_ns(clock) - began
+                if took < 1000000000 || took > 6000000000 {
+                    fail("the run returned after \(took) ns")
+                }
+                return Ok(())
+            }
             let mut text = string.new()
             bench.push_failure(mut text, f)
             fail(take text)
@@ -405,9 +414,12 @@ fn wrong_small_reply_content_is_refused(
     bench.contend(mut plan, 5)
     plan.small.server.fill = 0xac
     match bench.run(tasks, n, clock, r, take plan) {
-        Error(Fault(WrongContent(offset: 0, found: 0xac))) => Ok(()),
         Ok(_) => fail("the run completed"),
-        Error(f) => failed(f),
+        Error(f) => if let Fault(WrongContent(offset: 0, found: 0xac)) = f {
+            Ok(())
+        } else {
+            failed(f)
+        },
     }
 }
 
@@ -423,8 +435,11 @@ fn small_requests_need_one_bulk_client(
     let mut plan = bench.plan(2, 1, 1, 0, 1024, false, 1452)
     bench.contend(mut plan, 5)
     match bench.run(tasks, n, clock, r, take plan) {
-        Error(Plan(_)) => Ok(()),
         Ok(_) => fail("the run completed"),
-        Error(f) => failed(f),
+        Error(f) => if let Plan(_) = f {
+            Ok(())
+        } else {
+            failed(f)
+        },
     }
 }

@@ -598,7 +598,16 @@ fn refuses_datagram(err: NetError) -> bool noalloc {
     match err {
         Denied | Unreachable | Oversize(max: 0) => true,
         Other(code) => code == EPERM,
-        _ => false,
+        Refused
+            | InUse
+            | Reset
+            | TimedOut
+            | Aborted
+            | Tls(..)
+            | BoundNotListening(..)
+            | Oversize(..)
+            | Exhausted
+            | NoSpace => false,
     }
 }
 
@@ -623,8 +632,10 @@ fn flush_udp(
         Ok(k) => {
             gone = k
         },
-        Error(TimedOut) => return (0, None),
         Error(err) => {
+            if let TimedOut = err {
+                return (0, None)
+            }
             if !refuses_datagram(err) {
                 return (0, Some(err))
             }
@@ -641,8 +652,10 @@ fn flush_udp(
         list.push(mut one, t.udp[gone])
         match host.udp_send(mut sock, t.out, one, At(clock, deadline)) {
             Ok(_) => {},
-            Error(TimedOut) => return (gone, None),
             Error(err) => {
+                if let TimedOut = err {
+                    return (gone, None)
+                }
                 if !refuses_datagram(err) {
                     return (gone, Some(err))
                 }
@@ -763,8 +776,10 @@ fn receive_relay(
                 retire(mut t, PeerClosed(take b))
                 return false
             },
-            Error(Network(TimedOut)) => return n == 0,
             Error(take err) => {
+                if let Network(TimedOut) = view err {
+                    return n == 0
+                }
                 retire(mut t, Socket(take err))
                 return false
             },
@@ -891,8 +906,11 @@ fn receive_udp(
     }
     let failed = match read {
         Ok(_) => None,
-        Error(TimedOut) => None,
-        Error(err) => Some(err),
+        Error(err) => if let TimedOut = err {
+            None
+        } else {
+            Some(err)
+        },
     }
     let now = host.mono_ns(clock)
     if list.len(packets) > 0 {
@@ -940,7 +958,15 @@ fn hold(mut t: Transport, mut e: iroh.Endpoint, mut events: List[quic.Event], fr
         match events[i] {
             Connected(c: c, ..) => list.push(mut t.conns, c),
             Closed(c, _) => untrack(mut t, c),
-            _ => {},
+            quic.Opened(..)
+                | quic.Readable(..)
+                | quic.EarlyDataRejected(..)
+                | quic.Writable(..)
+                | quic.Acked(..)
+                | quic.Reset(..)
+                | quic.Stopped(..)
+                | quic.Datagram(..)
+                | quic.DatagramRoomChanged(..) => {},
         }
     }
     let mut i = 0u64

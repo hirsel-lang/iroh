@@ -265,7 +265,7 @@ fn login(
         match std.http1.resume(request, mut head, mut cursor) {
             Complete => break,
             Partial => {},
-            _ => return Error(string.from("invalid opening")),
+            std.http1.Bad | std.http1.TooLarge => return Error(string.from("invalid opening")),
         }
     }
     let mut nonce: Bytes = list.new()
@@ -331,7 +331,12 @@ fn login(
                 )
                 return Ok((take client, take id))
             },
-            _ => return Error(string.from("unexpected frame before login")),
+            std.websocket.Text(..)
+                | std.websocket.Ping(..)
+                | std.websocket.Pong(..)
+                | std.websocket.Closed(..)
+                | std.websocket.Reject(..)
+                | std.websocket.Ended => return Error(string.from("unexpected frame before login")),
         }
     }
 }
@@ -512,7 +517,20 @@ fn pump(
                     Ok(0) => return true,
                     Ok(_) => {},
                     Error(TimedOut) => return false,
-                    Error(_) => return true,
+                    Error(
+                        Denied
+                            | Refused
+                            | Unreachable
+                            | InUse
+                            | Reset
+                            | Aborted
+                            | Other(..)
+                            | Tls(..)
+                            | BoundNotListening(..)
+                            | Oversize(..)
+                            | Exhausted
+                            | NoSpace,
+                    ) => return true,
                 }
             },
             Message(take m) => on_client(m, mut s, i, labels, mut cache, bleach, mut outbox),
@@ -525,7 +543,7 @@ fn pump(
                 return true
             },
             Ended => return true,
-            _ => {},
+            std.websocket.Ping(..) | std.websocket.Pong(..) => {},
         }
     }
 }

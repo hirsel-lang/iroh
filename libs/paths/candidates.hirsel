@@ -238,7 +238,7 @@ pub fn candidate_mark_abandoned(mut pool: CandidatePool, addr: TransportAddr, no
     }
     let was_open = match pool.entries[idx].usability {
         Open => true,
-        _ => false,
+        paths.Inactive(..) | paths.Unusable | paths.Unknown => false,
     }
     match pool.entries[idx].usability {
         Open => {
@@ -294,7 +294,7 @@ pub fn candidate_prune(mut pool: CandidatePool) -> u64 {
             Unusable => {
                 list.push(mut failed, i)
             },
-            _ => {},
+            paths.Open | paths.Unknown => {},
         }
     }
     if non_relay_count < max_non_relay {
@@ -322,7 +322,7 @@ pub fn candidate_prune(mut pool: CandidatePool) -> u64 {
             let cmp = order.compare(b.closed_at_ns, a.closed_at_ns)
             match cmp {
                 Equal => order.compare(a.idx, b.idx),
-                _ => cmp,
+                Less | Greater => cmp,
             }
         },
     )

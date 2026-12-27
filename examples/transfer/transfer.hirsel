@@ -77,7 +77,13 @@ fn varint(b: Bytes, at: u64, end: u64, max: u64, bits: u64) -> Result[(u64, u64)
             } else {
                 Truncated
             },
-            _ => Varint,
+            std.cursor.Bounds
+                | std.cursor.Width
+                | std.cursor.Overflow
+                | std.cursor.NonCanonical
+                | std.cursor.Invalid
+                | std.cursor.Trailing
+                | std.cursor.Limit => Varint,
         }
     let next = end - std.cursor.remaining(c)
     if next - at > max || (bits < 64 && (v >> bits) != 0) {
@@ -243,7 +249,7 @@ pub fn provider_done(p: Provider) -> bool {
 fn close_code(reason: quic.CloseReason) -> Option[u64] {
     match reason {
         Application(code: code) => Some(code),
-        _ => None,
+        quic.Transport(..) | quic.Idle | quic.Reset | quic.Refused(..) => None,
     }
 }
 
@@ -283,7 +289,17 @@ pub fn provider_event(mut p: Provider, ev: quic.Event) -> Result[bool, Refusal] 
             }
             return Error(Ended(code))
         },
-        _ => (),
+        quic.Connected(..)
+            | quic.Opened(..)
+            | quic.Readable(..)
+            | quic.EarlyDataRejected(..)
+            | quic.Writable(..)
+            | quic.Acked(..)
+            | quic.Reset(..)
+            | quic.Stopped(..)
+            | quic.Datagram(..)
+            | quic.DatagramRoomChanged(..)
+            | quic.Closed(..) => (),
     }
     Ok(false)
 }
@@ -306,7 +322,7 @@ pub fn provider_pump(mut p: Provider, mut e: iroh.Endpoint) -> Result[(), Refusa
             Some((request, used)) => {
                 let size = match request {
                     Download(Size(n)) => n,
-                    other => return Error(Unsupported(other)),
+                    Download(Size(..) | Time(..)) | Upload => return Error(Unsupported(request)),
                 }
                 if size > p.limit {
                     return Error(TooLarge(size))
@@ -426,7 +442,17 @@ pub fn fetcher_event(mut f: Fetcher, ev: quic.Event) -> Result[(), FetchError] {
             return Error(RequestStopped(code))
         },
         Closed(c, reason) if c == f.c => return Error(ClosedEarly(close_code(reason))),
-        _ => (),
+        quic.Connected(..)
+            | quic.Opened(..)
+            | quic.Readable(..)
+            | quic.EarlyDataRejected(..)
+            | quic.Writable(..)
+            | quic.Acked(..)
+            | quic.Reset(..)
+            | quic.Stopped(..)
+            | quic.Datagram(..)
+            | quic.DatagramRoomChanged(..)
+            | quic.Closed(..) => (),
     }
     Ok(())
 }

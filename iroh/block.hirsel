@@ -165,7 +165,14 @@ pub fn block_event(mut srv: BlockServer, mut e: Endpoint, ev: quic.Event) {
         Closed(c, _) => {
             let _ = drop_serving(mut srv, None, c)
         },
-        _ => (),
+        quic.Connected(..)
+            | quic.Opened(..)
+            | quic.Readable(..)
+            | quic.EarlyDataRejected(..)
+            | quic.Writable(..)
+            | quic.Acked(..)
+            | quic.Datagram(..)
+            | quic.DatagramRoomChanged(..) => (),
     }
 }
 
@@ -443,7 +450,32 @@ pub fn fetch_step(mut f: Fetch, mut e: Endpoint) -> Result[Option[Fetched], Fetc
 fn reset_cause(err: Error) -> FetchFailure {
     match err {
         Quic(StreamReset(code)) => Abandoned(code),
-        _ => Endpoint(err),
+        iroh.Quic(
+            quic.Config
+                | quic.RetrySetting(..)
+                | quic.AckSetting(..)
+                | quic.PathSetting(..)
+                | quic.Capacity(..)
+                | quic.CidSetting(..)
+                | quic.CidExhausted
+                | quic.ReceiveWindow
+                | quic.Limit
+                | quic.Handshake(..)
+                | quic.UnknownConnection
+                | quic.UnknownStream
+                | quic.StreamState
+                | StreamReset(..)
+                | quic.TooLarge(..)
+                | quic.Unsupported
+                | quic.Path(..),
+        )
+            | iroh.Net(..)
+            | iroh.Key(..)
+            | iroh.Secret(..)
+            | iroh.InvalidId
+            | iroh.KeyMismatch
+            | iroh.Role
+            | iroh.NotAdmitted => Endpoint(err),
     }
 }
 

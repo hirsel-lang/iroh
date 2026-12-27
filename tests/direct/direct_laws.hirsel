@@ -116,13 +116,25 @@ fn dual_peer(take job: DualPeerJob) -> DualPeerOutcome waits {
                                 in_close_code = Some(code)
                                 result.unwrap(channel.send(job.my_closed_tx, ()))
                             },
-                            _ => fail("expected Application(1) close on inbound"),
+                            quic.Transport(..)
+                                | quic.Idle
+                                | quic.Reset
+                                | quic.Refused(
+                                    ..,
+                                ) => fail("expected Application(1) close on inbound"),
                         }
                     } else if c == out_c && !out_closed_local {
                         fail("outbound connection closed before reply arrived")
                     }
                 },
-                _ => (),
+                quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
         }
         list.clear(mut events)
@@ -326,7 +338,15 @@ fn refusal_server(take job: RefusalServerJob) -> (u64, u64) waits {
                     connected_count += 1
                 },
                 Opened(..) => fail("refused peer must not open streams"),
-                _ => (),
+                quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..)
+                    | quic.Closed(..) => (),
             }
         }
         list.clear(mut events)
@@ -396,7 +416,15 @@ fn alpn_mismatch_refused(
                         closed = true
                     }
                 },
-                _ => (),
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
         }
         list.clear(mut events)
@@ -463,11 +491,24 @@ fn unauthorized_peer_refused(
                                 assert(code == iroh.REFUSED)
                                 closed = true
                             },
-                            _ => fail("an unauthorized peer must be closed with REFUSED"),
+                            quic.Transport(..)
+                                | quic.Idle
+                                | quic.Reset
+                                | quic.Refused(
+                                    ..,
+                                ) => fail("an unauthorized peer must be closed with REFUSED"),
                         }
                     }
                 },
-                _ => (),
+                quic.Connected(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
         }
         list.clear(mut events)
@@ -551,11 +592,23 @@ fn reconnect_server(take job: ReconnectServerJob) -> u64 waits {
                                     assert(recv_fin && write_done)
                                     closed_code = Some(code)
                                 },
-                                _ => fail("expected application close during reconnect"),
+                                quic.Transport(..)
+                                    | quic.Idle
+                                    | quic.Reset
+                                    | quic.Refused(
+                                        ..,
+                                    ) => fail("expected application close during reconnect"),
                             }
                         }
                     },
-                    _ => (),
+                    quic.Readable(..)
+                        | quic.EarlyDataRejected(..)
+                        | quic.Writable(..)
+                        | quic.Acked(..)
+                        | quic.Reset(..)
+                        | quic.Stopped(..)
+                        | quic.Datagram(..)
+                        | quic.DatagramRoomChanged(..) => (),
                 }
             }
             list.clear(mut events)
@@ -686,7 +739,15 @@ fn endpoint_reconnect(
                             fail("client connection closed before reply")
                         }
                     },
-                    _ => (),
+                    quic.Opened(..)
+                        | quic.Readable(..)
+                        | quic.EarlyDataRejected(..)
+                        | quic.Writable(..)
+                        | quic.Acked(..)
+                        | quic.Reset(..)
+                        | quic.Stopped(..)
+                        | quic.Datagram(..)
+                        | quic.DatagramRoomChanged(..) => (),
                 }
             }
             list.clear(mut events)
@@ -799,11 +860,23 @@ fn flow_server(take job: FlowServerJob) -> FlowServerOutcome waits {
                                 assert(code == 42)
                                 closed_code = Some(code)
                             },
-                            _ => fail("expected Application(42) close on flow control server"),
+                            quic.Transport(..)
+                                | quic.Idle
+                                | quic.Reset
+                                | quic.Refused(
+                                    ..,
+                                ) => fail("expected Application(42) close on flow control server"),
                         }
                     }
                 },
-                _ => (),
+                quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
         }
         list.clear(mut events)
@@ -968,7 +1041,15 @@ fn endpoint_flow_control(
                         fail("flow control connection closed unexpectedly")
                     }
                 },
-                _ => (),
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
         }
         list.clear(mut events)
@@ -1134,10 +1215,23 @@ fn block_access_server(take job: BlockAccessServerJob) -> BlockServerOutcome wai
                             closed_peers += 1
                             result.unwrap(channel.send(job.closed_tx, code))
                         },
-                        _ => fail("expected application close on block access server"),
+                        quic.Transport(..)
+                            | quic.Idle
+                            | quic.Reset
+                            | quic.Refused(
+                                ..,
+                            ) => fail("expected application close on block access server"),
                     }
                 },
-                _ => (),
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
             iroh.block_event(mut srv, mut ep, ev)
         }
@@ -1228,7 +1322,9 @@ fn block_granted_and_denied_over_udp(
         false,
     ) {
         Finished(Block(got)) => assert(got == expected_big),
-        _ => fail("granted block fetch did not return expected payload"),
+        direct.Finished(iroh.Block(..) | iroh.Denied | iroh.Missing)
+            | direct.Failed(..)
+            | direct.TimedOut => fail("granted block fetch did not return expected payload"),
     }
 
     // Wire framing (status byte, BE length, payload) and stream FIN directly.
@@ -1270,7 +1366,9 @@ fn block_granted_and_denied_over_udp(
         false,
     ) {
         Finished(Denied) => (),
-        _ => fail("ungranted block on admitted peer was not denied"),
+        direct.Finished(iroh.Block(..) | iroh.Denied | iroh.Missing)
+            | direct.Failed(..)
+            | direct.TimedOut => fail("ungranted block on admitted peer was not denied"),
     }
     direct.close_and_drain(mut peer_a, clock, mut sock_a, mut events, ca, 1, closed_rx, deadline)
 
@@ -1294,7 +1392,9 @@ fn block_granted_and_denied_over_udp(
         false,
     ) {
         Finished(Denied) => (),
-        _ => fail("admitted peer without read grant was not denied"),
+        direct.Finished(iroh.Block(..) | iroh.Denied | iroh.Missing)
+            | direct.Failed(..)
+            | direct.TimedOut => fail("admitted peer without read grant was not denied"),
     }
     let mut f_absent = iroh.fetch(cb, d_absent, 65536)
     match direct.drive_fetch(
@@ -1307,7 +1407,9 @@ fn block_granted_and_denied_over_udp(
         false,
     ) {
         Finished(Denied) => (),
-        _ => fail("ungranted absent block must also be denied"),
+        direct.Finished(iroh.Block(..) | iroh.Denied | iroh.Missing)
+            | direct.Failed(..)
+            | direct.TimedOut => fail("ungranted absent block must also be denied"),
     }
     direct.close_and_drain(mut peer_b, clock, mut sock_b, mut events, cb, 2, closed_rx, deadline)
 
@@ -1375,10 +1477,23 @@ fn block_cancel_server(take job: BlockCancelServerJob) -> BlockServerOutcome wai
                             closed = true
                             result.unwrap(channel.send(job.closed_tx, code))
                         },
-                        _ => fail("expected application close on block cancel server"),
+                        quic.Transport(..)
+                            | quic.Idle
+                            | quic.Reset
+                            | quic.Refused(
+                                ..,
+                            ) => fail("expected application close on block cancel server"),
                     }
                 },
-                _ => (),
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
             iroh.block_event(mut srv, mut ep, ev)
         }
@@ -1476,20 +1591,34 @@ fn block_cancel_frees_budget_over_udp(
     let mut next = iroh.fetch(c, d_small, 65536)
     match direct.drive_fetch(mut client, clock, mut sock, mut events, mut next, deadline, true) {
         Finished(Block(got)) => assert(got == expected_small),
-        _ => fail("subsequent fetch after cancellation did not complete"),
+        direct.Finished(iroh.Block(..) | iroh.Denied | iroh.Missing)
+            | direct.Failed(..)
+            | direct.TimedOut => fail("subsequent fetch after cancellation did not complete"),
     }
 
     // Over-bound response cancels at the header and frees budget for another fetch.
     let mut bounded = iroh.fetch(c, d_big, 65536)
     match direct.drive_fetch(mut client, clock, mut sock, mut events, mut bounded, deadline, true) {
         Failed(TooLong(n)) => assert(n == BLOCK_CANCEL_BIG_LEN),
-        _ => fail("over-bound block fetch did not fail with TooLong"),
+        direct.Finished(..)
+            | direct.Failed(
+                Endpoint(..)
+                    | iroh.TooLong(..)
+                    | iroh.Corrupt
+                    | iroh.Malformed
+                    | iroh.Abandoned(..),
+            )
+            | direct.TimedOut => fail("over-bound block fetch did not fail with TooLong"),
     }
 
     let mut after = iroh.fetch(c, d_small, 65536)
     match direct.drive_fetch(mut client, clock, mut sock, mut events, mut after, deadline, true) {
         Finished(Block(got)) => assert(got == expected_small),
-        _ => fail("subsequent fetch after TooLong cancellation did not complete"),
+        direct.Finished(iroh.Block(..) | iroh.Denied | iroh.Missing)
+            | direct.Failed(..)
+            | direct.TimedOut => fail(
+            "subsequent fetch after TooLong cancellation did not complete",
+        ),
     }
 
     direct.close_and_drain(mut client, clock, mut sock, mut events, c, 2, closed_rx, deadline)
@@ -1544,10 +1673,23 @@ fn block_deadline_server(take job: BlockDeadlineServerJob) -> BlockServerOutcome
                             closed = true
                             result.unwrap(channel.send(job.closed_tx, code))
                         },
-                        _ => fail("expected application close on block deadline server"),
+                        quic.Transport(..)
+                            | quic.Idle
+                            | quic.Reset
+                            | quic.Refused(
+                                ..,
+                            ) => fail("expected application close on block deadline server"),
                     }
                 },
-                _ => (),
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => (),
             }
             iroh.block_event(mut srv, mut ep, ev)
         }
@@ -1633,7 +1775,8 @@ fn block_deadline_over_udp(
         false,
     ) {
         TimedOut => (),
-        _ => fail("stalled block fetch did not time out at its deadline"),
+        direct.Finished(..)
+            | direct.Failed(..) => fail("stalled block fetch did not time out at its deadline"),
     }
     let after_timeout = host.mono_ns(clock)
     assert(after_timeout >= req_deadline && after_timeout < deadline)
@@ -1643,7 +1786,9 @@ fn block_deadline_over_udp(
     let mut retry = iroh.fetch(c, d_small, 65536)
     match direct.drive_fetch(mut client, clock, mut sock, mut events, mut retry, deadline, false) {
         Finished(Block(got)) => assert(got == expected_small),
-        _ => fail("subsequent fetch after deadline cancel did not complete"),
+        direct.Finished(iroh.Block(..) | iroh.Denied | iroh.Missing)
+            | direct.Failed(..)
+            | direct.TimedOut => fail("subsequent fetch after deadline cancel did not complete"),
     }
 
     direct.close_and_drain(mut client, clock, mut sock, mut events, c, 3, closed_rx, deadline)

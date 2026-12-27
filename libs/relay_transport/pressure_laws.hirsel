@@ -111,7 +111,55 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
             Error(
                 Relay(Unanswered),
             ) => fail("the session ended for a missing Pong, not a blocked write"),
-            Error(_) => fail("a combined drive failed other than by a relay write timeout"),
+            Error(
+                relay_transport.Iroh(..)
+                    | relay_transport.Net(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Relay(
+                        relay_transport.Socket(
+                            std.websocket.InvalidUrl
+                                | std.websocket.InvalidRequest
+                                | std.websocket.HeadTooLarge
+                                | std.websocket.BadResponse
+                                | std.websocket.HttpStatus(..)
+                                | std.websocket.UnexpectedProtocol
+                                | std.websocket.UnexpectedExtension(..)
+                                | std.websocket.MissingTrust
+                                | std.websocket.NoAddress
+                                | std.websocket.Network(
+                                    Denied
+                                        | Refused
+                                        | Unreachable
+                                        | InUse
+                                        | Reset
+                                        | TimedOut
+                                        | Aborted
+                                        | Other(..)
+                                        | Tls(..)
+                                        | BoundNotListening(..)
+                                        | Oversize(..)
+                                        | Exhausted
+                                        | NoSpace,
+                                )
+                                | std.websocket.UnexpectedEof
+                                | std.websocket.InvalidFrame(..)
+                                | std.websocket.Protocol(..)
+                                | std.websocket.Closed,
+                        )
+                            | relay_transport.PeerClosed(..)
+                            | relay_transport.Displaced
+                            | relay_transport.Unanswered
+                            | relay_transport.Malformed(..)
+                            | relay_transport.TextMessage
+                            | relay_transport.Detached,
+                    )
+                    | relay_transport.Wire(..),
+            ) => fail("a combined drive failed other than by a relay write timeout"),
         }
         drive(mut b, c)
         result.unwrap(iroh.drive(mut d, c, mut d_udp, mut d_events, host.mono_ns(c) + MS))
@@ -140,7 +188,45 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
     }
     match relay_transport.fault(a.t) {
         Some(Socket(Network(TimedOut))) => {},
-        _ => fail("the transport recorded another fault than the write timeout"),
+        None
+            | Some(
+                relay_transport.Socket(
+                    std.websocket.InvalidUrl
+                        | std.websocket.InvalidRequest
+                        | std.websocket.HeadTooLarge
+                        | std.websocket.BadResponse
+                        | std.websocket.HttpStatus(..)
+                        | std.websocket.UnexpectedProtocol
+                        | std.websocket.UnexpectedExtension(..)
+                        | std.websocket.MissingTrust
+                        | std.websocket.NoAddress
+                        | std.websocket.Network(
+                            Denied
+                                | Refused
+                                | Unreachable
+                                | InUse
+                                | Reset
+                                | TimedOut
+                                | Aborted
+                                | Other(..)
+                                | Tls(..)
+                                | BoundNotListening(..)
+                                | Oversize(..)
+                                | Exhausted
+                                | NoSpace,
+                        )
+                        | std.websocket.UnexpectedEof
+                        | std.websocket.InvalidFrame(..)
+                        | std.websocket.Protocol(..)
+                        | std.websocket.Closed,
+                )
+                    | relay_transport.PeerClosed(..)
+                    | relay_transport.Displaced
+                    | relay_transport.Unanswered
+                    | relay_transport.Malformed(..)
+                    | relay_transport.TextMessage
+                    | relay_transport.Detached,
+            ) => fail("the transport recorded another fault than the write timeout"),
     }
     let committed = relay_transport.committed(a.t)
     let (_, relayed, _) = relay_transport.carried(a.t)
@@ -235,7 +321,15 @@ fn observe(take job: PeerJob) -> Observed waits {
                     stream = Some((h, result.unwrap(iroh.open(mut e, h, true))))
                 },
                 Closed(..) => fail("the direct connection closed beside the blocked relay"),
-                _ => {},
+                quic.Opened(..)
+                    | quic.Readable(..)
+                    | quic.EarlyDataRejected(..)
+                    | quic.Writable(..)
+                    | quic.Acked(..)
+                    | quic.Reset(..)
+                    | quic.Stopped(..)
+                    | quic.Datagram(..)
+                    | quic.DatagramRoomChanged(..) => {},
             }
         }
         list.clear(mut events)
@@ -350,7 +444,55 @@ fn blocked_relay_write_leaves_direct_pings_and_timers_running(
                 faults += 1
                 fault_at = host.mono_ns(c)
             },
-            Error(_) => fail("a combined drive failed other than by a relay write timeout"),
+            Error(
+                relay_transport.Iroh(..)
+                    | relay_transport.Net(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Relay(
+                        relay_transport.Socket(
+                            std.websocket.InvalidUrl
+                                | std.websocket.InvalidRequest
+                                | std.websocket.HeadTooLarge
+                                | std.websocket.BadResponse
+                                | std.websocket.HttpStatus(..)
+                                | std.websocket.UnexpectedProtocol
+                                | std.websocket.UnexpectedExtension(..)
+                                | std.websocket.MissingTrust
+                                | std.websocket.NoAddress
+                                | std.websocket.Network(
+                                    Denied
+                                        | Refused
+                                        | Unreachable
+                                        | InUse
+                                        | Reset
+                                        | TimedOut
+                                        | Aborted
+                                        | Other(..)
+                                        | Tls(..)
+                                        | BoundNotListening(..)
+                                        | Oversize(..)
+                                        | Exhausted
+                                        | NoSpace,
+                                )
+                                | std.websocket.UnexpectedEof
+                                | std.websocket.InvalidFrame(..)
+                                | std.websocket.Protocol(..)
+                                | std.websocket.Closed,
+                        )
+                            | relay_transport.PeerClosed(..)
+                            | relay_transport.Displaced
+                            | relay_transport.Unanswered
+                            | relay_transport.Malformed(..)
+                            | relay_transport.TextMessage
+                            | relay_transport.Detached,
+                    )
+                    | relay_transport.Wire(..),
+            ) => fail("a combined drive failed other than by a relay write timeout"),
         }
         if relay_transport.pongs(a.t) != answered && fault_at == 0 {
             answered = relay_transport.pongs(a.t)
@@ -569,7 +711,55 @@ fn blocked_relay_drive_returns_and_faults_at_the_write_deadline(
                 faulted_at = end
                 break
             },
-            Error(_) => fail("the relay-only drive failed other than by a relay write timeout"),
+            Error(
+                relay_transport.Iroh(..)
+                    | relay_transport.Net(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Relay(
+                        relay_transport.Socket(
+                            std.websocket.InvalidUrl
+                                | std.websocket.InvalidRequest
+                                | std.websocket.HeadTooLarge
+                                | std.websocket.BadResponse
+                                | std.websocket.HttpStatus(..)
+                                | std.websocket.UnexpectedProtocol
+                                | std.websocket.UnexpectedExtension(..)
+                                | std.websocket.MissingTrust
+                                | std.websocket.NoAddress
+                                | std.websocket.Network(
+                                    Denied
+                                        | Refused
+                                        | Unreachable
+                                        | InUse
+                                        | Reset
+                                        | TimedOut
+                                        | Aborted
+                                        | Other(..)
+                                        | Tls(..)
+                                        | BoundNotListening(..)
+                                        | Oversize(..)
+                                        | Exhausted
+                                        | NoSpace,
+                                )
+                                | std.websocket.UnexpectedEof
+                                | std.websocket.InvalidFrame(..)
+                                | std.websocket.Protocol(..)
+                                | std.websocket.Closed,
+                        )
+                            | relay_transport.PeerClosed(..)
+                            | relay_transport.Displaced
+                            | relay_transport.Unanswered
+                            | relay_transport.Malformed(..)
+                            | relay_transport.TextMessage
+                            | relay_transport.Detached,
+                    )
+                    | relay_transport.Wire(..),
+            ) => fail("the relay-only drive failed other than by a relay write timeout"),
         }
     }
     let seen = stop_relay(take hub)
@@ -585,11 +775,98 @@ fn blocked_relay_drive_returns_and_faults_at_the_write_deadline(
     }
     match relay_transport.fault(a.t) {
         Some(Socket(Network(TimedOut))) => {},
-        _ => fail("the transport recorded another fault than the write timeout"),
+        None
+            | Some(
+                relay_transport.Socket(
+                    std.websocket.InvalidUrl
+                        | std.websocket.InvalidRequest
+                        | std.websocket.HeadTooLarge
+                        | std.websocket.BadResponse
+                        | std.websocket.HttpStatus(..)
+                        | std.websocket.UnexpectedProtocol
+                        | std.websocket.UnexpectedExtension(..)
+                        | std.websocket.MissingTrust
+                        | std.websocket.NoAddress
+                        | std.websocket.Network(
+                            Denied
+                                | Refused
+                                | Unreachable
+                                | InUse
+                                | Reset
+                                | TimedOut
+                                | Aborted
+                                | Other(..)
+                                | Tls(..)
+                                | BoundNotListening(..)
+                                | Oversize(..)
+                                | Exhausted
+                                | NoSpace,
+                        )
+                        | std.websocket.UnexpectedEof
+                        | std.websocket.InvalidFrame(..)
+                        | std.websocket.Protocol(..)
+                        | std.websocket.Closed,
+                )
+                    | relay_transport.PeerClosed(..)
+                    | relay_transport.Displaced
+                    | relay_transport.Unanswered
+                    | relay_transport.Malformed(..)
+                    | relay_transport.TextMessage
+                    | relay_transport.Detached,
+            ) => fail("the transport recorded another fault than the write timeout"),
     }
     match relay_transport.drive(mut a.t, mut a.e, c, mut a.events, host.mono_ns(c) + MS) {
         Error(Relay(Socket(Network(TimedOut)))) => {},
-        _ => fail("a follow-up relay-only drive did not report the recorded write timeout"),
+        Ok(..)
+            | Error(
+                relay_transport.Iroh(..)
+                    | relay_transport.Net(..)
+                    | relay_transport.InvalidId
+                    | relay_transport.OwnId
+                    | relay_transport.RouteLimit
+                    | relay_transport.WrongEndpoint
+                    | relay_transport.WrongRelay
+                    | relay_transport.Config
+                    | relay_transport.Relay(
+                        relay_transport.Socket(
+                            std.websocket.InvalidUrl
+                                | std.websocket.InvalidRequest
+                                | std.websocket.HeadTooLarge
+                                | std.websocket.BadResponse
+                                | std.websocket.HttpStatus(..)
+                                | std.websocket.UnexpectedProtocol
+                                | std.websocket.UnexpectedExtension(..)
+                                | std.websocket.MissingTrust
+                                | std.websocket.NoAddress
+                                | std.websocket.Network(
+                                    Denied
+                                        | Refused
+                                        | Unreachable
+                                        | InUse
+                                        | Reset
+                                        | TimedOut
+                                        | Aborted
+                                        | Other(..)
+                                        | Tls(..)
+                                        | BoundNotListening(..)
+                                        | Oversize(..)
+                                        | Exhausted
+                                        | NoSpace,
+                                )
+                                | std.websocket.UnexpectedEof
+                                | std.websocket.InvalidFrame(..)
+                                | std.websocket.Protocol(..)
+                                | std.websocket.Closed,
+                        )
+                            | relay_transport.PeerClosed(..)
+                            | relay_transport.Displaced
+                            | relay_transport.Unanswered
+                            | relay_transport.Malformed(..)
+                            | relay_transport.TextMessage
+                            | relay_transport.Detached,
+                    )
+                    | relay_transport.Wire(..),
+            ) => fail("a follow-up relay-only drive did not report the recorded write timeout"),
     }
     assert(relay_transport.pongs(a.t) == answered)
     if (answered - 1) * PONG_FRAME < 65536 {
