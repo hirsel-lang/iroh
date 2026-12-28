@@ -22,6 +22,7 @@ fn final_guard_and_shutdown(n: Net, clock: Clock) waits {
         send_bytes: 0,
         busy_poll_us: 0,
         stamps: None,
+        reuse_port: false,
     )
     let (take bound, addr) = result.unwrap(host.udp_bind(n, std.net.localhost(0), opts))
     let mut receiver = take bound

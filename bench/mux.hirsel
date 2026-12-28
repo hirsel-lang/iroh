@@ -1296,7 +1296,14 @@ fn drive(take job: Job) -> Result[Facts, String] waits {
 
 /// A socket with `SOCKET_BYTES` each way, or the host's default where its limit is lower.
 fn bind(n: Net, at: Addr, mtu: u16) -> Result[(UdpSocket, Addr), NetError] waits {
-    let UdpOptions(slots, slot_bytes, busy_poll_us, stamps: take stamps, ..) = net.udp_defaults()
+    let UdpOptions(
+        slots,
+        slot_bytes,
+        busy_poll_us,
+        stamps: take stamps,
+        reuse_port,
+        ..,
+    ) = net.udp_defaults()
     let large = UdpOptions(
         slots,
         slot_bytes,
@@ -1304,6 +1311,7 @@ fn bind(n: Net, at: Addr, mtu: u16) -> Result[(UdpSocket, Addr), NetError] waits
         send_bytes: SOCKET_BYTES,
         busy_poll_us,
         stamps: take stamps,
+        reuse_port,
     )
     match host.udp_bind(n, at, iroh.udp_options(take large, mtu)) {
         Ok(take bound) => Ok(take bound),

@@ -106,6 +106,7 @@ fn bind(n: Net, at: Addr) -> Result[(UdpSocket, Addr), Failure] waits {
                 send_bytes: 0,
                 busy_poll_us: 0,
                 stamps: None,
+                reuse_port: false,
             ),
             iroh.defaults().max_mtu,
         ),

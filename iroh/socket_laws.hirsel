@@ -11,6 +11,7 @@ fn custom(slot_bytes: u32) -> UdpOptions {
         send_bytes: 131072,
         busy_poll_us: 50,
         stamps: None,
+        reuse_port: true,
     )
 }
 
@@ -52,10 +53,11 @@ fn slots_fit_every_u16_mtu_and_keep_caller_options() {
         recv_bytes,
         send_bytes,
         busy_poll_us,
+        reuse_port,
         ..,
     ) = iroh.udp_options(custom(1536), 1452)
     assert(slots == CUSTOM_SLOTS && slot_bytes == 1712)
-    assert(recv_bytes == 262144 && send_bytes == 131072 && busy_poll_us == 50)
+    assert(recv_bytes == 262144 && send_bytes == 131072 && busy_poll_us == 50 && reuse_port)
     // A larger explicit room is the caller's choice and stays.
     assert(slot_of(iroh.udp_options(custom(2048), 1452)) == 2048)
     assert(slot_of(iroh.udp_options(custom(65792), 1200)) == 65792)

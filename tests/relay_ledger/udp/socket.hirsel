@@ -10,6 +10,7 @@ fn bind(n: Net) -> (UdpSocket, Addr) waits {
         send_bytes: 0,
         busy_poll_us: 0,
         stamps: None,
+        reuse_port: false,
     )
     result.unwrap(host.udp_bind(n, std.net.localhost(0), opts))
 }

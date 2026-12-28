@@ -311,6 +311,7 @@ fn shorting(take p: Shorting) -> Ledger waits {
                     send_bytes: 0,
                     busy_poll_us: 0,
                     stamps: None,
+                    reuse_port: false,
                 )
                 let (take s, addr) = match host.udp_bind(real, std.net.localhost(0), options) {
                     Ok(take bound) => take bound,

@@ -21,6 +21,7 @@ pub fn udp_options(take base: UdpOptions, max_mtu: u16) -> UdpOptions {
         send_bytes,
         busy_poll_us,
         stamps: take stamps,
+        reuse_port,
     ) = take base
     let need: u64 = int.widen(max_mtu) + SLOT_HEADER_BYTES
     let fit = order.max((need + 7) / 8 * 8, SLOT_MIN_BYTES)
@@ -31,5 +32,6 @@ pub fn udp_options(take base: UdpOptions, max_mtu: u16) -> UdpOptions {
         send_bytes,
         busy_poll_us,
         stamps: take stamps,
+        reuse_port,
     )
 }

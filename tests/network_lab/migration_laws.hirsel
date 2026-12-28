@@ -456,6 +456,7 @@ fn guarded_quic_prefix_reaches_socket(r: Random, n: Net, host_clock: Clock) wait
         send_bytes: 0,
         busy_poll_us: 0,
         stamps: None,
+        reuse_port: false,
     )
     let (take bound, addr) = result.unwrap(host.udp_bind(n, std.net.localhost(0), options))
     let mut receiver = take bound

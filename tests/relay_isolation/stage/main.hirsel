@@ -8,7 +8,7 @@ fn member(source: Dir, dest: Dir, name: String) waits {
     let from = result.unwrap(std.dir.narrow(source, name))
     let to = result.unwrap(std.dir.create_dir_all(dest, name))
     let mut scratch: Bytes = list.with_capacity(65536)
-    let limits = std.dir.CopyLimits(entries: 4096, bytes: 33554432)
+    let limits = std.dir.CopyLimits(entries: 4096, bytes: 33554432, links: Error)
     let _ = result.unwrap(std.dir.copy_tree(from, to, limits, mut scratch))
 }
 
