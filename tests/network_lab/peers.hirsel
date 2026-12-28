@@ -11,7 +11,8 @@ fn transport(protocol: String) -> quic.TransportConfig {
         send_bytes: 65536,
         flow: quic.flow_defaults(),
         alpn: [string.from(protocol)],
-        client_pins: None,
+        client_trust: None,
+        certificates: quic.handshake.certificate_defaults(),
     )
 }
 

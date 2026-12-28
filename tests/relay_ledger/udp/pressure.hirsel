@@ -18,7 +18,8 @@ fn extra_connection(
         send_bytes: 65536,
         flow: quic.flow_defaults(),
         alpn: ["network-lab/1"],
-        client_pins: None,
+        client_trust: None,
+        certificates: quic.handshake.certificate_defaults(),
     )
     quic.connect_raw(mut pair.client.ep, pair.now, addr, peer, public, key, take config)
 }
