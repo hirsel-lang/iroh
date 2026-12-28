@@ -3,6 +3,8 @@
 ## Unreleased
 
 - `iroh`: add `set_qlog` and `take_qlog` to enable and drain `quic`'s per-connection packet log.
+- Use QUIC 4.0.0. An application that uses `quic` beside these packages moves to it too. `quic` adds events to `QlogEvent`, so a `match` that names every event needs new arms.
+- `iroh.udp_options` keeps the caller's `reuse_port`. Building from source needs a compiler whose `UdpOptions` has that field.
 
 ## iroh 2.0.0, path_driver 2.0.0 and relay_transport 2.0.0
 
