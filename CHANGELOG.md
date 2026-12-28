@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `iroh`: add `set_qlog` and `take_qlog` to enable and drain `quic`'s per-connection packet log.
+
 ## iroh 2.0.0, path_driver 2.0.0 and relay_transport 2.0.0
 
 Use QUIC 3.0.0. An application that uses `quic` beside these packages moves to it too. Opening and sealing a packet no longer allocates, and a handshake takes fewer allocations. Connection behavior is unchanged.

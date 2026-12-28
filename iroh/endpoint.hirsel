@@ -73,6 +73,10 @@ type Admission {
     /// Dials not yet connected, with the key each named.
     dialed: Map[quic.ConnectionHandle, Bytes],
     admitted: Map[quic.ConnectionHandle, Admitted],
+    qlog_ever: bool,
+    closed_qlog: std.set.Set[quic.ConnectionHandle],
+    closed_qlog_order: List[quic.ConnectionHandle],
+    closed_qlog_limit: u64,
     /// Events dropped for connections never admitted.
     withheld: u64,
     /// Connections closed because their proven key was not admitted.
@@ -177,6 +181,10 @@ pub fn from_key_with(
             grants: std.set.new(),
             dialed: map.new(),
             admitted: map.new(),
+            qlog_ever: false,
+            closed_qlog: std.set.new(),
+            closed_qlog_order: list.new(),
+            closed_qlog_limit: int.widen(s.connections),
             withheld: 0,
             refused: 0,
         ),
@@ -236,6 +244,36 @@ fn endpoint_config(r: Random, s: Settings) -> Result[quic.EndpointConfig, Error]
 pub fn keep_alive(mut e: Endpoint, interval_ns: Option[u64]) -> Result[(), Error] {
     quic.set_keep_alive(mut e.q, interval_ns) ?=> Quic
     Ok(())
+}
+
+/// Record packet-log events for connections dialed or accepted from now on, keeping at most
+/// `capacity` (1..1048576) undrained per connection; None turns recording off for new
+/// connections. Endpoints start with logging off. Zero or a larger capacity refuses.
+pub fn set_qlog(mut e: Endpoint, capacity: Option[u64]) -> Result[(), Error] {
+    quic.set_qlog(mut e.q, capacity) ?=> Quic
+    if option.is_some(capacity) {
+        e.admission.qlog_ever = true
+    }
+    Ok(())
+}
+
+/// Drain the packet-log events recorded for admitted connection `c`, oldest first. Returns
+/// an empty batch when logging was off for `c`. For a connection that ended via `Closed`,
+/// delegates until the transport frees its slot; an unknown, pending, refused or stale
+/// handle returns NotAdmitted.
+pub fn take_qlog(mut e: Endpoint, c: quic.ConnectionHandle) -> Result[quic.QlogBatch, Error] {
+    let live = is_admitted(e, c)
+    if !live && !(e.admission.qlog_ever && std.set.contains(e.admission.closed_qlog, c)) {
+        return Error(NotAdmitted)
+    }
+    let res = quic.take_qlog(mut e.q, c)
+    if let Error(UnknownConnection) = res {
+        if !live {
+            let _ = std.set.remove(mut e.admission.closed_qlog, c)
+        }
+        return Error(NotAdmitted)
+    }
+    Ok(res ?=> Quic)
 }
 
 /// This endpoint's ID: its 32-byte Ed25519 public key.

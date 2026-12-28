@@ -416,3 +416,418 @@ fn keep_alive_over_udp_until_the_peer_stops(n: Net, clock: Clock, r: Random) wai
     }
     assert(iroh.connections(client.e) == 0)
 }
+
+const QLOG_ALPN: String = "hirsel/qlog-law/1"
+
+type QlogLink {
+    client: iroh.Endpoint,
+    server: iroh.Endpoint,
+    client_addr: Addr,
+    server_addr: Addr,
+    at_client: List[quic.Event],
+    at_server: List[quic.Event],
+    out: Bytes,
+    tx: List[quic.Output],
+    now: u64,
+    /// When Some(n), drop the n-th client-to-server datagram (1-based) and clear.
+    drop_next: Option[u64],
+    dropped_datagrams: u64
+}
+
+fn qlog_send(
+    mut sender: iroh.Endpoint,
+    mut receiver: iroh.Endpoint,
+    from_addr: Addr,
+    mut out: Bytes,
+    mut tx: List[quic.Output],
+    now: u64,
+    mut events: List[quic.Event],
+    mut drop_next: Option[u64],
+    mut dropped: u64,
+) -> (u64, Option[u64]) {
+    list.clear(mut out)
+    list.clear(mut tx)
+    let next = iroh.transmit(mut sender, now, mut out, mut tx)
+    let mut k = 0u64
+    for output in tx {
+        if let Transmit(..) = output {
+            k += 1
+        }
+    }
+    iroh.committed(mut sender, now, k)
+    for i in 0u64 .. list.len(tx) {
+        let Transmit(at: at, len: len, ecn: ecn, ..) = tx[i] else {
+            continue
+        }
+        let skip = match drop_next {
+            Some(1) => {
+                drop_next = None
+                dropped += 1
+                true
+            },
+            Some(n) => {
+                drop_next = Some(n - 1)
+                false
+            },
+            None => false,
+        }
+        if !skip {
+            iroh.deliver(mut receiver, now, from_addr, ecn, mut out, at, len, mut events)
+        }
+    }
+    (k, next)
+}
+
+fn qlog_round(mut l: QlogLink) {
+    iroh.tick(mut l.client, l.now, mut l.at_client)
+    iroh.tick(mut l.server, l.now, mut l.at_server)
+    let (
+        k1,
+        n1,
+    ) = qlog_send(
+        mut l.client,
+        mut l.server,
+        l.client_addr,
+        mut l.out,
+        mut l.tx,
+        l.now,
+        mut l.at_server,
+        mut l.drop_next,
+        mut l.dropped_datagrams,
+    )
+    let mut no_drop: Option[u64] = None
+    let mut ignored = 0u64
+    let (
+        k2,
+        n2,
+    ) = qlog_send(
+        mut l.server,
+        mut l.client,
+        l.server_addr,
+        mut l.out,
+        mut l.tx,
+        l.now,
+        mut l.at_client,
+        mut no_drop,
+        mut ignored,
+    )
+    if k1 + k2 == 0 {
+        let next = earliest(n1, n2)
+        l.now = match next {
+            Some(at) if at > l.now => at,
+            None | Some(..) => l.now + MS,
+        }
+    } else {
+        l.now += MS
+    }
+}
+
+fn drain_qlog(mut e: iroh.Endpoint, c: quic.ConnectionHandle, mut into: List[quic.QlogEvent]) {
+    let batch = result.unwrap(iroh.take_qlog(mut e, c))
+    assert(batch.dropped == 0)
+    for ev in batch.events {
+        list.push(mut into, clone(ev))
+    }
+}
+
+fn qlog_connect(mut l: QlogLink) -> (quic.ConnectionHandle, quic.ConnectionHandle) {
+    list.clear(mut l.at_client)
+    list.clear(mut l.at_server)
+    let c = result.unwrap(iroh.dial(mut l.client, l.now, l.server_addr, iroh.id(l.server)))
+    let mut client_up = false
+    let mut server_conn: Option[quic.ConnectionHandle] = None
+    for _ in 0u64 .. 400 {
+        qlog_round(mut l)
+        for ev in l.at_client {
+            if let Connected(c: h, ..) = ev {
+                if h == c {
+                    client_up = true
+                }
+            }
+        }
+        list.clear(mut l.at_client)
+        for ev in l.at_server {
+            if let Connected(c: h, ..) = ev {
+                server_conn = Some(h)
+            }
+        }
+        list.clear(mut l.at_server)
+        if client_up && option.is_some(server_conn) {
+            break
+        }
+    }
+    assert(client_up)
+    (c, option.unwrap(server_conn))
+}
+
+fn stream_span(frames: List[quic.QlogFrame], sid: u64) -> Option[(u64, u64)] {
+    for f in frames {
+        if let Stream(stream: s, offset: off, len: len, ..) = f {
+            if s == sid && len > 0 {
+                return Some((off, len))
+            }
+        }
+    }
+    None
+}
+
+fn ranges_overlap(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
+    a_off < b_off + b_len && b_off < a_off + a_len
+}
+
+fn server_received_one_rtt(events: List[quic.QlogEvent], pn: u64) -> bool {
+    for ev in events {
+        if let PacketReceived(kind: OneRtt, number: n, ..) = ev {
+            if n == pn {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// bug: Turning qlog on or off on an iroh endpoint does not reach QUIC, drops records,
+/// leaks unadmitted or stale handles, retrofits connections opened while off, or fails to
+/// record a lost packet number and its later retransmission.
+/// oracle: A chosen dropped client datagram carrying stream bytes must appear in the
+/// client's sent log, be absent from the server's received log, and be repaired by a later
+/// packet number carrying the overlapping stream range in both logs; connections opened
+/// while logging is off record nothing.
+@test
+fn packet_log_records_loss_and_repair(r: Random) {
+    let mut client = result.unwrap(iroh.create(r, QLOG_ALPN))
+    let mut server = result.unwrap(iroh.create(r, QLOG_ALPN))
+    result.unwrap(iroh.allow(mut server, iroh.id(client)))
+    if let Error(Quic(Config)) = iroh.set_qlog(mut client, Some(0)) {} else {
+        fail("zero qlog capacity was accepted")
+    }
+    if let Error(Quic(Config)) = iroh.set_qlog(mut client, Some(1048577)) {} else {
+        fail("oversize qlog capacity was accepted")
+    }
+    if let Error(NotAdmitted) = iroh.take_qlog(mut client, quic.ConnectionHandle(999)) {} else {
+        fail("unknown handle returned qlog records")
+    }
+    let mut l = QlogLink(
+        client: take client,
+        server: take server,
+        client_addr: std.net.localhost(4301),
+        server_addr: std.net.localhost(4300),
+        at_client: list.new(),
+        at_server: list.new(),
+        out: list.with_capacity(iroh.WIRE_BATCH * 1452),
+        tx: list.with_capacity(iroh.WIRE_BATCH),
+        now: EPOCH,
+        drop_next: None,
+        dropped_datagrams: 0,
+    )
+    // Pending dial before handshake is not admitted.
+    let pending = result.unwrap(iroh.dial(mut l.client, l.now, l.server_addr, iroh.id(l.server)))
+    if let Error(NotAdmitted) = iroh.take_qlog(mut l.client, pending) {} else {
+        fail("pending dial returned qlog records")
+    }
+    // Finish the connection made while logging is off by default.
+    let mut off_up = false
+    let mut s_off_opt: Option[quic.ConnectionHandle] = None
+    for _ in 0u64 .. 400 {
+        qlog_round(mut l)
+        for ev in l.at_client {
+            if let Connected(c: h, ..) = ev {
+                if h == pending {
+                    off_up = true
+                }
+            }
+        }
+        list.clear(mut l.at_client)
+        for ev in l.at_server {
+            if let Connected(c: h, ..) = ev {
+                s_off_opt = Some(h)
+            }
+        }
+        list.clear(mut l.at_server)
+        if off_up && option.is_some(s_off_opt) {
+            break
+        }
+    }
+    assert(off_up)
+    let s_off = option.unwrap(s_off_opt)
+    let off_stream = result.unwrap(iroh.open(mut l.client, pending, true))
+    assert(result.unwrap(iroh.write(mut l.client, pending, off_stream, b"quiet", true)) == 5)
+    let mut got_off: Bytes = list.with_capacity(16)
+    let mut off_done = false
+    for _ in 0u64 .. 200 {
+        qlog_round(mut l)
+        list.clear(mut l.at_client)
+        list.clear(mut l.at_server)
+        if let Ok(fin) = iroh.read(mut l.server, s_off, off_stream, mut got_off) {
+            if fin {
+                off_done = true
+                break
+            }
+        }
+    }
+    assert(off_done && got_off == b"quiet")
+    let off_c_batch = result.unwrap(iroh.take_qlog(mut l.client, pending))
+    let off_s_batch = result.unwrap(iroh.take_qlog(mut l.server, s_off))
+    assert(off_c_batch.dropped == 0 && list.len(off_c_batch.events) == 0)
+    assert(off_s_batch.dropped == 0 && list.len(off_s_batch.events) == 0)
+
+    // Turn logging on for new connections; the already-open connection keeps logging off.
+    result.unwrap(iroh.set_qlog(mut l.client, Some(4096)))
+    result.unwrap(iroh.set_qlog(mut l.server, Some(4096)))
+    iroh.close(mut l.client, pending, 0)
+    if let Error(NotAdmitted) = iroh.take_qlog(mut l.client, pending) {} else {
+        fail("closed handle still returned qlog records")
+    }
+    for _ in 0u64 .. 100 {
+        qlog_round(mut l)
+        list.clear(mut l.at_client)
+        list.clear(mut l.at_server)
+        if iroh.connections(l.server) == 0 {
+            break
+        }
+    }
+    assert(iroh.connections(l.server) == 0)
+
+    // New connection with logging on: let handshake settle, then transfer 8 KiB with one chosen lost datagram.
+    let (c_on, s_on) = qlog_connect(mut l)
+    for _ in 0u64 .. 16 {
+        qlog_round(mut l)
+        list.clear(mut l.at_client)
+        list.clear(mut l.at_server)
+    }
+    let mut c_log: List[quic.QlogEvent] = list.new()
+    let mut s_log: List[quic.QlogEvent] = list.new()
+    drain_qlog(mut l.client, c_on, mut c_log)
+    drain_qlog(mut l.server, s_on, mut s_log)
+    assert(list.len(c_log) > 0 && list.len(s_log) > 0)
+
+    let st = result.unwrap(iroh.open(mut l.client, c_on, true))
+    let quic.StreamId(sid) = st
+    let body = pattern(1, 8192)
+    let mut sent = 0u64
+    let mut received: Bytes = list.with_capacity(8192)
+    let mut done = false
+    // Drop the second client datagram carrying stream data so fast recovery or PTO repairs it.
+    l.drop_next = Some(2)
+    for _ in 0u64 .. 800 {
+        if sent < list.len(body) {
+            let chunk = list.slice(body, sent, list.len(body))
+            let n = result.unwrap(iroh.write(mut l.client, c_on, st, chunk, true))
+            sent += n
+        }
+        qlog_round(mut l)
+        list.clear(mut l.at_client)
+        list.clear(mut l.at_server)
+        if let Ok(fin) = iroh.read(mut l.server, s_on, st, mut received) {
+            if fin {
+                done = true
+            }
+        }
+        drain_qlog(mut l.client, c_on, mut c_log)
+        drain_qlog(mut l.server, s_on, mut s_log)
+        if done && sent == list.len(body) {
+            break
+        }
+    }
+    assert(done && received == body)
+    assert(l.dropped_datagrams == 1)
+
+    // Find the dropped 1-RTT packet carrying stream data: sent by client, never received by server.
+    let mut lost_pn: Option[u64] = None
+    let mut lost_off = 0u64
+    let mut lost_len = 0u64
+    for ev in c_log {
+        if let PacketSent(kind: OneRtt, number: pn, frames: frames, ..) = ev {
+            if let Some((off, len)) = stream_span(frames, sid) {
+                if !server_received_one_rtt(s_log, pn) {
+                    lost_pn = Some(pn)
+                    lost_off = off
+                    lost_len = len
+                    break
+                }
+            }
+        }
+    }
+    let Some(dropped_pn) = lost_pn else {
+        fail("the dropped stream packet was not recorded as lost")
+    }
+
+    // Find a later repair packet carrying the overlapping stream range in both client and server logs.
+    let mut repair_pn: Option[u64] = None
+    for ev in c_log {
+        if let PacketSent(kind: OneRtt, number: pn, frames: frames, ..) = ev {
+            if pn > dropped_pn {
+                for f in frames {
+                    if let Stream(stream: s, offset: off, len: len, ..) = f {
+                        if s == sid && len > 0 && ranges_overlap(off, len, lost_off, lost_len) {
+                            repair_pn = Some(pn)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if option.is_some(repair_pn) {
+            break
+        }
+    }
+    let Some(repaired) = repair_pn else {
+        fail("no later repair packet for the lost stream range appeared in the client log")
+    }
+    let mut server_saw_repair = false
+    for ev in s_log {
+        if let PacketReceived(kind: OneRtt, number: pn, frames: frames, ..) = ev {
+            if pn == repaired {
+                for f in frames {
+                    if let Stream(stream: s, offset: off, len: len, ..) = f {
+                        if s == sid && len > 0 && ranges_overlap(off, len, lost_off, lost_len) {
+                            server_saw_repair = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(server_saw_repair)
+
+    // Turn logging back off: existing logged connection keeps recording, new one stays empty.
+    result.unwrap(iroh.set_qlog(mut l.client, None))
+    result.unwrap(iroh.set_qlog(mut l.server, None))
+    let (c_off2, s_off2) = qlog_connect(mut l)
+    let st2 = result.unwrap(iroh.open(mut l.client, c_off2, true))
+    assert(result.unwrap(iroh.write(mut l.client, c_off2, st2, b"off", true)) == 3)
+    let mut got_off2: Bytes = list.with_capacity(16)
+    let mut off2_done = false
+    for _ in 0u64 .. 200 {
+        qlog_round(mut l)
+        list.clear(mut l.at_client)
+        list.clear(mut l.at_server)
+        if let Ok(fin) = iroh.read(mut l.server, s_off2, st2, mut got_off2) {
+            if fin {
+                off2_done = true
+                break
+            }
+        }
+    }
+    assert(off2_done && got_off2 == b"off")
+    let off2_c = result.unwrap(iroh.take_qlog(mut l.client, c_off2))
+    let off2_s = result.unwrap(iroh.take_qlog(mut l.server, s_off2))
+    assert(off2_c.dropped == 0 && list.len(off2_c.events) == 0)
+    assert(off2_s.dropped == 0 && list.len(off2_s.events) == 0)
+
+    // Existing logged connection c_on still records packets even after set_qlog(None).
+    result.unwrap(iroh.send_datagram(mut l.client, c_on, b"still-logged"))
+    for _ in 0u64 .. 40 {
+        qlog_round(mut l)
+        list.clear(mut l.at_client)
+        list.clear(mut l.at_server)
+    }
+    let tail = result.unwrap(iroh.take_qlog(mut l.client, c_on))
+    assert(tail.dropped == 0 && list.len(tail.events) > 0)
+
+    iroh.close(mut l.client, c_on, 0)
+    if let Error(NotAdmitted) = iroh.take_qlog(mut l.client, c_on) {} else {
+        fail("stale closed handle still returned qlog records")
+    }
+}

@@ -12,6 +12,12 @@ Keep driving both endpoints while the application is idle. New connections reque
 
 Call `keep_alive(mut e, None)` before dialing or accepting to disable keep-alive for future connections. To choose another interval, pass `Some(ns)` with a positive number of nanoseconds. Existing connections keep their original setting. See [the idle and loss cases](echo_laws.hirsel).
 
+## Packet log
+
+Packet logging is off by default and costs nothing while off. Call `set_qlog(mut e, Some(capacity))` (with `capacity` in `1..=1048576`) to record `quic.QlogEvent` entries for connections dialed or accepted from now on; pass `None` to turn recording off for future connections without affecting open ones.
+
+Call `take_qlog(mut e, c)` on an admitted connection to drain its `quic.QlogBatch` oldest first. `batch.dropped` counts records lost when undrained events hit `capacity`, so drain periodically between drives while the connection is open (and before calling `close`). Each `PacketSent` and `PacketReceived` event carries the monotonic timestamp `at`, packet `kind`, packet `number`, multipath `path`, peer address, destination CID, wire `size`, and parsed `QlogFrame` summaries (without keys, secrets, or payloads). Flow-control waits show up as `DataBlocked`, `StreamDataBlocked`, and `StreamsBlocked` alongside peer `MaxData`/`MaxStreamData`/`MaxStreams`; packet loss and repair appear as a sent packet number missing from the peer's received log followed by a higher packet number carrying the overlapping `Stream` offset and length; path switches appear as `PathMigrated` and `PathAbandoned`. Unknown, pending, refused, and stale handles return `NotAdmitted`.
+
 ## When a connection ends
 
 A lost path or relay session does not end a connection. It lasts up to `max_idle_ms` without any path. After `Closed`, `may_redial` says whether dialing again can help: only after `Idle` and `Reset`. Only the side that dialed should dial again, and it should space its attempts, for example with `std.retry` from 250 ms doubling to 16 s with jitter. The new connection has new streams. This package never reopens streams or sends application data again, because only the application knows what is safe to repeat.

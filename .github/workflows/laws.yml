@@ -121,6 +121,7 @@ jobs:
         hirsel.ai/iroh@2/laws/largest_ipv4_datagram_arrives_whole
         hirsel.ai/iroh@2/laws/multipath_needs_both_offers
         hirsel.ai/iroh@2/laws/one_stream_moves_between_explicit_routes
+        hirsel.ai/iroh@2/laws/packet_log_records_loss_and_repair
         hirsel.ai/iroh@2/laws/paths_need_an_admitted_peer
         hirsel.ai/iroh@2/laws/pending_dial_has_no_operations
         hirsel.ai/iroh@2/laws/refusal_and_revocation_isolate_peers
@@ -386,7 +387,7 @@ jobs:
         hirsel.ai/path_keys@1/laws/vectors_and_path_zero_parity
         hirsel.ai/paths@1/laws/candidate_order_and_throttle_preserve_distinct_sockets
         hirsel.ai/paths@1/laws/policy_closes_all_but_the_last_validated_path_on_each_client
-      floors: '{"bench --grant Clock --grant Random --grant Tasks --grant Net":15,"examples/peer":9,"examples/transfer --grant Random --grant Clock --grant Net":14,"iroh --grant Random --grant Clock --grant Net":24,"libs/blake3":12,"libs/exchange":11,"libs/nat_traversal":14,"libs/packet_relay/service --grant Fs --grant Tasks --grant Stdout":14,"libs/path_driver --grant Clock --grant Net":2,"libs/paths":27,"libs/relay --grant Clock --grant Tasks --grant Net":14,"libs/relay_transport --grant Random --grant Clock --grant Tasks --grant Net":34,"libs/relay_wire":21,"tests/direct --grant Clock --grant Random --grant Tasks --grant Net":10,"tests/network_lab --grant Clock --grant Random --grant Net":67,"tests/relay_ledger/udp --grant Fs --grant Clock --grant Random --grant Stdout --grant Net":1,"libs/multipath":18,"libs/path_keys":7}'
+      floors: '{"bench --grant Clock --grant Random --grant Tasks --grant Net":15,"examples/peer":9,"examples/transfer --grant Random --grant Clock --grant Net":14,"iroh --grant Random --grant Clock --grant Net":25,"libs/blake3":12,"libs/exchange":11,"libs/nat_traversal":14,"libs/packet_relay/service --grant Fs --grant Tasks --grant Stdout":14,"libs/path_driver --grant Clock --grant Net":2,"libs/paths":27,"libs/relay --grant Clock --grant Tasks --grant Net":14,"libs/relay_transport --grant Random --grant Clock --grant Tasks --grant Net":34,"libs/relay_wire":21,"tests/direct --grant Clock --grant Random --grant Tasks --grant Net":10,"tests/network_lab --grant Clock --grant Random --grant Net":67,"tests/relay_ledger/udp --grant Fs --grant Clock --grant Random --grant Stdout --grant Net":1,"libs/multipath":18,"libs/path_keys":7}'
       corpus: |-
         libs/blake3 --exact hirsel.ai/blake3@1/laws/official_hash_vectors
         libs/blake3 --exact hirsel.ai/blake3@1/laws/official_keyed_hash_vectors

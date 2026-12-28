@@ -105,6 +105,9 @@ fn admit(mut q: quic.Endpoint, mut a: Admission, c: quic.ConnectionHandle) -> Ve
             None => std.set.contains(a.grants, key),
         }
         if pass {
+            if a.qlog_ever {
+                let _ = std.set.remove(mut a.closed_qlog, c)
+            }
             map.insert(mut a.admitted, c, Admitted(peer: take key, inbound: !dialed))
             return Pass
         }
@@ -117,9 +120,35 @@ fn admit(mut q: quic.Endpoint, mut a: Admission, c: quic.ConnectionHandle) -> Ve
     Withhold
 }
 
+fn remember_closed(mut a: Admission, c: quic.ConnectionHandle) {
+    if a.closed_qlog_limit == 0 || std.set.contains(a.closed_qlog, c) {
+        return
+    }
+    while std.set.len(a.closed_qlog) >= a.closed_qlog_limit && list.len(a.closed_qlog_order) > 0 {
+        let oldest = list.remove(mut a.closed_qlog_order, 0)
+        let _ = std.set.remove(mut a.closed_qlog, oldest)
+    }
+    if list.len(a.closed_qlog_order) >= a.closed_qlog_limit * 2 {
+        let mut kept: List[
+            quic.ConnectionHandle,
+        ] = list.with_capacity(std.set.len(a.closed_qlog) + 1)
+        for h in a.closed_qlog_order {
+            if std.set.contains(a.closed_qlog, h) {
+                list.push(mut kept, h)
+            }
+        }
+        a.closed_qlog_order = take kept
+    }
+    let _ = std.set.insert(mut a.closed_qlog, c)
+    list.push(mut a.closed_qlog_order, c)
+}
+
 /// A connection ended. The application hears of it when it was admitted or dialed.
 fn ended(mut a: Admission, c: quic.ConnectionHandle) -> Verdict {
     if let Some(_) = map.remove(mut a.admitted, c) {
+        if a.qlog_ever {
+            remember_closed(mut a, c)
+        }
         return Pass
     }
     if let Some(_) = map.remove(mut a.dialed, c) {
