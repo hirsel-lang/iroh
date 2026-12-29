@@ -4,7 +4,9 @@ pkg_v1.Package(
     min_hirsel: "0.6.0",
     description: Some("Bounded client and server NAT traversal round, probe, retry, and admission state machine."),
     topics: Some(["quic", "multipath", "nat-traversal", "networking"]),
+    license: Some("MIT"),
     charge: ChargeV1,
+    assets: Some(["NOTICES.md"]),
     sources: [
         ("types.hirsel", "nat_traversal"),
         ("addr.hirsel", "nat_traversal"),

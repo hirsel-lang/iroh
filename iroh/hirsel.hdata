@@ -4,7 +4,9 @@ pkg_v1.Package(
     min_hirsel: "0.6.0",
     description: Some("Endpoints named by Ed25519 public keys over raw-key QUIC, with explicit admission."),
     topics: Some(["iroh", "quic", "p2p", "networking"]),
+    license: Some("MIT"),
     charge: ChargeV1,
+    assets: Some(["NOTICES.md"]),
     sources: [
         ("endpoint.hirsel", "iroh"),
         ("gate.hirsel", "iroh"),

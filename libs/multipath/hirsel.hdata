@@ -4,7 +4,9 @@ pkg_v1.Workspace(members: [], root_package: Some(Package(
     min_hirsel: "0.6.0",
     description: Some("QUIC multipath and n0 NAT traversal wire codecs and parameter negotiation."),
     topics: Some(["quic", "multipath", "nat-traversal", "codec", "networking"]),
+    license: Some("MIT"),
     charge: ChargeV1,
+    assets: Some(["NOTICES.md"]),
     sources: [
         ("types.hirsel", "multipath"),
         ("params.hirsel", "multipath"),

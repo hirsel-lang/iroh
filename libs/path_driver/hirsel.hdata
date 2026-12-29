@@ -6,7 +6,9 @@ pkg_v1.Package(
         "Bounded path scheduling and guarded writes for caller-owned QUIC endpoints.",
     ),
     topics: Some(["networking", "quic"]),
+    license: Some("MIT"),
     charge: ChargeV1,
+    assets: Some(["NOTICES.md"]),
     sources: [
         ("driver.hirsel", "path_driver"),
         ("observations.hirsel", "path_driver"),
