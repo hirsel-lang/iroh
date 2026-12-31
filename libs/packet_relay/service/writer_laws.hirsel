@@ -8,7 +8,7 @@ type Writer {
     ready_at: u64
 }
 
-fn trace(out: Stdout, text: String) waits {
+fn trace(out: Stdout, text: String) {
     result.unwrap(stdout.write_line(out, text))
 }
 
@@ -26,7 +26,7 @@ fn wire_for(h: Mapping, n: u64) -> Bytes {
     result.unwrap(packet_relay.frame(c, list.filled(n - 34, 7u8), 3))
 }
 
-fn receipt(out: Stdout, s: Service, d: PoolDelta, cause: Cause, id: u64, units: u64) waits {
+fn receipt(out: Stdout, s: Service, d: PoolDelta, cause: Cause, id: u64, units: u64) {
     let from_state: State = if cause == Hold {
         Available
     } else {
@@ -55,7 +55,7 @@ fn receipt(out: Stdout, s: Service, d: PoolDelta, cause: Cause, id: u64, units: 
 
 // Both writer arrangements use this same edge. An unavailable writer must
 // leave the queued item uncharged, so the real timer can still return it.
-fn try_write(mut s: Service, w: Writer, class: Class, now: u64, out: Stdout) -> Option[u64] waits {
+fn try_write(mut s: Service, w: Writer, class: Class, now: u64, out: Stdout) -> Option[u64] {
     let i = option.unwrap(pending(s, class))
     let id = s.queue[i].id
     let h = s.queue[i].handle
@@ -96,7 +96,7 @@ fn trips(gap: u64) -> bool {
     gap > 2 * SECOND
 }
 
-fn stalled(dir: Dir, out: Stdout, shared: bool) waits {
+fn stalled(dir: Dir, out: Stdout, shared: bool) {
     let bulk = Writer(ready_at: STALL)
     let control = if shared {
         bulk
@@ -235,7 +235,7 @@ fn stalled(dir: Dir, out: Stdout, shared: bool) waits {
 }
 
 @test
-fn control_service_during_bulk_stall(dir: Dir, out: Stdout) -> Result[(), ()] waits {
+fn control_service_during_bulk_stall(dir: Dir, out: Stdout) -> Result[(), ()] {
     assert(!trips(2000000000) && trips(2000000001))
     for shared in [false, true] {
         let (d, take name) = pool_dir(dir)

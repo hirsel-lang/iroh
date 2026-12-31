@@ -353,7 +353,7 @@ pub fn run(
     clock: Clock,
     r: Random,
     take plan: Run,
-) -> Result[Outcome, Failure] waits {
+) -> Result[Outcome, Failure] {
     let contended = plan.small.requests > 0
     if contended && plan.clients != 1 {
         return Error(Plan("small requests need exactly one bulk client"))
@@ -669,7 +669,7 @@ fn contention(
 
 /// Waits until every sender of `rx` is gone, which for a task's report channel is the task's
 /// end. False if `until` passes first.
-fn ended(rx: Receiver[Option[Bytes]], clock: Clock, until: u64) -> bool waits {
+fn ended(rx: Receiver[Option[Bytes]], clock: Clock, until: u64) -> bool {
     loop {
         match channel.receive_until(rx, At(clock, until)) {
             Ok(_) => (),
@@ -723,7 +723,7 @@ fn unset(f: Option[Failure]) -> bool noalloc {
 }
 
 /// A loopback UDP socket whose slots hold a whole `max_mtu`-byte datagram.
-fn bind(n: Net, v6: bool, max_mtu: u16) -> Result[(UdpSocket, Addr), Failure] waits {
+fn bind(n: Net, v6: bool, max_mtu: u16) -> Result[(UdpSocket, Addr), Failure] {
     let at = if v6 {
         std.net.localhost_v6(0)
     } else {
@@ -884,7 +884,7 @@ type Call {
     downloaded_at: Option[u64]
 }
 
-fn client(take p: ClientPlan) -> Result[ClientResult, Failure] waits {
+fn client(take p: ClientPlan) -> Result[ClientResult, Failure] {
     let ClientPlan(
         clock,
         r,
@@ -1193,7 +1193,7 @@ fn record(mut result: ClientResult, call: Call, up: u64, down: u64, upload: u64)
 }
 
 /// One more round so a queued close leaves.
-pkg fn flush(mut e: iroh.Endpoint, clock: Clock, mut sock: UdpSocket) waits {
+pkg fn flush(mut e: iroh.Endpoint, clock: Clock, mut sock: UdpSocket) {
     let mut events: List[quic.Event] = list.new()
     let now = host.mono_ns(clock)
     let _ = iroh.drive(mut e, clock, mut sock, mut events, now)
@@ -1216,7 +1216,7 @@ type SmallPlan: send {
 
 /// The second peer: dials once, waits until the plan's start, then runs its exchanges one
 /// at a time, checking every reply byte. It keeps driving its connection while it waits.
-fn small(take p: SmallPlan) -> Result[SmallResult, Failure] waits {
+fn small(take p: SmallPlan) -> Result[SmallResult, Failure] {
     let SmallPlan(
         clock,
         r,
@@ -1412,7 +1412,7 @@ type Answer {
     small: bool
 }
 
-fn server(take p: ServerPlan) -> Result[Served, Failure] waits {
+fn server(take p: ServerPlan) -> Result[Served, Failure] {
     let ServerPlan(
         clock,
         r,

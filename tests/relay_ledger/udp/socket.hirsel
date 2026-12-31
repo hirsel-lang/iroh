@@ -1,8 +1,8 @@
-fn log(out: Stdout, s: String) waits {
+fn log(out: Stdout, s: String) {
     result.unwrap(stdout.write_line(out, s))
 }
 
-fn bind(n: Net) -> (UdpSocket, Addr) waits {
+fn bind(n: Net) -> (UdpSocket, Addr) {
     let opts = UdpOptions(
         slots: 4,
         slot_bytes: 65536,
@@ -15,7 +15,7 @@ fn bind(n: Net) -> (UdpSocket, Addr) waits {
     result.unwrap(host.udp_bind(n, std.net.localhost(0), opts))
 }
 
-fn read_exact(input: Stdin, count: u64) -> Bytes waits {
+fn read_exact(input: Stdin, count: u64) -> Bytes {
     let mut raw: Bytes = list.with_capacity(count)
     for _ in 0u64 .. count {
         let mut one: Bytes = list.with_capacity(1)
@@ -25,17 +25,17 @@ fn read_exact(input: Stdin, count: u64) -> Bytes waits {
     take raw
 }
 
-fn publish(out: Stdout, addr: Addr) waits {
+fn publish(out: Stdout, addr: Addr) {
     let mut raw: Bytes = list.new()
     list.put_word_be(mut raw, addr.port)
     result.unwrap(stdout.write_bytes(out, raw))
 }
 
-fn remote(input: Stdin) -> Addr waits {
+fn remote(input: Stdin) -> Addr {
     std.net.localhost(list.word_be(read_exact(input, 2), 0))
 }
 
-fn receive(mut socket: UdpSocket, clock: Clock, peer: Addr) -> Bytes waits {
+fn receive(mut socket: UdpSocket, clock: Clock, peer: Addr) -> Bytes {
     let mut data: Bytes = list.with_capacity(65536)
     let mut packets: List[UdpPacket] = list.with_capacity(4)
     let until = At(clock, host.mono_ns(clock) + 2000000000)
@@ -68,7 +68,7 @@ fn send(
     key: path_driver.Scope,
     data: Bytes,
     out: Stdout,
-) waits {
+) {
     let now = std.clock.boot_ns(clock)
     let size = list.len(data)
     let mut guard = path_driver.guard(key, to, now, now + 2000000000, size)
@@ -77,7 +77,7 @@ fn send(
     let acquire: scoped[view] fn(
         path_driver.Scope,
         u64,
-    ) -> Option[()] waits = scoped fn(s: path_driver.Scope, n: u64) -> Option[()] waits {
+    ) -> Option[()] = scoped fn(s: path_driver.Scope, n: u64) -> Option[()] {
         if s == key && n == size {
             Some(())
         } else {

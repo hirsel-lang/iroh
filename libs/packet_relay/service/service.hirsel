@@ -97,7 +97,7 @@ pub fn withdraw(mut s: Service, h: Mapping) -> Result[(), Refusal] {
     Ok(())
 }
 
-pub fn close(take s: Service) -> Result[(), Refusal] waits {
+pub fn close(take s: Service) -> Result[(), Refusal] {
     let Service(lock: take file, ..) = take s
     host.close(take file) ?=> |_| Storage
     Ok(())
@@ -140,7 +140,7 @@ pub fn enqueue(
     deadline: u64,
     retries: u64,
     now: u64,
-) -> Result[PoolDelta, Refusal] waits {
+) -> Result[PoolDelta, Refusal] {
     advance(mut s.routes, now)?
     let i = find(s.routes, h)?
     let g = s.routes.entries[i].grant
@@ -232,7 +232,7 @@ fn queued(s: Service, class: Class, id: u64) -> Result[u64, Refusal] {
 }
 
 // Only an unissued packet still owned by this queue proves non-use.
-pub fn cancel(mut s: Service, class: Class, id: u64) -> Result[PoolDelta, Refusal] waits {
+pub fn cancel(mut s: Service, class: Class, id: u64) -> Result[PoolDelta, Refusal] {
     let i = queued(s, class, id)?
     if s.queue[i].charged {
         return Error(Stale)
@@ -255,7 +255,7 @@ fn current(s: Service, i: u64) -> Result[u64, Refusal] {
 
 // The caller may wait for a ready writer before charging. A crash or uncertain
 // result after this point cannot refund a possible transmission.
-pub fn charge(mut s: Service, class: Class, id: u64, now: u64) -> Result[PoolDelta, Refusal] waits {
+pub fn charge(mut s: Service, class: Class, id: u64, now: u64) -> Result[PoolDelta, Refusal] {
     advance(mut s.routes, now)?
     let i = queued(s, class, id)?
     let _ = current(s, i)?
@@ -310,7 +310,7 @@ pub fn timer(s: Service, class: Class) -> Option[u64] {
     Some(order.min(s.queue[i].deadline, idle))
 }
 
-pub fn expire(mut s: Service, class: Class, now: u64) -> Result[Option[PoolDelta], Refusal] waits {
+pub fn expire(mut s: Service, class: Class, now: u64) -> Result[Option[PoolDelta], Refusal] {
     advance(mut s.routes, now)?
     let Some(i) = pending(s, class) else {
         return Ok(None)

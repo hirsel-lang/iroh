@@ -58,17 +58,8 @@ pub opaque type Redialer {
 }
 
 fn waits() -> std.retry.State {
-    result
-        .unwrap(std
-        .retry
-        .new(std.retry.Policy(
-        max_attempts: MAX_U64,
-        base_delay_ms: FIRST_MS,
-        max_delay_ms: MOST_MS,
-        multiplier_num: 2,
-        multiplier_den: 1,
-        jitter: Equal,
-    )))
+    let policy = std.retry.exponential_policy(MAX_U64, FIRST_MS, MOST_MS, Equal)
+    result.unwrap(std.retry.compile(policy, 0))
 }
 
 /// Redials for a transport that was just attached.
@@ -295,7 +286,7 @@ fn later_dial(mut r: Redialer, now: u64, at_once: bool) -> u64 {
     let mut ms = if at_once {
         0
     } else {
-        option.unwrap_or(std.retry.next_delay_ms(mut r.backoff, mut r.rng, None), MOST_MS)
+        result.unwrap_or(std.retry.next(mut r.backoff, mut r.rng, now, None, None), MOST_MS)
     }
     if let Some((least, lapses)) = r.asked {
         if now <= lapses {

@@ -1226,7 +1226,7 @@ type Job: cross {
 
 /// Drives one peer until both are done, or until the tail has passed. What had not ended by
 /// then is unfinished in the facts.
-fn drive(take job: Job) -> Result[Facts, String] waits {
+fn drive(take job: Job) -> Result[Facts, String] {
     let Job(
         client,
         clock,
@@ -1295,7 +1295,7 @@ fn drive(take job: Job) -> Result[Facts, String] waits {
 }
 
 /// A socket with `SOCKET_BYTES` each way, or the host's default where its limit is lower.
-fn bind(n: Net, at: Addr, mtu: u16) -> Result[(UdpSocket, Addr), NetError] waits {
+fn bind(n: Net, at: Addr, mtu: u16) -> Result[(UdpSocket, Addr), NetError] {
     let UdpOptions(
         slots,
         slot_bytes,
@@ -1332,7 +1332,7 @@ pub fn run(
     r: Random,
     server: Ip,
     load: scenario.Load,
-) -> Result[(Facts, Facts), String] waits {
+) -> Result[(Facts, Facts), String] {
     let mtu = settings(load).max_mtu
     let (
         take far,
@@ -1385,7 +1385,7 @@ pub fn run(
     }
 }
 
-fn joined(take t: Task[Result[Facts, String]]) -> Result[Facts, String] waits {
+fn joined(take t: Task[Result[Facts, String]]) -> Result[Facts, String] {
     match task.join(take t) {
         Ok(take r) => take r,
         Error(_) => Error("the peer's task failed"),

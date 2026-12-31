@@ -19,7 +19,7 @@ const MAX_TIMEOUT_S: u64 = 86400
 
 const MAX_SMALL_REQUESTS: u64 = 100000
 
-fn usage_error(err: Stderr, text: String) -> Result[(), Exit] waits {
+fn usage_error(err: Stderr, text: String) -> Result[(), Exit] {
     let _ = stderr.write(err, "\(text)\n")
     Error(Exit(status: 2))
 }
@@ -47,7 +47,7 @@ fn refusal(take r: scenario.Refusal) -> Stop {
     }
 }
 
-fn read_file(d: Dir, name: String) -> Result[Bytes, String] waits {
+fn read_file(d: Dir, name: String) -> Result[Bytes, String] {
     let mut f = host.open(d, name, Read) ?=> |_| "cannot open \(name)"
     let mut out: Bytes = list.new()
     loop {
@@ -59,7 +59,7 @@ fn read_file(d: Dir, name: String) -> Result[Bytes, String] waits {
     }
 }
 
-fn write_file(d: Dir, name: String, text: String) -> Result[(), String] waits {
+fn write_file(d: Dir, name: String, text: String) -> Result[(), String] {
     match host.remove(d, name) {
         Ok(()) | Error(NotFound) => (),
         Error(
@@ -78,7 +78,7 @@ fn mixed(
     r: Random,
     tasks: Tasks,
     d: Dir,
-) -> Result[(), Stop] waits {
+) -> Result[(), Stop] {
     if string.is_empty(m.case) || string.is_empty(m.trace) {
         return Error(Usage("--scenario needs --case and --trace"))
     }
@@ -130,7 +130,7 @@ pub fn main(
     out: Stdout,
     err: Stderr,
     d: Dir,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let mut settings = cli.config.new(None, a, 7)
     let clients = cli.config.u64_or(mut settings, "CLIENTS", 1)
     let streams = cli.config.u64_or(mut settings, "STREAMS", 1)

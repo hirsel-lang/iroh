@@ -28,7 +28,7 @@ type DualPeerOutcome: send {
     in_close_code: u64
 }
 
-fn dual_peer(take job: DualPeerJob) -> DualPeerOutcome waits {
+fn dual_peer(take job: DualPeerJob) -> DualPeerOutcome {
     let (take opened, local_addr) = direct.bind_local(job.network)
     let mut sock = take opened
     let mut ep = result.unwrap(iroh.create(job.random, direct.TEST_ALPN))
@@ -198,7 +198,7 @@ fn endpoint_bidi_send_recv(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (
         p1_info_tx,
         p1_info_rx,
@@ -264,7 +264,7 @@ fn self_dial_refused_before_any_packet(
     network: Net,
     clock: Clock,
     random: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (take opened, own_addr) = direct.bind_local(network)
     let mut sock = take opened
     let (take sink_opened, sink_addr) = direct.bind_local(network)
@@ -313,7 +313,7 @@ type RefusalServerJob: send {
 
 /// Serves until told to stop. Returns how many connections reached the application and how
 /// many the admission gate refused.
-fn refusal_server(take job: RefusalServerJob) -> (u64, u64) waits {
+fn refusal_server(take job: RefusalServerJob) -> (u64, u64) {
     let (take opened, addr) = direct.bind_local(job.network)
     let mut sock = take opened
     let mut ep = result.unwrap(iroh.create(job.random, job.alpn))
@@ -369,7 +369,7 @@ fn alpn_mismatch_refused(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (
         s_info_tx,
         s_info_rx,
@@ -443,7 +443,7 @@ fn unauthorized_peer_refused(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (
         s_info_tx,
         s_info_rx,
@@ -530,7 +530,7 @@ type ReconnectServerJob: send {
     round_done_tx: Sender[u64]
 }
 
-fn reconnect_server(take job: ReconnectServerJob) -> u64 waits {
+fn reconnect_server(take job: ReconnectServerJob) -> u64 {
     let (take opened, addr) = direct.bind_local(job.network)
     let mut sock = take opened
     let mut ep = result.unwrap(iroh.create(job.random, direct.TEST_ALPN))
@@ -642,7 +642,7 @@ fn endpoint_reconnect(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (
         s_info_tx,
         s_info_rx,
@@ -801,7 +801,7 @@ type FlowServerOutcome: send {
     close_code: u64
 }
 
-fn flow_server(take job: FlowServerJob) -> FlowServerOutcome waits {
+fn flow_server(take job: FlowServerJob) -> FlowServerOutcome {
     let (take opened, addr) = direct.bind_local(job.network)
     let mut sock = take opened
     let mut ep = result.unwrap(iroh.create(job.random, direct.TEST_ALPN))
@@ -965,7 +965,7 @@ fn endpoint_flow_control(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (
         s_info_tx,
         s_info_rx,
@@ -1177,7 +1177,7 @@ type BlockAccessServerJob: send {
     closed_tx: Sender[u64]
 }
 
-fn block_access_server(take job: BlockAccessServerJob) -> BlockServerOutcome waits {
+fn block_access_server(take job: BlockAccessServerJob) -> BlockServerOutcome {
     let (take opened, addr) = direct.bind_local(job.network)
     let mut sock = take opened
     let mut ep = result.unwrap(iroh.create(job.random, iroh.BLOCK_ALPN))
@@ -1252,7 +1252,7 @@ fn block_granted_and_denied_over_udp(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (
         s_info_tx,
         s_info_rx,
@@ -1440,7 +1440,7 @@ type BlockCancelServerJob: send {
     closed_tx: Sender[u64]
 }
 
-fn block_cancel_server(take job: BlockCancelServerJob) -> BlockServerOutcome waits {
+fn block_cancel_server(take job: BlockCancelServerJob) -> BlockServerOutcome {
     let (take opened, addr) = direct.bind_local(job.network)
     let mut sock = take opened
     let mut ep = result
@@ -1519,7 +1519,7 @@ fn block_cancel_frees_budget_over_udp(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (
         s_info_tx,
         s_info_rx,
@@ -1639,7 +1639,7 @@ type BlockDeadlineServerJob: send {
     closed_tx: Sender[u64]
 }
 
-fn block_deadline_server(take job: BlockDeadlineServerJob) -> BlockServerOutcome waits {
+fn block_deadline_server(take job: BlockDeadlineServerJob) -> BlockServerOutcome {
     let (take opened, addr) = direct.bind_local(job.network)
     let mut sock = take opened
     let mut ep = result.unwrap(iroh.create(job.random, iroh.BLOCK_ALPN))
@@ -1717,7 +1717,7 @@ fn block_deadline_over_udp(
     clock: Clock,
     random: Random,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let (
         s_info_tx,
         s_info_rx,

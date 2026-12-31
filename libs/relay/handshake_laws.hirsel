@@ -162,7 +162,7 @@ fn verifies(auth: Bytes, canonical: String) -> bool {
     ed25519.verify(clone(list.slice(auth, 1, 33)), digest, clone(list.slice(auth, 34, 98)))
 }
 
-fn received(mut input: ReadHalf, mut buffer: Bytes, until: Until) -> bool waits {
+fn received(mut input: ReadHalf, mut buffer: Bytes, until: Until) -> bool {
     list.reserve(mut buffer, list.len(buffer) + 65536)
     match host.recv_bounded(mut input, mut buffer, 65536, until) {
         Ok(got) => got != 0,
@@ -170,7 +170,7 @@ fn received(mut input: ReadHalf, mut buffer: Bytes, until: Until) -> bool waits 
     }
 }
 
-fn serve(take job: Peer) -> Seen waits {
+fn serve(take job: Peer) -> Seen {
     let Peer(
         opening: take o,
         listener: take listener,
@@ -307,7 +307,7 @@ fn serve(take job: Peer) -> Seen waits {
     take seen
 }
 
-fn start(n: Net, c: Clock, tasks: Tasks, take o: Opening) -> (Task[Seen], u16, Bytes) waits {
+fn start(n: Net, c: Clock, tasks: Tasks, take o: Opening) -> (Task[Seen], u16, Bytes) {
     let (take chain, take key, take roots) = server_identity()
     let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
     let job = task.spawn(
@@ -327,7 +327,7 @@ fn start(n: Net, c: Clock, tasks: Tasks, take o: Opening) -> (Task[Seen], u16, B
     (take job, address.port, take roots)
 }
 
-fn finish(take job: Task[Seen]) -> Seen waits {
+fn finish(take job: Task[Seen]) -> Seen {
     match task.join(take job) {
         Ok(take seen) => take seen,
         Error(_) => fail("fixture relay did not finish"),
@@ -343,7 +343,7 @@ fn attempt(
     take o: Opening,
     path: String,
     ms: u64,
-) -> (Option[relay.Error], Seen) waits {
+) -> (Option[relay.Error], Seen) {
     let (take job, port, take roots) = start(n, c, tasks, take o)
     let deadline = std.clock.deadline_after_ms(host.mono_ns(c), ms)
     let refusal = match relay.connect(
@@ -437,7 +437,7 @@ fn v3_login_binds_the_canonical_url_and_keeps_later_frames(
     n: Net,
     c: Clock,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut after = frame(b"\x02")
     list.append(mut after, frame(relay_frame()))
     let mut o = opening(b"iroh-relay-v3", challenge_frame())
@@ -506,7 +506,7 @@ fn signature_for_another_relay_url_is_denied(
     n: Net,
     c: Clock,
     tasks: Tasks,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut o = opening(b"iroh-relay-v3", challenge_frame())
     o.verify_path = string.from("/other/")
     let (refusal, seen) = attempt(n, c, tasks, take o, "/", 5000)
@@ -539,7 +539,7 @@ fn signature_for_another_relay_url_is_denied(
 /// loses its reason.
 /// oracle: upstream handshake auth-negative test and ServerDeniesAuth's default reason.
 @test
-fn access_denial_reports_the_server_reason(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn access_denial_reports_the_server_reason(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
     let mut forbidden = opening(b"iroh-relay-v3", challenge_frame())
     forbidden.status = 403
     let (upgrade, rejected) = attempt(n, c, tasks, take forbidden, "/", 5000)
@@ -635,7 +635,7 @@ fn access_denial_reports_the_server_reason(n: Net, c: Clock, tasks: Tasks) -> Re
 /// rejects_downgrade_before_signing; RFC 6455 section 4.1 (an unoffered subprotocol
 /// fails the connection) and section 4.4 (426 when no version is shared).
 @test
-fn version_refusals_come_before_signing(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn version_refusals_come_before_signing(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
     let (
         downgraded,
         seen,
@@ -706,7 +706,7 @@ fn version_refusals_come_before_signing(n: Net, c: Clock, tasks: Tasks) -> Resul
 /// oracle: BUILD.md (one deadline bounds every step); std.websocket reports
 /// Network(TimedOut) at the deadline.
 @test
-fn one_deadline_bounds_a_silent_relay(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn one_deadline_bounds_a_silent_relay(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
     let began = host.mono_ns(c)
     let (refusal, seen) = attempt(n, c, tasks, opening(b"iroh-relay-v3", list.new()), "/", 400)
     match refusal {
@@ -762,7 +762,7 @@ fn one_deadline_bounds_a_silent_relay(n: Net, c: Clock, tasks: Tasks) -> Result[
     Ok(())
 }
 
-fn refused_frame(n: Net, c: Clock, tasks: Tasks, take first: Bytes) -> (relay.Error, Seen) waits {
+fn refused_frame(n: Net, c: Clock, tasks: Tasks, take first: Bytes) -> (relay.Error, Seen) {
     let (refusal, seen) = attempt(n, c, tasks, opening(b"iroh-relay-v3", take first), "/", 5000)
     let Some(take e) = take refusal else {
         fail("invalid handshake frame admitted")
@@ -776,7 +776,7 @@ fn refused_frame(n: Net, c: Clock, tasks: Tasks, take first: Bytes) -> (relay.Er
 /// oracle: iroh-relay handshake.rs frame types (ServerChallenge 0, ServerConfirmsAuth 2,
 /// ServerDeniesAuth 3), the 16-byte challenge, and postcard's LEB128 string length.
 @test
-fn strict_handshake_frames(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn strict_handshake_frames(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] {
     let (e, seen) = refused_frame(n, c, tasks, frame(b"\x02"))
     match e {
         UnexpectedFrame(2) => {},
@@ -938,7 +938,7 @@ fn strict_handshake_frames(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] wai
 /// oracle: BUILD.md (verified WSS only, protected signing key); the listener's accept
 /// times out because no connection was made.
 @test
-fn refusals_before_dialing(n: Net, c: Clock) -> Result[(), ()] waits {
+fn refusals_before_dialing(n: Net, c: Clock) -> Result[(), ()] {
     let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
     let mut listening = take listener
     let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 5000)

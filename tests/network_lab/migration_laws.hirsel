@@ -448,7 +448,7 @@ fn dial_supersession_and_expiry(r: Random) {
 }
 
 @test
-fn guarded_quic_prefix_reaches_socket(r: Random, n: Net, host_clock: Clock) waits {
+fn guarded_quic_prefix_reaches_socket(r: Random, n: Net, host_clock: Clock) {
     let options = UdpOptions(
         slots: 8,
         slot_bytes: 2048,
@@ -490,7 +490,7 @@ fn guarded_quic_prefix_reaches_socket(r: Random, n: Net, host_clock: Clock) wait
     let acquire: scoped[view] fn(
         path_driver.Scope,
         u64,
-    ) -> Option[()] waits = scoped fn(s: path_driver.Scope, size: u64) -> Option[()] waits {
+    ) -> Option[()] = scoped fn(s: path_driver.Scope, size: u64) -> Option[()] {
         if s == scope && size <= 65536 {
             Some(())
         } else {

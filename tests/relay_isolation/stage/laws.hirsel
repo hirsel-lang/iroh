@@ -1,4 +1,4 @@
-fn verify(dest: Dir, role: String, log: String) waits {
+fn verify(dest: Dir, role: String, log: String) {
     if role == "negative" {
         let Error(NotFound) = std.dir.stat(dest, "program") else {
             fail("refused build left a program")
@@ -40,7 +40,7 @@ fn invoke(
     role: String,
     take words: List[String],
     refusal: bool,
-) -> String waits {
+) -> String {
     let mut argv: List[Bytes] = list.new()
     for word in words {
         list.push(mut argv, string.into_bytes(clone(word)))
@@ -70,7 +70,7 @@ fn invoke(
 }
 
 @test
-fn isolated_closures(scratch: Dir, tasks: Tasks, compiler: Exec) -> Result[(), ()] waits {
+fn isolated_closures(scratch: Dir, tasks: Tasks, compiler: Exec) -> Result[(), ()] {
     let store = read(scratch, "store")
     for role in ["direct", "negative", "transit", "client"] {
         let dest = result.unwrap(std.dir.narrow(scratch, role))

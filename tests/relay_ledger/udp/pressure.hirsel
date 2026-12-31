@@ -37,12 +37,12 @@ fn flush(
     time: Clock,
     wall: Clock,
     intent: u64,
-) -> path_driver.Flush waits {
+) -> path_driver.Flush {
     let key = quic_scope()
     let acquire: scoped[view] fn(
         path_driver.Scope,
         u64,
-    ) -> Option[()] waits = scoped fn(s: path_driver.Scope, n: u64) -> Option[()] waits {
+    ) -> Option[()] = scoped fn(s: path_driver.Scope, n: u64) -> Option[()] {
         if s == key && n <= 65536 {
             Some(())
         } else {
@@ -68,7 +68,7 @@ fn burst(
     clock: Clock,
     leg: path_driver.LegWrite,
     out: Stdout,
-) -> (Bytes, List[UdpPacket]) waits {
+) -> (Bytes, List[UdpPacket]) {
     let mut buf: Bytes = list.with_capacity(65536)
     let mut packets: List[UdpPacket] = list.with_capacity(64)
     let _ = result
@@ -100,7 +100,7 @@ fn consume(
     mut buf: Bytes,
     packets: List[UdpPacket],
     out: Stdout,
-) waits {
+) {
     for packet in packets {
         let UdpPacket(at, len, ecn, truncated, ..) = packet
         assert(!truncated && len > 0)
@@ -121,7 +121,7 @@ fn consume(
     log(out, "QUIC stream at=\(now) fresh=\(list.len(got))")
 }
 
-fn acknowledge(mut p: network_lab.Pair, addr: Addr, out: Stdout) waits {
+fn acknowledge(mut p: network_lab.Pair, addr: Addr, out: Stdout) {
     let now = p.now
     let mut ack = result.unwrap(path_driver.poll(mut p.server.driver, mut p.server.ep, now, now))
     let mut count = 0u64
@@ -154,7 +154,7 @@ fn paced_bulk(
     out: Stdout,
     shared: bool,
     acked: bool,
-) waits {
+) {
     let opts = UdpOptions(
         slots: 64,
         slot_bytes: 2048,
@@ -217,7 +217,7 @@ fn while_bulk_pending(
     mut h: ClockHand,
     wall: Clock,
     out: Stdout,
-) waits {
+) {
     let start = pair.now
     let Error(Limit) = extra_connection(mut pair, r, addr) else {
         fail("second connection")
@@ -311,13 +311,13 @@ fn write_packet(
     dst: Addr,
     key: path_driver.Scope,
     data: Bytes,
-) -> Result[path_driver.LegWrite, path_driver.SendResult] waits {
+) -> Result[path_driver.LegWrite, path_driver.SendResult] {
     let size = list.len(data)
     let packets: List[UdpTx] = [UdpTx(to: dst, at: 0, len: size, ecn: 0, dscp: 0)]
     let acquire: scoped[view] fn(
         path_driver.Scope,
         u64,
-    ) -> Option[()] waits = scoped fn(s: path_driver.Scope, n: u64) -> Option[()] waits {
+    ) -> Option[()] = scoped fn(s: path_driver.Scope, n: u64) -> Option[()] {
         if s == key && n == size {
             Some(())
         } else {
@@ -351,7 +351,7 @@ fn transmit(
     client: packet_relay.Client,
     payload: Bytes,
     out: Stdout,
-) -> u64 waits {
+) -> u64 {
     let id = key.reservation_id
     let now = std.clock.boot_ns(time)
     let tx = result.unwrap(service.issue(mut service_state, class, id, now))
@@ -398,7 +398,7 @@ fn pressure(
     mut guard: path_driver.Guard,
     mut quic_sender: UdpSocket,
     mut quic_receiver: UdpSocket,
-) waits {
+) {
     let (take first, bulk_src) = bind(n)
     let (take to, dst) = bind(n)
     let mut bulk_sender = take first
@@ -618,7 +618,7 @@ fn pressure(
 }
 
 @test
-fn paced_socket_under_pressure(dir: Dir, n: Net, wall: Clock, r: Random, out: Stdout) waits {
+fn paced_socket_under_pressure(dir: Dir, n: Net, wall: Clock, r: Random, out: Stdout) {
     for acked in [false, true] {
         for shared in [false, true] {
             let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)

@@ -12,7 +12,7 @@ pkg_v1.Package(
         ("main.hirsel", "main"),
     ],
     dependencies: [
-        ("cli", Published(package: "hirsel.ai/cli", major: 2, root: "sha256:80cbe8e1d57439214553517bf6bb4a4114525865537c8cd86e81a4fd3bf22364", locator: Git(url: "https://github.com/hirsel-lang/cli", rev: "6e70fbc55157af45cdcf50ed9b3dc02de7795360", reference: None, dir: None), authority: [Stdout, Stderr, Env, Args])),
+        ("cli", Published(package: "hirsel.ai/cli", major: 2, root: "sha256:af89040ba701533d6caab3eb8c65ba796d0c28b48ddb6f9f8d184a6c322a0cfd", locator: Git(url: "https://github.com/hirsel-lang/cli", rev: "dd95a173514490633ace9e5cbb97de14c58ca2a6", reference: None, dir: None), authority: [Stdout, Stderr, Env, Args])),
         ("std", Toolchain(package: "std", major: 1, authority: [])),
         (
             "exchange",
@@ -37,8 +37,8 @@ pkg_v1.Package(
             Published(
                 package: "hirsel.ai/quic",
                 major: 4,
-                root: "sha256:894e057ba3ff4f4a7f8f3e983f6362394e6d8fa5fa9a4507209681a3df07e4c5",
-                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "b11c658ed7c87b76e21764e8df4c8959ed436309", reference: None, dir: None),
+                root: "sha256:e3ab2db0b11ecdd3a178b359e7b4a7520f6307c67c6ea7bb39f17022eff194f6",
+                locator: Git(url: "https://github.com/hirsel-lang/quic", rev: "50667d260e93c72520708312d94dc0f484a26ee2", reference: None, dir: None),
                 authority: [Net, Clock, Random, Secret],
             ),
         ),

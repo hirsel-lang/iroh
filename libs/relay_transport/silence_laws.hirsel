@@ -7,7 +7,7 @@
 /// oracle: The relay read the Ping and wrote its Pong while the client was away, so the session
 /// is alive and answers every relay Ping written before that Pong.
 @test
-fn an_unread_answer_keeps_the_session(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn an_unread_answer_keeps_the_session(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let backlogs: List[u64] = [0, 200]
     for backlog in backlogs {
         let hub = start_relay(n, c, tasks, 1, 20000)
@@ -62,13 +62,13 @@ fn a_silent_device_drops_a_dead_relay_not_a_busy_one(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) waits {
+) {
     for quiet in [Dead, Uploading] {
         silence(n, c, r, tasks, quiet)
     }
 }
 
-fn silence(n: Net, c: Clock, r: Random, tasks: Tasks, quiet: Quiet) waits {
+fn silence(n: Net, c: Clock, r: Random, tasks: Tasks, quiet: Quiet) {
     let hub = start_relay(n, c, tasks, 2, 40000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
     let mut b = node(n, c, r, hub, relay_transport.defaults())

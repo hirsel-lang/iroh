@@ -10,7 +10,7 @@ type Node {
 }
 
 /// Log a fresh endpoint key in to the fixture and attach the endpoint to the login.
-fn node(n: Net, c: Clock, r: Random, hub: Fixture, take s: relay_transport.Settings) -> Node waits {
+fn node(n: Net, c: Clock, r: Random, hub: Fixture, take s: relay_transport.Settings) -> Node {
     protocol_node(n, c, r, hub, take s, iroh.ECHO_ALPN)
 }
 
@@ -21,7 +21,7 @@ fn protocol_node(
     hub: Fixture,
     take s: relay_transport.Settings,
     alpn: String,
-) -> Node waits {
+) -> Node {
     let mut public: Bytes = list.with_capacity(32)
     let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut public))
     let deadline = host.mono_ns(c) + 5 * SECOND
@@ -37,7 +37,7 @@ fn protocol_node(
     Node(e: take e, t: take t, events: list.new())
 }
 
-fn drive(mut x: Node, c: Clock) waits {
+fn drive(mut x: Node, c: Clock) {
     let until = host.mono_ns(c) + MS
     if let Error(_) = relay_transport.drive(mut x.t, mut x.e, c, mut x.events, until) {
         fail("a drive failed with the relay up")
@@ -114,7 +114,7 @@ fn relayed_echo(
     r: Random,
     tasks: Tasks,
     bleach: bool,
-) -> (List[Seen], Bytes) waits {
+) -> (List[Seen], Bytes) {
     let hub = start_relay(n, c, tasks, 2, 20000)
     if bleach {
         command(hub, Bleach)
@@ -181,7 +181,7 @@ fn relayed_echo_carries_exact_bytes_ecn_and_proven_ids(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) waits {
+) {
     let (seen, reply) = relayed_echo(n, c, r, tasks, false)
     if reply != string.as_bytes(ECHO) {
         fail("the relayed echo differs from the message")
@@ -195,7 +195,7 @@ fn relayed_echo_carries_exact_bytes_ecn_and_proven_ids(
 /// oracle: RFC 9000 13.4.2: ACKs without ECN counts for marked packets fail validation, and
 /// the sender stops marking. A relay clearing the bits must end with unmarked datagrams.
 @test
-fn stripped_ecn_bits_fail_validation(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn stripped_ecn_bits_fail_validation(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let (seen, reply) = relayed_echo(n, c, r, tasks, true)
     if reply != string.as_bytes(ECHO) {
         fail("the echo over an ECN-stripping relay differs from the message")
@@ -207,7 +207,7 @@ fn stripped_ecn_bits_fail_validation(n: Net, c: Clock, r: Random, tasks: Tasks) 
 /// its QUIC endpoint, or are dropped without being counted.
 /// oracle: iroh admission: an endpoint hears only from keys it dialed or allowed.
 @test
-fn ungranted_peer_never_reaches_the_endpoint(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn ungranted_peer_never_reaches_the_endpoint(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 2, 20000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
     let mut b = node(n, c, r, hub, relay_transport.defaults())
@@ -248,7 +248,7 @@ fn ungranted_peer_never_reaches_the_endpoint(n: Net, c: Clock, r: Random, tasks:
 /// oracle: The relay protocol: the source ID names the sender; the handshake proves the
 /// key. A relayed connection is sound only when the two agree.
 @test
-fn relabeled_datagrams_are_refused(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn relabeled_datagrams_are_refused(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 3, 20000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
     let mut b = node(n, c, r, hub, relay_transport.defaults())
@@ -284,7 +284,7 @@ fn relabeled_datagrams_are_refused(n: Net, c: Clock, r: Random, tasks: Tasks) wa
 /// its datagrams leave under another endpoint's login.
 /// oracle: The login binds the session to one key.
 @test
-fn another_endpoint_cannot_use_the_login(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn another_endpoint_cannot_use_the_login(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 1, 20000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
     let mut stranger = result.unwrap(iroh.create(r, iroh.ECHO_ALPN))
@@ -333,12 +333,12 @@ fn another_endpoint_cannot_use_the_login(n: Net, c: Clock, r: Random, tasks: Tas
     assert(seen[0].datagrams == 0)
 }
 
-fn inject(hub: Fixture, i: u64, take body: Bytes) waits {
+fn inject(hub: Fixture, i: u64, take body: Bytes) {
     command(hub, Inject(i, take body))
 }
 
 /// Drive `x` for `ms` milliseconds or until `done` holds for its transport.
-fn settle(mut x: Node, c: Clock, ms: u64, done: fn(relay_transport.Transport) -> bool) waits {
+fn settle(mut x: Node, c: Clock, ms: u64, done: fn(relay_transport.Transport) -> bool) {
     let deadline = host.mono_ns(c) + ms * MS
     while host.mono_ns(c) < deadline && !done(x.t) {
         drive(mut x, c)
@@ -380,7 +380,7 @@ fn odd_status(t: relay_transport.Transport) -> bool {
 /// oracle: iroh-relay v3 frames: Pong echoes the Ping's eight bytes; Status 1 means
 /// another session took this endpoint ID and ends this one; 2 reports rate limiting.
 @test
-fn relay_control_frames_take_effect(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn relay_control_frames_take_effect(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 1, 20000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
     let mut other: Bytes = list.with_capacity(32)
@@ -502,13 +502,13 @@ fn faulted(t: relay_transport.Transport) -> bool {
 /// oracle: iroh-relay keepalive: an unanswered Ping ends the session. While sending, a Ping
 /// after 1 s and 3 s for its answer, against 20 s idle.
 @test
-fn keepalive_notices_a_silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn keepalive_notices_a_silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks) {
     for sending in [false, true] {
         silent_relay(n, c, r, tasks, sending)
     }
 }
 
-fn silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks, sending: bool) waits {
+fn silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks, sending: bool) {
     let hub = start_relay(n, c, tasks, 1, 20000)
     let mut s = relay_transport.defaults()
     if !sending {
@@ -573,7 +573,7 @@ fn silent_relay(n: Net, c: Clock, r: Random, tasks: Tasks, sending: bool) waits 
 /// is handed to the UDP socket, or datagrams for the dead relay vanish uncounted.
 /// oracle: The client's own message over UDP; the relayed address space never meets UDP.
 @test
-fn dead_relay_leaves_direct_udp_working(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn dead_relay_leaves_direct_udp_working(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 1, 20000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
     let (
@@ -671,7 +671,7 @@ fn sent_after_login(
     tasks: Tasks,
     peers: u64,
     down_ms: u64,
-) -> (u64, u64, u64) waits {
+) -> (u64, u64, u64) {
     let hub = start_relay(n, c, tasks, 2, 20000)
     let mut public: Bytes = list.with_capacity(32)
     let key = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519) tls_serve", mut public))
@@ -742,7 +742,7 @@ fn sent_after_login(
 /// oracle: The relay's own count of what arrived. A dial's first flight is one datagram, and
 /// its first repeat is due 999 ms later (RFC 9002, 6.2.1 with the initial RTT of 333 ms).
 @test
-fn a_new_login_sends_what_the_outage_held(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn a_new_login_sends_what_the_outage_held(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let (given, dropped, arrived) = sent_after_login(n, c, r, tasks, 1, 0)
     assert(given >= 1 && dropped == 0 && arrived == given)
     let (given, dropped, arrived) = sent_after_login(n, c, r, tasks, 70, 0)

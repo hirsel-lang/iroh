@@ -20,7 +20,7 @@ pub type PeerInfo: send {
     id: Bytes
 }
 
-pub fn bind_local(network: Net) -> (UdpSocket, Addr) waits {
+pub fn bind_local(network: Net) -> (UdpSocket, Addr) {
     result
         .unwrap(host.udp_bind(
         network,
@@ -46,7 +46,7 @@ pub fn drive_step(
     mut sock: UdpSocket,
     mut events: List[quic.Event],
     deadline: u64,
-) waits {
+) {
     let now = host.mono_ns(clock)
     if now >= deadline {
         fail("direct endpoint deadline exceeded")
@@ -179,7 +179,7 @@ pub fn dial_admitted(
     server: PeerInfo,
     alpn: String,
     deadline: u64,
-) -> quic.ConnectionHandle waits {
+) -> quic.ConnectionHandle {
     let c = result.unwrap(iroh.dial(mut e, host.mono_ns(clock), server.addr, server.id))
     let mut connected = false
     while !connected {
@@ -222,7 +222,7 @@ pub fn close_and_drain(
     code: u64,
     closed_rx: Receiver[u64],
     deadline: u64,
-) waits {
+) {
     iroh.close(mut e, c, code)
     while true {
         if let Ok(got) = channel.try_receive(closed_rx) {
@@ -244,7 +244,7 @@ pub fn drive_fetch(
     mut f: iroh.Fetch,
     deadline: u64,
     wait_limit: bool,
-) -> FetchOutcome waits {
+) -> FetchOutcome {
     while true {
         match iroh.fetch_step(mut f, mut e) {
             Ok(Some(take got)) => return Finished(take got),

@@ -1,10 +1,10 @@
-fn read(d: Dir, path: String) -> String waits {
+fn read(d: Dir, path: String) -> String {
     let mut source = string.new()
     result.unwrap(std.file.read_string_bounded(d, mut source, path, 1048576))
     take source
 }
 
-fn member(source: Dir, dest: Dir, name: String) waits {
+fn member(source: Dir, dest: Dir, name: String) {
     let from = result.unwrap(std.dir.narrow(source, name))
     let to = result.unwrap(std.dir.create_dir_all(dest, name))
     let mut scratch: Bytes = list.with_capacity(65536)
@@ -12,7 +12,7 @@ fn member(source: Dir, dest: Dir, name: String) waits {
     let _ = result.unwrap(std.dir.copy_tree(from, to, limits, mut scratch))
 }
 
-fn stage(source: Dir, dest: Dir, role: String) waits {
+fn stage(source: Dir, dest: Dir, role: String) {
     let direct = role == "negative" || role == "direct"
     let fixture = if direct {
         "direct"
@@ -92,7 +92,7 @@ fn absolute(path: String) -> bool {
     true
 }
 
-fn verify_compiler(work: Dir, digest: String) -> Result[(), Exit] waits {
+fn verify_compiler(work: Dir, digest: String) -> Result[(), Exit] {
     let expected = std.hex.decode_fixed32(digest) ?=> |_| Exit(status: 2)
     let mut image = std.file.open(work, "kit/hirsel", Read) ?=> |_| Exit(status: 2)
     let mut buffer: Bytes = list.with_capacity(65536)
@@ -111,7 +111,7 @@ fn verify_compiler(work: Dir, digest: String) -> Result[(), Exit] waits {
     Ok(())
 }
 
-pub fn main(argv: Args, source: Dir, work: Dir, out: Dir) -> Result[(), Exit] waits {
+pub fn main(argv: Args, source: Dir, work: Dir, out: Dir) -> Result[(), Exit] {
     if args.len(argv) != 4 {
         return Error(Exit(status: 2))
     }

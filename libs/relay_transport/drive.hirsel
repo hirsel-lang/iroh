@@ -21,7 +21,7 @@ pub fn drive(
     clock: Clock,
     mut events: List[quic.Event],
     until: u64,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     if iroh.id(e) != t.own {
         return Error(WrongEndpoint)
     }
@@ -110,7 +110,7 @@ pub fn drive_udp(
     mut sock: UdpSocket,
     mut events: List[quic.Event],
     until: u64,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     if iroh.id(e) != t.own {
         return Error(WrongEndpoint)
     }
@@ -221,7 +221,7 @@ fn abort(
     clock: Clock,
     k: u64,
     take err: Error,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     t.pending = None
     list.clear(mut t.msg)
     commit(mut t, mut e, clock, k)
@@ -230,7 +230,7 @@ fn abort(
 
 /// Report the first `k` staged datagrams as gone: sent on their transport, or dropped and
 /// counted. The endpoint stages the rest again.
-fn commit(mut t: Transport, mut e: iroh.Endpoint, clock: Clock, k: u64) waits {
+fn commit(mut t: Transport, mut e: iroh.Endpoint, clock: Clock, k: u64) {
     t.counts.committed += k
     iroh.committed(mut e, host.mono_ns(clock), k)
 }
@@ -267,7 +267,7 @@ pkg fn spend_write(budget: u64, before: u64, after: u64) -> u64 {
     }
 }
 
-fn send_deadline(t: Transport, clock: Clock) -> u64 waits {
+fn send_deadline(t: Transport, clock: Clock) -> u64 {
     write_deadline(host.mono_ns(clock), write_budget(t))
 }
 
@@ -284,7 +284,7 @@ fn verdict(mut t: Transport, relay_only: bool) -> Result[(), Error] {
 
 /// Stage one batch into the reusable buffers, waiting for the first datagram the pacer
 /// holds back. Returns the endpoint's next deadline and the datagrams staged.
-fn stage(mut t: Transport, mut e: iroh.Endpoint, clock: Clock) -> (Option[u64], u64) waits {
+fn stage(mut t: Transport, mut e: iroh.Endpoint, clock: Clock) -> (Option[u64], u64) {
     let now = host.mono_ns(clock)
     list.clear(mut t.out)
     list.clear(mut t.tx)
@@ -380,7 +380,7 @@ fn relayed_out(
     len: u64,
     ecn: u8,
     mut wait: u64,
-) -> Result[u64, Error] waits {
+) -> Result[u64, Error] {
     let Some(slot) = slot_at(t.routes, to) else {
         let k = close_message(mut t, clock, mut wait)
         t.counts.unrouted += 1
@@ -448,7 +448,7 @@ fn advance_held(mut t: Transport) noalloc {
 
 /// Answer the Ping read while a frame was posted. Drop what was held too long, then send the
 /// rest if the session is free to write.
-fn release(mut t: Transport, clock: Clock, mut wait: u64) -> Result[(), Error] waits {
+fn release(mut t: Transport, clock: Clock, mut wait: u64) -> Result[(), Error] {
     if option.is_none(t.unsent) {
         if let Some(data) = replace(mut t.owed, None) {
             answer(mut t, clock, data, mut wait)
@@ -478,7 +478,7 @@ fn release(mut t: Transport, clock: Clock, mut wait: u64) -> Result[(), Error] w
 
 /// Send the message being filled. Returns its datagrams: sent, or counted as RelayDown when
 /// the write failed and faulted the session.
-fn close_message(mut t: Transport, clock: Clock, mut wait: u64) -> u64 waits {
+fn close_message(mut t: Transport, clock: Clock, mut wait: u64) -> u64 {
     let Some(p) = replace(mut t.pending, None) else {
         return 0
     }
@@ -502,7 +502,7 @@ fn close_message(mut t: Transport, clock: Clock, mut wait: u64) -> u64 waits {
 /// Write `t.msg` as one binary message, waiting for the relay at most `wait`, which all
 /// writes in one drive share. What is left of the frame stays posted for `settle`, and until
 /// it has gone later messages are refused. A failed write faults the session.
-fn write(mut t: Transport, clock: Clock, mut wait: u64) -> bool waits {
+fn write(mut t: Transport, clock: Clock, mut wait: u64) -> bool {
     if let Some(_) = t.unsent {
         return false
     }
@@ -531,7 +531,7 @@ fn write(mut t: Transport, clock: Clock, mut wait: u64) -> bool waits {
 
 /// Carry on with the posted frame until `until`. True when the session is free to write. A
 /// frame still unfinished at its deadline faults the session.
-fn settle(mut t: Transport, clock: Clock, until: u64) -> bool waits {
+fn settle(mut t: Transport, clock: Clock, until: u64) -> bool {
     let Some(deadline) = t.unsent else {
         return is_up(t)
     }
@@ -575,12 +575,12 @@ fn read_beside(
     mut events: List[quic.Event],
     until: u64,
     mut wait: u64,
-) waits {
+) {
     let wake = order.min(until, host.mono_ns(clock) + POLL)
     let _ = receive_relay(mut t, mut e, clock, mut events, wake, mut wait)
 }
 
-fn answer(mut t: Transport, clock: Clock, data: u64, mut wait: u64) waits {
+fn answer(mut t: Transport, clock: Clock, data: u64, mut wait: u64) {
     list.clear(mut t.msg)
     if let Ok(()) = relay_wire.put_pong(mut t.msg, data) {
         if write(mut t, clock, mut wait) {
@@ -618,7 +618,7 @@ fn flush_udp(
     mut sock: UdpSocket,
     clock: Clock,
     deadline: u64,
-) -> (u64, Option[NetError]) waits {
+) -> (u64, Option[NetError]) {
     let now = host.mono_ns(clock)
     if let Some(heard) = t.direct.heard {
         if t.direct.silent == None && now >= heard + ANSWERING {
@@ -710,7 +710,7 @@ fn keepalive(
     clock: Clock,
     mut events: List[quic.Event],
     mut wait: u64,
-) waits {
+) {
     if !is_up(t) || option.is_some(t.unsent) {
         return
     }
@@ -752,7 +752,7 @@ fn receive_relay(
     mut events: List[quic.Event],
     wake: u64,
     mut wait: u64,
-) -> bool waits {
+) -> bool {
     let mut deadline = wake
     for n in 0 .. t.s.receive {
         let got = if let Some(mut s) = t.session {
@@ -796,7 +796,7 @@ fn on_message(
     mut msg: Bytes,
     mut events: List[quic.Event],
     mut wait: u64,
-) waits {
+) {
     let decoded = match relay_wire.decode_relay(msg, V3, mut t.ids) {
         Ok(d) => d,
         Error(err) => {
@@ -888,7 +888,7 @@ fn receive_udp(
     mut sock: UdpSocket,
     mut events: List[quic.Event],
     wait: Option[u64],
-) -> (u64, Option[NetError]) waits {
+) -> (u64, Option[NetError]) {
     let mut buf = replace(mut t.rx, b"")
     let mut packets = replace(mut t.packets, list.new())
     list.clear(mut buf)

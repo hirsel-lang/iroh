@@ -1,5 +1,5 @@
 // Synthetic installed service entry. The only authority is a private quota directory.
-pub fn main(d: Dir) -> Result[(), Exit] waits {
+pub fn main(d: Dir) -> Result[(), Exit] {
     let cap = packet_relay_service.Limits(
         total: 8,
         per_source: 4,

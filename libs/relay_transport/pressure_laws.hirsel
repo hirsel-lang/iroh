@@ -26,7 +26,7 @@ fn blocked_relay_write_faults_once_beside_a_direct_stream(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) waits {
+) {
     let hub = start_relay(n, c, tasks, 2, 40000)
     let mut s = relay_transport.defaults()
     s.write_ms = int.truncate(WRITE_MS)
@@ -286,7 +286,7 @@ type Observed: send {
 
 /// A direct peer on its own task, so its clock runs while the client is inside a drive. It
 /// writes one ping every `PING_EVERY` whether or not earlier ones were answered.
-fn observe(take job: PeerJob) -> Observed waits {
+fn observe(take job: PeerJob) -> Observed {
     let PeerJob(
         net: n,
         clock: c,
@@ -383,7 +383,7 @@ fn blocked_relay_write_leaves_direct_pings_and_timers_running(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) waits {
+) {
     let hub = start_relay(n, c, tasks, 1, 20000)
     let mut s = relay_transport.defaults()
     s.write_ms = int.truncate(LONG_WRITE_MS)
@@ -583,7 +583,7 @@ type DelayedPing: send {
     data: u64
 }
 
-fn send_delayed_ping(take p: DelayedPing) -> Sender[Command] waits {
+fn send_delayed_ping(take p: DelayedPing) -> Sender[Command] {
     let DelayedPing(clock, at, commands: take commands, data) = take p
     host.sleep_until(clock, at)
     let mut body: Bytes = list.new()
@@ -638,7 +638,7 @@ fn blocked_relay_drive_returns_and_faults_at_the_write_deadline(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) waits {
+) {
     let hub = start_relay(n, c, tasks, 1, 40000)
     let mut s = relay_transport.defaults()
     s.write_ms = int.truncate(WRITE_MS)
@@ -890,7 +890,7 @@ const RELAY_PATIENCE: u64 = 2500 * MS
 /// upload again after less than `write_ms`, so the session must survive. iroh-relay's
 /// PingTracker wants the Pong of its latest Ping, so the last Pong carries the last Ping.
 @test
-fn a_blocked_upload_keeps_the_relay_read(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn a_blocked_upload_keeps_the_relay_read(n: Net, c: Clock, r: Random, tasks: Tasks) {
     blocked_upload(n, c, r, tasks, false)
 }
 
@@ -901,11 +901,11 @@ fn a_blocked_upload_beside_udp_keeps_the_relay_read(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) waits {
+) {
     blocked_upload(n, c, r, tasks, true)
 }
 
-fn blocked_upload(n: Net, c: Clock, r: Random, tasks: Tasks, beside_udp: bool) waits {
+fn blocked_upload(n: Net, c: Clock, r: Random, tasks: Tasks, beside_udp: bool) {
     let hub = start_relay(n, c, tasks, 1, 40000)
     let mut s = relay_transport.defaults()
     s.receive = 1024

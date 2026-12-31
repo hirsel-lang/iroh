@@ -14,7 +14,7 @@ fn scope() -> path_driver.Scope {
 }
 
 @test
-fn final_guard_and_shutdown(n: Net, clock: Clock) waits {
+fn final_guard_and_shutdown(n: Net, clock: Clock) {
     let opts = UdpOptions(
         slots: 4,
         slot_bytes: 1536,
@@ -36,7 +36,7 @@ fn final_guard_and_shutdown(n: Net, clock: Clock) waits {
     let acquire: scoped[view] fn(
         path_driver.Scope,
         u64,
-    ) -> Option[()] waits = scoped fn(s: path_driver.Scope, size: u64) -> Option[()] waits {
+    ) -> Option[()] = scoped fn(s: path_driver.Scope, size: u64) -> Option[()] {
         if s == scope() && size == 4 {
             Some(())
         } else {
@@ -46,7 +46,7 @@ fn final_guard_and_shutdown(n: Net, clock: Clock) waits {
     let withdrawn: scoped[view] fn(
         path_driver.Scope,
         u64,
-    ) -> Option[()] waits = scoped fn(_s: path_driver.Scope, _bytes: u64) -> Option[()] waits {
+    ) -> Option[()] = scoped fn(_s: path_driver.Scope, _bytes: u64) -> Option[()] {
         None
     }
     let Error(

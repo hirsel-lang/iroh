@@ -420,7 +420,7 @@ pub fn drive(
     mut sock: UdpSocket,
     mut events: List[quic.Event],
     until: u64,
-) -> Result[(), Error] waits {
+) -> Result[(), Error] {
     let from = list.len(events)
     let driven = quic.drive(mut e.q, clock, mut sock, mut events, until)
     gate(mut e.q, mut e.admission, mut events, from)

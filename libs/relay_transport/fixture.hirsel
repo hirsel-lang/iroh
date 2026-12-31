@@ -130,7 +130,7 @@ fn relay_url(port: u16) -> String {
 
 /// Start a relay that logs in `clients` clients, in the order they connect, then forwards
 /// until Stop or `ms` milliseconds pass.
-fn start_relay(n: Net, c: Clock, tasks: Tasks, clients: u64, ms: u64) -> Fixture waits {
+fn start_relay(n: Net, c: Clock, tasks: Tasks, clients: u64, ms: u64) -> Fixture {
     let (take chain, take key, take roots) = identity()
     let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
     let (take tx, take rx): (Sender[Command], Receiver[Command]) = channel.new(64)
@@ -152,13 +152,13 @@ fn start_relay(n: Net, c: Clock, tasks: Tasks, clients: u64, ms: u64) -> Fixture
     Fixture(job: take job, url: relay_url(address.port), roots: take roots, commands: take tx)
 }
 
-fn command(r: Fixture, take c: Command) waits {
+fn command(r: Fixture, take c: Command) {
     if let Error(_) = channel.send(r.commands, take c) {
         fail("the relay stopped before a command")
     }
 }
 
-fn stop_relay(take r: Fixture) -> List[Seen] waits {
+fn stop_relay(take r: Fixture) -> List[Seen] {
     let Fixture(job: take job, commands: take commands, ..) = take r
     let _ = channel.send(commands, Stop)
     match task.join(take job) {
@@ -187,7 +187,7 @@ const FLOOD: u64 = 512
 
 /// Write the next FLOOD relay Pings to `c` as one write, numbered from `s.flooded`. False when
 /// the write failed or took over 2 s, the time iroh-relay gives one.
-fn flood(mut c: Client, mut s: Seen, clock: Clock) -> bool waits {
+fn flood(mut c: Client, mut s: Seen, clock: Clock) -> bool {
     let mut wire: Bytes = list.with_capacity(FLOOD * 16)
     let mut body: Bytes = list.with_capacity(16)
     for k in 0 .. FLOOD {
@@ -213,7 +213,7 @@ fn frame(mut e: std.websocket.ServerEncoder, payload: Bytes) -> Bytes {
     take out
 }
 
-fn read_more(mut input: ReadHalf, mut buffer: Bytes, until: Until) -> Result[u64, NetError] waits {
+fn read_more(mut input: ReadHalf, mut buffer: Bytes, until: Until) -> Result[u64, NetError] {
     list.reserve(mut buffer, list.len(buffer) + 65536)
     host.recv_bounded(mut input, mut buffer, 65536, until)
 }
@@ -238,7 +238,7 @@ fn login(
     chain: List[Bytes],
     key: Secret[Bytes],
     canonical: String,
-) -> Result[(Client, Bytes), String] waits {
+) -> Result[(Client, Bytes), String] {
     let until = At(clock, deadline)
     let Ok((take socket, _)) = host.accept(mut listening, until) else {
         return Error(string.from("no connection"))
@@ -345,7 +345,7 @@ fn login(
 /// socket, so this only has to outlast a descheduled relay task.
 const DRAIN: u64 = 10000000
 
-fn serve(take job: Job) -> List[Seen] waits {
+fn serve(take job: Job) -> List[Seen] {
     let Job(
         listener: take listener,
         clock,
@@ -507,7 +507,7 @@ fn pump(
     bleach: bool,
     mut outbox: List[(u64, Bytes)],
     until: Until,
-) -> bool waits {
+) -> bool {
     loop {
         match std.websocket.next(mut c.decoder, c.buffer, mut c.at) {
             Need => {

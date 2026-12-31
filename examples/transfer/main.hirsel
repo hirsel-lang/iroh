@@ -23,7 +23,7 @@ const TICK: u64 = 100000000
 
 type Failure = Failure(String)
 
-fn say(err: Stderr, text: String) waits {
+fn say(err: Stderr, text: String) {
     let _ = stderr.write_line(err, text)
 }
 
@@ -88,7 +88,7 @@ fn words(a: Args) -> List[String] {
     take out
 }
 
-fn bind(n: Net, at: Addr) -> Result[(UdpSocket, Addr), Failure] waits {
+fn bind(n: Net, at: Addr) -> Result[(UdpSocket, Addr), Failure] {
     match host.udp_bind(n, at, iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu)) {
         Ok((take socket, bound)) => Ok((take socket, bound)),
         Error(e) => {
@@ -109,7 +109,7 @@ fn step(
     deadline: u64,
     mut warned: bool,
     err: Stderr,
-) -> Result[(), Failure] waits {
+) -> Result[(), Failure] {
     list.clear(mut events)
     let until = order.min(deadline, host.mono_ns(clock) + TICK)
     match iroh.drive(mut e, clock, mut socket, mut events, until) {
@@ -138,7 +138,7 @@ fn step(
 }
 
 /// Keeps the endpoint answering for DRAIN_WAIT so a queued close reaches the peer.
-fn drain(mut e: iroh.Endpoint, clock: Clock, mut socket: UdpSocket, err: Stderr) waits {
+fn drain(mut e: iroh.Endpoint, clock: Clock, mut socket: UdpSocket, err: Stderr) {
     let mut events: List[quic.Event] = list.new()
     let mut warned = true
     let deadline = host.mono_ns(clock) + DRAIN_WAIT
@@ -175,7 +175,7 @@ fn provide(
     mut socket: UdpSocket,
     allow: Bytes,
     err: Stderr,
-) -> Result[(), Failure] waits {
+) -> Result[(), Failure] {
     if let Error(_) = iroh.allow(mut e, allow) {
         return Error(Failure("the endpoint refused the allowed id as an inbound grant"))
     }
@@ -260,7 +260,7 @@ fn fetch(
     peer: Bytes,
     size: u64,
     err: Stderr,
-) -> Result[(), Failure] waits {
+) -> Result[(), Failure] {
     let start = host.mono_ns(clock)
     let c = match iroh.dial(mut e, start, to, peer) {
         Ok(c) => c,
@@ -334,7 +334,7 @@ pub fn main(
     key: Secret[Bytes],
     out: Stdout,
     err: Stderr,
-) -> Result[(), Exit] waits {
+) -> Result[(), Exit] {
     let mode = match cli.parse(words(a)) {
         Ok(m) => m,
         Error(u) => {

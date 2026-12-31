@@ -340,7 +340,7 @@ fn read_message(
     clock: Clock,
     random: Random,
     deadline: u64,
-) -> Result[Bytes, Error] waits {
+) -> Result[Bytes, Error] {
     loop {
         match std.websocket.receive(mut session, clock, random, deadline) {
             Ok(Binary(take m)) => return Ok(take m),
@@ -369,7 +369,7 @@ pub fn connect(
     url: String,
     key: Secret[Bytes],
     deadline: u64,
-) -> Result[Relay, Error] waits {
+) -> Result[Relay, Error] {
     let Target(canonical: take canonical, dial: take dial) = target(url)?
     let mut endpoint: Bytes = list.with_capacity(KEY_LEN)
     if let Error(_) = secret.public_key(key, Ed25519, mut endpoint) {

@@ -9,7 +9,7 @@ pub type Selection = (Bytes, Bytes)
 
 pub type Wake = (Bytes, Option[Selection])
 
-pub type Current[A] = fn(A, Bytes, Bytes, Bytes) -> Option[Selection] waits
+pub type Current[A] = fn(A, Bytes, Bytes, Bytes) -> Option[Selection]
 
 pub type RouteClass: key + send = Direct | Relayed
 
@@ -251,6 +251,7 @@ fn exchange(mut e: iroh.Endpoint, mut l: Lane, mut pipe: Pipe) -> Result[bool, R
             Error(Full(take held)) => {
                 l.incoming = take held
             },
+            Error(TooLarge(_)) => return Error(Busy),
             Error(Closed(_)) => return Error(Lost),
         }
     }
@@ -375,7 +376,7 @@ fn poll_in[A](
     now: u64,
     owner: A,
     current: Current[A],
-) -> Result[Step, Refusal] waits {
+) -> Result[Step, Refusal] {
     let kind = live(e, x.lane, approved)?
     if option.is_none(x.pipe) && now >= x.due {
         return Error(Expired)
@@ -443,7 +444,7 @@ pub fn incoming_step[A](
     now: u64,
     owner: A,
     current: Current[A],
-) -> Result[Step, Refusal] waits {
+) -> Result[Step, Refusal] {
     match poll_in(mut e, mut x, approved, now, owner, current) {
         Error(why) => {
             x.pending = None

@@ -1,10 +1,10 @@
-fn pool_dir(parent: Dir) -> (Dir, String) waits {
+fn pool_dir(parent: Dir) -> (Dir, String) {
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let dir = result.unwrap(std.dir.create_temp(parent, mut name))
     (dir, take name)
 }
 
-fn start(dir: Dir, pool: Pool, units: u64, cap: Limits) -> Service waits {
+fn start(dir: Dir, pool: Pool, units: u64, cap: Limits) -> Service {
     result.unwrap(fund(dir, pool, units))
     let (take service, _) = result.unwrap(recover(dir, pool, cap))
     take service
@@ -33,7 +33,7 @@ fn route(mut s: Service, id: u64, class: Class, now: u64) -> (Mapping, Session, 
 }
 
 @test
-fn stock_datagrams_cannot_cross_a_live_mapping(parent: Dir) -> Result[(), ()] waits {
+fn stock_datagrams_cannot_cross_a_live_mapping(parent: Dir) -> Result[(), ()] {
     let (dir, take path) = pool_dir(parent)
     let mut s = start(dir, Transit(1), 74, limits(4, 4, 4))
     let mut endpoint = list.filled(32, 0x66u8)
@@ -80,7 +80,7 @@ fn stock_datagrams_cannot_cross_a_live_mapping(parent: Dir) -> Result[(), ()] wa
 }
 
 @test
-fn directional_traffic_tracks_admission_and_each_paid_attempt(parent: Dir) -> Result[(), ()] waits {
+fn directional_traffic_tracks_admission_and_each_paid_attempt(parent: Dir) -> Result[(), ()] {
     let (dir, take path) = pool_dir(parent)
     let cap = limits(4, 4, 4)
     let mut s = start(dir, Transit(1), 228, cap)
@@ -153,7 +153,7 @@ fn directional_traffic_tracks_admission_and_each_paid_attempt(parent: Dir) -> Re
 }
 
 @test
-fn public_slot_and_handle_never_grant_service(parent: Dir) -> Result[(), ()] waits {
+fn public_slot_and_handle_never_grant_service(parent: Dir) -> Result[(), ()] {
     let (dir, take path) = pool_dir(parent)
     let mut s = start(dir, Transit(1), 1024, limits(4, 4, 4))
     let mut g = grant(1, 1, 1, 1, 200)
@@ -205,7 +205,7 @@ fn public_slot_and_handle_never_grant_service(parent: Dir) -> Result[(), ()] wai
 }
 
 @test
-fn last_credit_and_return_replay(dir: Dir) -> Result[(), ()] waits {
+fn last_credit_and_return_replay(dir: Dir) -> Result[(), ()] {
     // Enumerate both serializations at the single writer and refuse a second writer.
     for seed in 0u64 .. 2 {
         let (d, take name) = pool_dir(dir)
@@ -266,7 +266,7 @@ fn last_credit_and_return_replay(dir: Dir) -> Result[(), ()] waits {
 }
 
 @test
-fn restart_strands_unknown_only_once(parent: Dir) -> Result[(), ()] waits {
+fn restart_strands_unknown_only_once(parent: Dir) -> Result[(), ()] {
     let (dir, take path) = pool_dir(parent)
     let cap = limits(4, 4, 4)
     let mut s = start(dir, Transit(7), 148, cap)
@@ -309,7 +309,7 @@ fn restart_strands_unknown_only_once(parent: Dir) -> Result[(), ()] waits {
 }
 
 @test
-fn blocked_bulk_does_not_consume_control(parent: Dir) -> Result[(), ()] waits {
+fn blocked_bulk_does_not_consume_control(parent: Dir) -> Result[(), ()] {
     let (dir, take path) = pool_dir(parent)
     let mut cap = limits(4, 4, 4)
     cap.rate = 148
@@ -341,7 +341,7 @@ fn blocked_bulk_does_not_consume_control(parent: Dir) -> Result[(), ()] waits {
 }
 
 @test
-fn final_release_rechecks_deadline_and_withdrawal(parent: Dir) -> Result[(), ()] waits {
+fn final_release_rechecks_deadline_and_withdrawal(parent: Dir) -> Result[(), ()] {
     let (dir, take path) = pool_dir(parent)
     let mut cap = limits(4, 4, 4)
     cap.idle = 10
@@ -367,7 +367,7 @@ fn final_release_rechecks_deadline_and_withdrawal(parent: Dir) -> Result[(), ()]
 }
 
 @test
-fn mapping_is_scoped_to_its_pool(parent: Dir) -> Result[(), ()] waits {
+fn mapping_is_scoped_to_its_pool(parent: Dir) -> Result[(), ()] {
     let (dir, take path) = pool_dir(parent)
     let (other, _) = pool_dir(dir)
     let cap = limits(4, 4, 4)
@@ -387,7 +387,7 @@ fn mapping_is_scoped_to_its_pool(parent: Dir) -> Result[(), ()] waits {
 // A power cut loses the volatile queue. The simulated disk retains only its
 // crash image. Compare the projected delta sequence to independent funding.
 @test
-fn cuts_preserve_debit_cancel_and_unknown(tasks: Tasks) -> Result[(), ()] waits {
+fn cuts_preserve_debit_cancel_and_unknown(tasks: Tasks) -> Result[(), ()] {
     let (clock, take hand) = provide.clock(0, 0)
     for seed in 0u64 .. 3 {
         let (dir, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
@@ -456,7 +456,7 @@ fn cuts_preserve_debit_cancel_and_unknown(tasks: Tasks) -> Result[(), ()] waits 
 }
 
 @test
-fn blocked_bulk_cannot_take_funded_control_credit(parent: Dir) -> Result[(), ()] waits {
+fn blocked_bulk_cannot_take_funded_control_credit(parent: Dir) -> Result[(), ()] {
     let (dir, take path) = pool_dir(parent)
     let mut cap = limits(4, 4, 4)
     cap.queued = 148
@@ -475,7 +475,7 @@ fn blocked_bulk_cannot_take_funded_control_credit(parent: Dir) -> Result[(), ()]
 }
 
 @test
-fn losing_the_fence_cannot_refund_spent_bytes(parent: Dir) -> Result[(), ()] waits {
+fn losing_the_fence_cannot_refund_spent_bytes(parent: Dir) -> Result[(), ()] {
     let (dir, take path) = pool_dir(parent)
     let cap = limits(4, 4, 4)
     let mut s = start(dir, Transit(1), 74, cap)

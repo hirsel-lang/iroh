@@ -12,7 +12,7 @@ type Side {
     events: List[quic.Event]
 }
 
-fn side(n: Net, r: Random) -> Side waits {
+fn side(n: Net, r: Random) -> Side {
     let (
         sock,
         addr,
@@ -30,7 +30,7 @@ fn side(n: Net, r: Random) -> Side waits {
     )
 }
 
-fn drive_both(mut a: Side, mut b: Side, clock: Clock) waits {
+fn drive_both(mut a: Side, mut b: Side, clock: Clock) {
     let now = host.mono_ns(clock)
     result.unwrap(iroh.drive(mut a.e, clock, mut a.sock, mut a.events, now + MS))
     let now = host.mono_ns(clock)
@@ -38,7 +38,7 @@ fn drive_both(mut a: Side, mut b: Side, clock: Clock) waits {
 }
 
 /// A provider admitting only the fetcher, and the fetcher's dial to it.
-fn pair(n: Net, clock: Clock, r: Random) -> (Side, Side, quic.ConnectionHandle) waits {
+fn pair(n: Net, clock: Clock, r: Random) -> (Side, Side, quic.ConnectionHandle) {
     let mut prov = side(n, r)
     let mut fetch = side(n, r)
     result.unwrap(iroh.allow(mut prov.e, iroh.id(fetch.e)))
@@ -90,7 +90,7 @@ fn serve_round(mut prov: Side, mut p: Option[transfer.Provider]) -> Served {
 }
 
 /// One download of `size` bytes with both machines.
-fn download(n: Net, clock: Clock, r: Random, size: u64) waits {
+fn download(n: Net, clock: Clock, r: Random, size: u64) {
     let (prov0, fetch0, c) = pair(n, clock, r)
     let mut prov = prov0
     let mut fetch = fetch0
@@ -147,7 +147,7 @@ fn download(n: Net, clock: Clock, r: Random, size: u64) waits {
 /// the other side has everything: an empty download, one byte, and several stream windows.
 /// oracle: The requested size; the upstream FIN-then-close order (code 1).
 @test
-fn downloads_complete_between_hirsel_peers(n: Net, clock: Clock, r: Random) waits {
+fn downloads_complete_between_hirsel_peers(n: Net, clock: Clock, r: Random) {
     for size in [0u64, 1u64, 3145735u64] {
         download(n, clock, r, size)
     }
@@ -161,7 +161,7 @@ fn bad_provider(
     r: Random,
     size: u64,
     payload: Bytes,
-) -> transfer.FetchError waits {
+) -> transfer.FetchError {
     let (prov0, fetch0, c) = pair(n, clock, r)
     let mut prov = prov0
     let mut fetch = fetch0
@@ -223,7 +223,7 @@ fn fill(n: u64) -> Bytes {
 /// takes the FIN of a short one as the end of a good one.
 /// oracle: 20 bytes requested; the payload lengths and the altered offset are chosen here.
 @test
-fn the_fetcher_refuses_a_wrong_payload(n: Net, clock: Clock, r: Random) waits {
+fn the_fetcher_refuses_a_wrong_payload(n: Net, clock: Clock, r: Random) {
     assert(bad_provider(n, clock, r, 20, fill(10)) == Body(Short(10)))
     assert(bad_provider(n, clock, r, 20, fill(21)) == Body(Long(21)))
     let mut altered = fill(20)
@@ -240,7 +240,7 @@ fn bad_fetcher(
     r: Random,
     request: Bytes,
     fin: bool,
-) -> (Served, Option[u64]) waits {
+) -> (Served, Option[u64]) {
     let (prov0, fetch0, c) = pair(n, clock, r)
     let mut prov = prov0
     let mut fetch = fetch0
@@ -295,7 +295,7 @@ fn bad_fetcher(
 /// oracle: The provider serves only Download(Size(n)) with n at most 1 GiB, followed by
 /// nothing but FIN; refusals close with REFUSED.
 @test
-fn the_provider_refuses_requests_it_does_not_serve(n: Net, clock: Clock, r: Random) waits {
+fn the_provider_refuses_requests_it_does_not_serve(n: Net, clock: Clock, r: Random) {
     let refused = Some(transfer.REFUSED)
     assert(
         bad_fetcher(n, clock, r, b"\x00\x00\x00\x01\x01", false)
@@ -318,7 +318,7 @@ fn the_provider_refuses_requests_it_does_not_serve(n: Net, clock: Clock, r: Rand
 /// oracle: A FIN sent with the request precedes every payload byte; the upstream provider
 /// still serves it.
 @test
-fn a_fin_with_the_request_is_served_and_recorded(n: Net, clock: Clock, r: Random) waits {
+fn a_fin_with_the_request_is_served_and_recorded(n: Net, clock: Clock, r: Random) {
     let (served, _) = bad_fetcher(n, clock, r, transfer.download_request(100), true)
     assert(served == Served(size: 100, sent: 100, early_fin: true))
 }

@@ -193,8 +193,8 @@ pub fn send[G](
     data: Bytes,
     packets: List[UdpTx],
     until: Until,
-    acquire: scoped[view] fn(Scope, u64) -> Option[G] waits,
-) -> Result[LegWrite, SendResult] waits {
+    acquire: scoped[view] fn(Scope, u64) -> Option[G],
+) -> Result[LegWrite, SendResult] {
     let refusal = SendResult(intent, admission: None)
     if list.len(packets) == 0 || list.len(packets) > BATCH {
         return Error(refusal)
@@ -260,8 +260,8 @@ pub fn flush[G](
     current_scope: Scope,
     intent: u64,
     until: Until,
-    acquire: scoped[view] fn(Scope, u64) -> Option[G] waits,
-) -> Result[Flush, Reason] waits {
+    acquire: scoped[view] fn(Scope, u64) -> Option[G],
+) -> Result[Flush, Reason] {
     let now = host.mono_ns(clock)
     let boot = std.clock.boot_ns(clock)
     let batch = poll(mut d, mut ep, boot, now)?

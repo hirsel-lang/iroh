@@ -36,7 +36,7 @@ fn one_stream_moves_exact_bytes_both_ways(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let plan = bench.plan(1, 1, 1, 100000, 300000, false, 1452)
     let o = match bench.run(tasks, n, clock, r, take plan) {
         Ok(take o) => take o,
@@ -58,7 +58,7 @@ fn thirty_two_streams_per_client_on_two_clients(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let plan = bench.plan(2, 32, 8, 20000, 50000, false, 1452)
     let o = match bench.run(tasks, n, clock, r, take plan) {
         Ok(take o) => take o,
@@ -79,7 +79,7 @@ fn wrong_download_content_is_refused(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut plan = bench.plan(1, 1, 1, 0, 4096, false, 1452)
     plan.server.fill = 0xac
     match bench.run(tasks, n, clock, r, take plan) {
@@ -103,7 +103,7 @@ fn short_download_is_refused(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut plan = bench.plan(1, 1, 1, 0, 4096, false, 1452)
     plan.server.download = 4095
     match bench.run(tasks, n, clock, r, take plan) {
@@ -128,7 +128,7 @@ fn wrong_upload_content_closes_the_connection(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut plan = bench.plan(1, 1, 1, 4096, 4096, false, 1452)
     plan.client.fill = 0xac
     match bench.run(tasks, n, clock, r, take plan) {
@@ -155,7 +155,7 @@ fn client_ending_before_its_key_is_named(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut plan = bench.plan(2, 1, 1, 1000, 1000, false, 1452)
     plan.first_client = Quits
     plan.limit_ns = 60000000000
@@ -186,7 +186,7 @@ fn client_never_reporting_its_key_times_out(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut plan = bench.plan(2, 1, 1, 1000, 1000, false, 1452)
     plan.first_client = Hangs
     plan.limit_ns = 1000000000
@@ -283,7 +283,7 @@ fn small_exchanges_under_a_held_bulk_transfer_all_count(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut plan = bench.plan(1, 1, 1, 0, 8388608, false, 1452)
     bench.contend(mut plan, 40)
     plan.small.bulk_holds = true
@@ -323,7 +323,7 @@ fn small_exchanges_after_the_bulk_transfer_show_no_overlap(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut plan = bench.plan(1, 1, 1, 0, 1048576, false, 1452)
     bench.contend(mut plan, 20)
     plan.small.begin = AfterBulk
@@ -361,7 +361,7 @@ fn empty_bulk_streams_open_no_busy_window(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut plan = bench.plan(1, 6, 2, 0, 0, false, 1452)
     bench.contend(mut plan, 8)
     let o = match bench.run(tasks, n, clock, r, take plan) {
@@ -409,7 +409,7 @@ fn wrong_small_reply_content_is_refused(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut plan = bench.plan(1, 1, 1, 0, 1048576, false, 1452)
     bench.contend(mut plan, 5)
     plan.small.server.fill = 0xac
@@ -431,7 +431,7 @@ fn small_requests_need_one_bulk_client(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), ()] waits {
+) -> Result[(), ()] {
     let mut plan = bench.plan(2, 1, 1, 0, 1024, false, 1452)
     bench.contend(mut plan, 5)
     match bench.run(tasks, n, clock, r, take plan) {

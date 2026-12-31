@@ -1,13 +1,13 @@
 // The shared mixed-traffic file, hirsel.perf.mixed/1, and one of its cases as both peers run it.
 
-pub type File: codec {
+pub type File: codec + buildable {
     schema: String,
     bin_ms: u64,
     virtual_bin_ms: u64,
     cases: List[Case]
 }
 
-pub type Case: codec {
+pub type Case: codec + buildable {
     id: String,
     clock: String,
     link: Link,
@@ -19,7 +19,7 @@ pub type Case: codec {
     calls: Option[Calls]
 }
 
-pub type Link: codec {
+pub type Link: codec + buildable {
     rtt_ms: u64,
     up_bps: u64,
     down_bps: u64,
@@ -27,16 +27,16 @@ pub type Link: codec {
     credit_delay_ms: u64
 }
 
-pub type Phase: codec {
+pub type Phase: codec + buildable {
     name: String,
     from_ms: u64,
     to_ms: u64
 }
 
-pub type Action: codec {
+pub type Action: codec + buildable {
     at_ms: Option[u64],
     after: Option[String],
-    @wire("do") act: String,
+    do: String,
     stream: String,
     sender: Option[String],
     count: Option[u64],
@@ -45,7 +45,7 @@ pub type Action: codec {
     bps: Option[u64]
 }
 
-pub type Calls: codec + cross {
+pub type Calls: codec + buildable + cross {
     from_ms: u64,
     to_ms: u64,
     period_us: u64,
@@ -116,13 +116,13 @@ fn known(names: List[(String, u64, u64)], name: String) -> Result[(u64, u64), St
 
 fn act(a: Action) -> Result[Act, String] {
     Ok(
-        match a.act {
+        match a.do {
             "open" => Open(limit: a.bytes, hold: option.unwrap_or(a.hold, false)),
             "drain" => Drain(a.bps),
             "close" => Close,
             "stop" => Stop,
             "reset" => Reset,
-            _ => return Error("unknown action \(a.act)"),
+            _ => return Error("unknown action \(a.do)"),
         },
     )
 }

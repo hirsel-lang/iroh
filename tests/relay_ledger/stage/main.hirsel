@@ -1,5 +1,5 @@
 // Keep the slot observers independent of controller and transport dependencies.
-fn read(d: Dir, path: String) -> String waits {
+fn read(d: Dir, path: String) -> String {
     let mut source = string.new()
     if let Error(_) = std.file.read_string_bounded(d, mut source, path, 1048576) {
         fail("cannot read \(path)")
@@ -17,7 +17,7 @@ fn section(source: String, start: String, stop: String) -> String {
     "\(start)\(body)"
 }
 
-pub fn main(d: Dir, fixture: Dir) -> Result[(), Exit] waits {
+pub fn main(d: Dir, fixture: Dir) -> Result[(), Exit] {
     let slots = read(d, "fleet/placement_pool.hirsel")
     let load = read(d, "fleet/live_control.hirsel")
     let Some((head, tail)) = string.split_once(slots, "fn trace_row(") else {

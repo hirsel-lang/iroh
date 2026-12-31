@@ -204,7 +204,7 @@ fn settle(
     Ok(moved(j, class, None, j.serial, next, delta))
 }
 
-fn save(dir: Dir, j: Journal) -> Result[(), Refusal] waits {
+fn save(dir: Dir, j: Journal) -> Result[(), Refusal] {
     let codec: std.codec.Codec[Journal] = std.codec.of()
     let mut raw: Bytes = list.new()
     std.codec.encode(codec, mut raw, j) ?=> |_| Storage
@@ -214,7 +214,7 @@ fn save(dir: Dir, j: Journal) -> Result[(), Refusal] waits {
 
 // Creating a pool is a distinct operator action. Missing or corrupt recovery
 // state must never implicitly mint another allocation.
-pub fn fund(dir: Dir, pool: Pool, units: u64) -> Result[(), Refusal] waits {
+pub fn fund(dir: Dir, pool: Pool, units: u64) -> Result[(), Refusal] {
     if units == 0 || allocation(pool) == 0 {
         return Error(Denied)
     }
@@ -260,7 +260,7 @@ fn valid(j: Journal) -> bool {
     pending == 0
 }
 
-pub fn recover(dir: Dir, pool: Pool, cap: Limits) -> Result[(Service, Recovery), Refusal] waits {
+pub fn recover(dir: Dir, pool: Pool, cap: Limits) -> Result[(Service, Recovery), Refusal] {
     if cap.total == 0
         || cap.total > 4096
         || cap.per_source == 0
@@ -316,7 +316,7 @@ pub fn recover(dir: Dir, pool: Pool, cap: Limits) -> Result[(Service, Recovery),
 
 // A failed or cancelled replacement may be visible. No subsequent transition
 // may use the old in-memory head until a fresh locked recovery.
-fn commit(mut s: Service, j: Journal) -> Result[(), Refusal] waits {
+fn commit(mut s: Service, j: Journal) -> Result[(), Refusal] {
     if s.failed {
         return Error(Storage)
     }

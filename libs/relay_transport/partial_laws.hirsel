@@ -130,7 +130,7 @@ fn send(
     refuse: Option[Refusal],
     mut port: Served[NetOp],
     take call: Call[NetOp],
-) waits {
+) {
     let c = take call
     let mut data: Bytes = list.with_capacity(data_len)
     let mut raw: Bytes = list.with_capacity(count * 36)
@@ -206,7 +206,7 @@ fn send(
 
 /// Move what the real socket has queued into `held`, waiting up to 5 ms for it when
 /// `wait`. A truncated datagram keeps only the bytes the socket kept.
-fn refill(mut held: List[Held], mut sock: UdpSocket, clock: Clock, wait: bool) waits {
+fn refill(mut held: List[Held], mut sock: UdpSocket, clock: Clock, wait: bool) {
     let mut buf: Bytes = list.with_capacity(131072)
     let mut packets: List[UdpPacket] = list.with_capacity(32)
     let read = if wait {
@@ -266,7 +266,7 @@ fn receive(
     wait: bool,
     mut port: Served[NetOp],
     take call: Call[NetOp],
-) waits {
+) {
     let mut c = take call
     if list.len(held) == 0 {
         refill(mut held, mut sock, clock, wait)
@@ -287,7 +287,7 @@ fn receive(
 
 /// Serve one UDP socket until it is released. A waiting receive that finds nothing within
 /// 5 ms ends as a receive deadline does, with TimedOut.
-fn shorting(take p: Shorting) -> Ledger waits {
+fn shorting(take p: Shorting) -> Ledger {
     let Shorting(real, clock, port: take served, refuse) = take p
     let mut port = take served
     let mut ledger = Ledger(sends: 0, accepted: 0, short: 0, refused: 0, withdrawn: 0, large: 0)
@@ -516,7 +516,7 @@ fn turn(
     mut to_d: Upload,
     mut at_b: Download,
     mut at_d: Download,
-) -> Result[(), relay_transport.Error] waits {
+) -> Result[(), relay_transport.Error] {
     let start = host.mono_ns(c)
     let driven = relay_transport.drive_udp(
         mut a.t,
@@ -537,7 +537,7 @@ fn turn(
     driven
 }
 
-fn joined(take proxy: Task[Ledger]) -> Ledger waits {
+fn joined(take proxy: Task[Ledger]) -> Ledger {
     match task.join(take proxy) {
         Ok(take l) => take l,
         Error(_) => fail("the shorting socket failed"),
@@ -553,7 +553,7 @@ fn joined(take proxy: Task[Ledger]) -> Ledger waits {
 /// sender never sent closes the connection with PROTOCOL_VIOLATION; each receiver reads
 /// exactly the bytes written, through FIN.
 @test
-fn short_udp_sends_commit_exactly_what_left(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn short_udp_sends_commit_exactly_what_left(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 2, 40000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
     let mut b = node(n, c, r, hub, relay_transport.defaults())
@@ -648,7 +648,7 @@ fn beside_refusal(
     r: Random,
     tasks: Tasks,
     rule: Refusal,
-) -> Option[NetError] waits {
+) -> Option[NetError] {
     let hub = start_relay(n, c, tasks, 2, 40000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
     let mut b = node(n, c, r, hub, relay_transport.defaults())
@@ -742,7 +742,7 @@ fn beside_refusal(
 /// socket's count of what left, the relay's and the drops must add up to what was committed,
 /// and both receivers read exactly the bytes written, through FIN.
 @test
-fn a_refused_address_costs_only_its_own_datagrams(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn a_refused_address_costs_only_its_own_datagrams(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let refusals: List[NetError] = [Denied, Unreachable, Other(1)]
     for err in refusals {
         if let Some(_) = beside_refusal(n, c, r, tasks, Address(NOWHERE, err)) {
@@ -787,7 +787,7 @@ fn a_small_interface_costs_only_the_datagrams_over_it(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) waits {
+) {
     let afters: List[u64] = [0, 40]
     for after in afters {
         if let Some(_) = beside_refusal(n, c, r, tasks, Interface(limit: VPN, after: after)) {
@@ -801,7 +801,7 @@ fn a_small_interface_costs_only_the_datagrams_over_it(
 /// oracle: iroh-relay v3: a Ping is answered by a Pong. This one is sent after the ledger's
 /// socket last took a datagram, while a direct stream and a relayed one both have data to send.
 @test
-fn a_full_socket_leaves_the_relay_read(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn a_full_socket_leaves_the_relay_read(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 2, 40000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
     let mut b = node(n, c, r, hub, relay_transport.defaults())
@@ -870,7 +870,7 @@ fn a_full_socket_leaves_the_relay_read(n: Net, c: Clock, r: Random, tasks: Tasks
 /// the session once; every datagram committed left on the socket, was written to the relay,
 /// or was counted as dropped.
 @test
-fn stalled_relay_leaves_a_direct_stream_flowing(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn stalled_relay_leaves_a_direct_stream_flowing(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 2, 40000)
     let mut s = relay_transport.defaults()
     s.ping_ms = 150

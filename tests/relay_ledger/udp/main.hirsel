@@ -52,7 +52,7 @@ fn session(g: service.Grant) -> service.Session {
     )
 }
 
-fn writer(dir: Dir, pool: service.Pool, net: Net, clock: Clock, input: Stdin, out: Stdout) waits {
+fn writer(dir: Dir, pool: service.Pool, net: Net, clock: Clock, input: Stdin, out: Stdout) {
     result.unwrap(service.fund(dir, pool, 148))
     let (take loaded, take before) = result.unwrap(service.recover(dir, pool, limits()))
     let mut s = take loaded
@@ -116,7 +116,7 @@ fn writer(dir: Dir, pool: service.Pool, net: Net, clock: Clock, input: Stdin, ou
     fail("writer survived cut")
 }
 
-fn client(dir: Dir, pool: service.Pool, net: Net, clock: Clock, input: Stdin, out: Stdout) waits {
+fn client(dir: Dir, pool: service.Pool, net: Net, clock: Clock, input: Stdin, out: Stdout) {
     let relay = remote(input)
     let a = result.unwrap(packet_relay.installed(read_exact(input, 32), 3, 96))
     let b = result.unwrap(packet_relay.installed(read_exact(input, 32), 3, 96))
@@ -196,7 +196,7 @@ fn client(dir: Dir, pool: service.Pool, net: Net, clock: Clock, input: Stdin, ou
     }
 }
 
-pub fn main(dir: Dir, net: Net, clock: Clock, input: Stdin, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(dir: Dir, net: Net, clock: Clock, input: Stdin, out: Stdout) -> Result[(), Exit] {
     let pool: service.Pool = match read_exact(input, 1)[0] {
         b'R' => Relay(7),
         b'T' => Transit(7),

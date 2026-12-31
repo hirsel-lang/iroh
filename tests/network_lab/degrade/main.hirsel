@@ -117,7 +117,7 @@ fn local_row(t: network_lab.LocalStart) -> String {
     std.json.finish_builder(take b)
 }
 
-fn ladder(r: Random, out: Stdout, detour: u64, first: u64, count: u64) waits {
+fn ladder(r: Random, out: Stdout, detour: u64, first: u64, count: u64) {
     let conditions = network_lab.ladder()
     for i in 0u64 .. list.len(conditions) {
         for client in [true, false] {
@@ -137,7 +137,7 @@ fn ladder(r: Random, out: Stdout, detour: u64, first: u64, count: u64) waits {
 }
 
 /// Settled sessions are 17 to 31 s old, so that switches fall all through the relay's ping cycle.
-fn switches(r: Random, out: Stdout, settled: bool, detour: u64, first: u64, count: u64) waits {
+fn switches(r: Random, out: Stdout, settled: bool, detour: u64, first: u64, count: u64) {
     let uplinks = network_lab.uplinks()
     for client in [true, false] {
         for before in uplinks {
@@ -167,7 +167,7 @@ fn switches(r: Random, out: Stdout, settled: bool, detour: u64, first: u64, coun
     }
 }
 
-fn local_starts(r: Random, out: Stdout, detour: u64, first: u64, count: u64) waits {
+fn local_starts(r: Random, out: Stdout, detour: u64, first: u64, count: u64) {
     for client in [true, false] {
         for uplink in network_lab.uplinks() {
             for noticed in [true, false] {
@@ -189,7 +189,7 @@ fn local_starts(r: Random, out: Stdout, detour: u64, first: u64, count: u64) wai
     }
 }
 
-pub fn main(a: Args, r: Random, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(a: Args, r: Random, out: Stdout) -> Result[(), Exit] {
     let (
         Some(detour),
         Some(first),

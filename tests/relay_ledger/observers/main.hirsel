@@ -1,4 +1,4 @@
-fn signal(input: Stdin) -> u8 waits {
+fn signal(input: Stdin) -> u8 {
     let mut raw: Bytes = list.with_capacity(1)
     assert(result.unwrap(stdin.read(input, mut raw, Never)) == 1)
     raw[0]
@@ -28,7 +28,7 @@ fn state(s: compute.pool.State) -> String {
     }
 }
 
-fn credits(out: Stdout, trace: Trace, token: Credit, first: u64, end: u64) waits {
+fn credits(out: Stdout, trace: Trace, token: Credit, first: u64, end: u64) {
     let Some(rows) = view trace else {
         fail("missing worker trace")
     }
@@ -65,7 +65,7 @@ fn credits(out: Stdout, trace: Trace, token: Credit, first: u64, end: u64) waits
     }
 }
 
-pub fn main(d: Dir, input: Stdin, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(d: Dir, input: Stdin, out: Stdout) -> Result[(), Exit] {
     let mut funding: Map[u64, u64] = map.new()
     map.insert(mut funding, 7, 2)
     let mut slots = slot_trace(take funding)

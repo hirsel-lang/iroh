@@ -14,7 +14,7 @@ fn ran(
     clock: Clock,
     r: Random,
     held: bool,
-) -> Result[trace.Run, String] waits {
+) -> Result[trace.Run, String] {
     let whole: scenario.Act = Open(limit: Some(65536), hold: false)
     let mut steps: List[scenario.Step] = [step(0, 0, whole), step(0, 0, Drain(Some(0)))]
     if held {
@@ -50,7 +50,7 @@ fn ran(
 /// The client sends on A until the only phase ends, 200 ms in, and the server reads it at
 /// 1 Mbit/s. There is no tail, so the unread rest is never read. A bin is 10 us, so that any
 /// later read has none.
-fn cut_off(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[trace.Run, String] waits {
+fn cut_off(tasks: Tasks, n: Net, clock: Clock, r: Random) -> Result[trace.Run, String] {
     let load = scenario.Load(
         steps: [step(0, 0, Open(limit: None, hold: false)), step(0, 0, Drain(Some(1000000)))],
         client_sends: [true],
@@ -91,7 +91,7 @@ fn broken_runs_are_refused(
     n: Net,
     clock: Clock,
     r: Random,
-) -> Result[(), String] waits {
+) -> Result[(), String] {
     let whole = ran(tasks, n, clock, r, true)?
     same(trace.defects(whole), [])?
 

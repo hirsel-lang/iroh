@@ -51,7 +51,7 @@ type Tap {
     truncated: u64
 }
 
-fn loopback_udp(n: Net, v6: bool) -> (UdpSocket, Addr) waits {
+fn loopback_udp(n: Net, v6: bool) -> (UdpSocket, Addr) {
     let at = if v6 {
         std.net.localhost_v6(0)
     } else {
@@ -62,7 +62,7 @@ fn loopback_udp(n: Net, v6: bool) -> (UdpSocket, Addr) waits {
 }
 
 /// New sockets for the dialer and the listener, and a tap between them.
-fn wired(n: Net, v6: bool) -> (UdpSocket, UdpSocket, Tap) waits {
+fn wired(n: Net, v6: bool) -> (UdpSocket, UdpSocket, Tap) {
     let (take a_udp, a_addr) = loopback_udp(n, v6)
     let (take b_udp, b_addr) = loopback_udp(n, v6)
     let (take near, near_addr) = loopback_udp(n, v6)
@@ -86,7 +86,7 @@ fn wired(n: Net, v6: bool) -> (UdpSocket, UdpSocket, Tap) waits {
 }
 
 /// Forward what one side of the tap has queued to the other end, until it has nothing.
-fn hop(mut tap: Tap, clock: Clock, toward_listener: bool) waits {
+fn hop(mut tap: Tap, clock: Clock, toward_listener: bool) {
     let from = if toward_listener {
         tap.a
     } else {
@@ -189,7 +189,7 @@ type Duet {
     path: u32
 }
 
-fn duet(n: Net, c: Clock, r: Random, hub: Fixture, profile: path_driver.Profile) -> Duet waits {
+fn duet(n: Net, c: Clock, r: Random, hub: Fixture, profile: path_driver.Profile) -> Duet {
     if !path_driver.allows_carrier(profile, Transit)
         || !path_driver.allows_carrier(profile, Direct) {
         fail("relay migration requires both carriers")
@@ -197,7 +197,7 @@ fn duet(n: Net, c: Clock, r: Random, hub: Fixture, profile: path_driver.Profile)
     protocol_duet(n, c, r, hub, iroh.ECHO_ALPN)
 }
 
-fn protocol_duet(n: Net, c: Clock, r: Random, hub: Fixture, alpn: String) -> Duet waits {
+fn protocol_duet(n: Net, c: Clock, r: Random, hub: Fixture, alpn: String) -> Duet {
     let mut a = protocol_node(n, c, r, hub, relay_transport.defaults(), alpn)
     let mut b = protocol_node(n, c, r, hub, relay_transport.defaults(), alpn)
     result.unwrap(iroh.set_multipath(mut a.e, PATHS))
@@ -319,7 +319,7 @@ fn read_leg(mut d: Duet) {
     }
 }
 
-fn drive_paths(mut d: Duet, c: Clock) waits {
+fn drive_paths(mut d: Duet, c: Clock) {
     let until_a = host.mono_ns(c) + SLACK
     if let Error(
         _,
@@ -337,14 +337,14 @@ fn drive_paths(mut d: Duet, c: Clock) waits {
     notice(mut d)
 }
 
-fn beat(mut d: Duet, c: Clock) waits {
+fn beat(mut d: Duet, c: Clock) {
     drive_paths(mut d, c)
     write_leg(mut d)
     read_leg(mut d)
 }
 
 /// Beat until `done` holds or `ms` milliseconds pass. Whether `done` holds.
-fn until_done(mut d: Duet, c: Clock, ms: u64, done: fn(Duet) -> bool) -> bool waits {
+fn until_done(mut d: Duet, c: Clock, ms: u64, done: fn(Duet) -> bool) -> bool {
     let deadline = host.mono_ns(c) + ms * MS
     while host.mono_ns(c) < deadline {
         beat(mut d, c)
@@ -569,7 +569,7 @@ fn clean(t: relay_transport.Transport) -> bool {
 }
 
 /// Admit the relayed connection at both ends and open the dialer's stream.
-fn connect_duet(mut d: Duet, c: Clock) waits {
+fn connect_duet(mut d: Duet, c: Clock) {
     if !until_done(mut d, c, 10000, admitted_both) {
         fail("the relayed connection was not admitted at both ends")
     }
@@ -578,7 +578,7 @@ fn connect_duet(mut d: Duet, c: Clock) waits {
 }
 
 /// Open the next path from the dialer to the tap and wait until both ends validated it.
-fn open_direct(mut d: Duet, c: Clock) waits {
+fn open_direct(mut d: Duet, c: Clock) {
     let path = result.unwrap(iroh.open_path(mut d.a.e, d.conn, d.tap.near_addr, host.mono_ns(c)))
     d.path = path
     let deadline = host.mono_ns(c) + 10000 * MS
@@ -597,7 +597,7 @@ fn select_direct(mut d: Duet) {
 }
 
 /// Release the next leg and run until the listener has read it.
-fn carry_leg(mut d: Duet, c: Clock, done: fn(Duet) -> bool) -> Marks waits {
+fn carry_leg(mut d: Duet, c: Clock, done: fn(Duet) -> bool) -> Marks {
     let before = marks(d)
     d.want += LEG
     let _ = until_done(mut d, c, 20000, done)
@@ -619,7 +619,7 @@ fn one_stream_moves_between_relay_and_direct_paths(
     c: Clock,
     r: Random,
     tasks: Tasks,
-) waits {
+) {
     let hub = start_relay(n, c, tasks, 2, 120000)
     let mut d = duet(n, c, r, hub, Either)
     connect_duet(mut d, c)
@@ -690,7 +690,7 @@ fn one_stream_moves_between_relay_and_direct_paths(
 /// word-index content written, one connection and one stream throughout, and the datagrams
 /// the socket refused.
 @test
-fn the_relay_carries_what_a_tiny_interface_cannot(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn the_relay_carries_what_a_tiny_interface_cannot(n: Net, c: Clock, r: Random, tasks: Tasks) {
     for after in [0u64, 40u64] {
         let hub = start_relay(n, c, tasks, 2, 120000)
         let mut d = duet(n, c, r, hub, Either)
@@ -744,7 +744,7 @@ fn part_loaded(d: Duet) -> bool {
 /// Move both ends to new sockets of a family with part of a leg on the selected direct path.
 /// The relay must finish the leg once the application closes that path, and a direct path of
 /// the new family must then open.
-fn change_family(mut d: Duet, n: Net, c: Clock, v6: bool) waits {
+fn change_family(mut d: Duet, n: Net, c: Clock, v6: bool) {
     let old = d.path
     d.want += LEG
     if !until_done(mut d, c, 10000, part_loaded) {
@@ -779,7 +779,7 @@ fn change_family(mut d: Duet, n: Net, c: Clock, v6: bool) waits {
 /// oracle: The kernel's own refusal of the other family; the word-index content written; the
 /// new family's tap counts the last leg; one connection and one stream throughout.
 @test
-fn one_stream_survives_a_move_to_ipv6_and_back(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn one_stream_survives_a_move_to_ipv6_and_back(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 2, 120000)
     let mut d = duet(n, c, r, hub, Either)
     connect_duet(mut d, c)
@@ -803,7 +803,7 @@ fn one_stream_survives_a_move_to_ipv6_and_back(n: Net, c: Clock, r: Random, task
 /// oracle: The same checks on a run built to break each claim: the leg's bytes and order
 /// are exact, yet it must be judged relayed rather than direct, and the run reopened.
 @test
-fn relayed_or_reopened_legs_fail_continuity(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn relayed_or_reopened_legs_fail_continuity(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 2, 60000)
     let mut d = duet(n, c, r, hub, Either)
     connect_duet(mut d, c)
@@ -828,7 +828,7 @@ fn current_wire(
     key: Bytes,
     pairing: Bytes,
     credential: Bytes,
-) -> Option[iroh.edge.Selection] waits {
+) -> Option[iroh.edge.Selection] {
     if peer == key && pairing == b"paired" && credential == b"Bearer selected" {
         return Some((clone(b"grant"), iroh.digest(b"write")))
     }
@@ -836,7 +836,7 @@ fn current_wire(
 }
 
 @test
-fn wire_survives_loss_on_approved_paths(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn wire_survives_loss_on_approved_paths(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 2, 120000)
     let mut d = protocol_duet(n, c, r, hub, iroh.edge.ALPN)
     assert(until_done(mut d, c, 10000, admitted_both))

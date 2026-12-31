@@ -13,7 +13,7 @@ type Feed {
     sent: u64
 }
 
-fn feed(n: Net, to: Addr) -> Feed waits {
+fn feed(n: Net, to: Addr) -> Feed {
     let (take sock, _) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
     let mut data: Bytes = list.with_capacity(OVERSIZE)
     for i in 0 .. OVERSIZE {
@@ -28,7 +28,7 @@ const SETTLE: u64 = 200000
 /// One combined drive of `a` with a fresh direct datagram already on its socket, given 5 ms or
 /// an `until` already past. Fails unless the drive read every datagram sent so far, so each
 /// drive starts with UDP work.
-fn crowded(mut a: Node, mut sock: UdpSocket, mut f: Feed, c: Clock, expired: bool) waits {
+fn crowded(mut a: Node, mut sock: UdpSocket, mut f: Feed, c: Clock, expired: bool) {
     let mut one: List[UdpTx] = list.with_capacity(1)
     list.push(mut one, UdpTx(to: f.to, at: 0, len: OVERSIZE, ecn: 0, dscp: 0))
     if result.unwrap(host.udp_send(mut f.sock, f.data, one, At(c, host.mono_ns(c) + SECOND))) != 1 {
@@ -50,12 +50,12 @@ fn crowded(mut a: Node, mut sock: UdpSocket, mut f: Feed, c: Clock, expired: boo
     }
 }
 
-fn bound(n: Net) -> (UdpSocket, Addr) waits {
+fn bound(n: Net) -> (UdpSocket, Addr) {
     let options = iroh.udp_options(net.udp_defaults(), iroh.defaults().max_mtu)
     result.unwrap(host.udp_bind(n, std.net.localhost(0), options))
 }
 
-fn ping(hub: Fixture, data: u64) waits {
+fn ping(hub: Fixture, data: u64) {
     let mut body: Bytes = list.new()
     result.unwrap(relay_wire.put_ping(mut body, data))
     command(hub, Inject(0, take body))
@@ -69,7 +69,7 @@ fn ping(hub: Fixture, data: u64) waits {
 /// read the direct datagram waiting for it; a relayed peer reads exactly the bytes written,
 /// through FIN, which needs the dialer to read the handshake and ACKs off the relay.
 @test
-fn relay_frames_are_served_while_udp_stays_busy(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn relay_frames_are_served_while_udp_stays_busy(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 2, 40000)
     let mut a = node(n, c, r, hub, relay_transport.defaults())
     let mut b = node(n, c, r, hub, relay_transport.defaults())
@@ -222,7 +222,7 @@ fn relay_reads_never_wait_past_their_deadline() -> Result[(), ()] {
 /// waited at the socket for longer than `slice_us` is answered by the first busy drive given
 /// 5 ms, which must poll because no earlier drive had a full poll.
 @test
-fn relay_reads_stop_at_an_expired_until(n: Net, c: Clock, r: Random, tasks: Tasks) waits {
+fn relay_reads_stop_at_an_expired_until(n: Net, c: Clock, r: Random, tasks: Tasks) {
     let hub = start_relay(n, c, tasks, 1, 40000)
     let mut s = relay_transport.defaults()
     s.slice_us = 200000

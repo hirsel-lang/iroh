@@ -86,7 +86,7 @@ fn authorized(
     peer: Bytes,
     pairing: Bytes,
     field: Bytes,
-) -> Option[edge.Selection] waits {
+) -> Option[edge.Selection] {
     if pairing == b"device" && peer == a.device && field == b"Bearer reader" {
         return Some((clone(b"device-read"), iroh.digest(b"read")))
     }
@@ -138,7 +138,7 @@ fn poll_server(
     mut h: Hub,
     mut x: Attempt,
     a: Authorizations,
-) -> Result[edge.Step, edge.Refusal] waits {
+) -> Result[edge.Step, edge.Refusal] {
     let routes = edge_routes(h.peers[x.peer].addr)
     edge.incoming_step(mut h.e, mut x.server, routes, h.now, a, authorized)
 }
@@ -148,7 +148,7 @@ fn poll_client(mut h: Hub, mut x: Attempt) -> Result[bool, edge.Refusal] {
     edge.outgoing_step(mut h.peers[x.peer].e, mut x.out, routes, h.now)
 }
 
-fn denied_open(mut h: Hub, a: Authorizations, peer: u64, field: Bytes) waits {
+fn denied_open(mut h: Hub, a: Authorizations, peer: u64, field: Bytes) {
     let mut x = attempt(mut h, peer, b"service", field)
     for _ in 0u64 .. 1000 {
         match poll_server(mut h, mut x, a) {
@@ -185,7 +185,7 @@ type Session {
     reply: Client[Bytes]
 }
 
-fn grant(mut h: Hub, a: Authorizations, i: u64, pairing: Bytes, field: Bytes) -> Session waits {
+fn grant(mut h: Hub, a: Authorizations, i: u64, pairing: Bytes, field: Bytes) -> Session {
     let mut x = attempt(mut h, i, pairing, field)
     for _ in 0u64 .. 1000 {
         if let Offer(take o) = result.unwrap(poll_server(mut h, mut x, a)) {
@@ -221,7 +221,7 @@ fn grant(mut h: Hub, a: Authorizations, i: u64, pairing: Bytes, field: Bytes) ->
     fail("valid opening was not offered")
 }
 
-fn transfer(mut h: Hub, mut s: Session, a: Authorizations, msg: Bytes) waits {
+fn transfer(mut h: Hub, mut s: Session, a: Authorizations, msg: Bytes) {
     let mut seen = false
     result.unwrap(conn.try_send(s.to, clone(msg)))
     for _ in 0u64 .. 1000 {
@@ -261,7 +261,7 @@ fn withdrawn(mut h: Hub, mut s: Session) {
 }
 
 @test
-fn revoked_pairing_fences_queued_data_and_reopen_after_restart(r: Random) waits {
+fn revoked_pairing_fences_queued_data_and_reopen_after_restart(r: Random) {
     let (sk, pk) = key(r, "sign(ed25519) tls_serve")
     let (other, id) = key(r, "sign(ed25519) tls_serve")
     let mut h = edge_hub(r, sk, pk, other, id)
@@ -307,7 +307,7 @@ fn revoked_pairing_fences_queued_data_and_reopen_after_restart(r: Random) waits 
 }
 
 @test
-fn delayed_accept_after_withdrawal_never_opens(r: Random) waits {
+fn delayed_accept_after_withdrawal_never_opens(r: Random) {
     let (sk, pk) = key(r, "sign(ed25519) tls_serve")
     let (other, id) = key(r, "sign(ed25519) tls_serve")
     let mut h = edge_hub(r, sk, pk, other, id)
@@ -328,11 +328,11 @@ fn changed_selection(
     peer: Bytes,
     pairing: Bytes,
     field: Bytes,
-) -> Option[edge.Selection] waits {
+) -> Option[edge.Selection] {
     clone(replacement)
 }
 
-fn delayed_accept(mut h: Hub, a: Authorizations, replacement: Option[edge.Selection]) waits {
+fn delayed_accept(mut h: Hub, a: Authorizations, replacement: Option[edge.Selection]) {
     let mut x = attempt(mut h, 0, b"service", b"Bearer writer")
     for _ in 0u64 .. 1000 {
         if let Offer(take o) = result.unwrap(poll_server(mut h, mut x, a)) {
@@ -377,7 +377,7 @@ fn delayed_accept(mut h: Hub, a: Authorizations, replacement: Option[edge.Select
 }
 
 @test
-fn wire_fin_delivers_tail_then_releases_both_ends(r: Random) waits {
+fn wire_fin_delivers_tail_then_releases_both_ends(r: Random) {
     let (sk, pk) = key(r, "sign(ed25519) tls_serve")
     let (other, id) = key(r, "sign(ed25519) tls_serve")
     let mut h = edge_hub(r, sk, pk, other, id)

@@ -351,7 +351,7 @@ pub fn reattach(mut t: Transport, take c: relay.Relay, now: u64) -> Result[(), E
 
 /// Close the session: a Close 1000 and its echo under `deadline`. The transport then holds
 /// no session and its fault is Detached.
-pub fn detach(mut t: Transport, clock: Clock, deadline: u64) waits {
+pub fn detach(mut t: Transport, clock: Clock, deadline: u64) {
     if let Some(take s) = replace(mut t.session, None) {
         let mut session = take s
         let mut code: Bytes = list.with_capacity(2)

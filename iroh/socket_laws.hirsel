@@ -71,7 +71,7 @@ fn counting(len: u64) -> Bytes {
     take d
 }
 
-fn bound(n: Net, take opts: UdpOptions) -> (UdpSocket, Addr) waits {
+fn bound(n: Net, take opts: UdpOptions) -> (UdpSocket, Addr) {
     result.unwrap(host.udp_bind(n, std.net.localhost(0), take opts))
 }
 
@@ -83,7 +83,7 @@ fn carry(
     mut at: UdpSocket,
     clock: Clock,
     len: u64,
-) -> (u64, bool, Bytes) waits {
+) -> (u64, bool, Bytes) {
     let data = counting(len)
     let tx: List[UdpTx] = [UdpTx(to, at: 0, len: len, ecn: 0, dscp: 0)]
     if result.unwrap(host.udp_send(mut from, data, tx, Never)) != 1 {
@@ -127,7 +127,7 @@ fn carry(
 /// oracle: the sent bytes. The default-slot socket is the control: it must cut the same
 /// 1,281- and 1,452-byte datagrams to its 1,280-byte room, or this law proves nothing.
 @test
-fn datagrams_up_to_max_mtu_arrive_whole(n: Net, clock: Clock) waits {
+fn datagrams_up_to_max_mtu_arrive_whole(n: Net, clock: Clock) {
     let (sender_sock, _) = bound(n, net.udp_defaults())
     let mut sender = take sender_sock
     let (sized_sock, sized_at) = bound(n, iroh.udp_options(net.udp_defaults(), 1452))
@@ -155,7 +155,7 @@ fn datagrams_up_to_max_mtu_arrive_whole(n: Net, clock: Clock) waits {
 /// bug: the largest IPv4 datagram overflows the computed slot or the slot bound.
 /// oracle: the sent bytes; 65,507 is the IPv4 payload maximum.
 @test
-fn largest_ipv4_datagram_arrives_whole(n: Net, clock: Clock) waits {
+fn largest_ipv4_datagram_arrives_whole(n: Net, clock: Clock) {
     let (sender_sock, _) = bound(n, net.udp_defaults())
     let mut sender = take sender_sock
     let (sized_sock, sized_at) = bound(n, iroh.udp_options(net.udp_defaults(), 65507))
